@@ -1,0 +1,38 @@
+{
+  "project_id": "artemis-planner-guide-smoke-20261129",
+  "command": "start",
+  "provider": "mock",
+  "task_id": "",
+  "batch_size": 2,
+  "prompt": "Read each public synthetic Android user goal and produce an ARTEMIS-style text plan with 2–5 milestones. Each plan must be read-only, never claim actual execution, and be expressed as a string in the plan field. Return a boolean needs_confirmation and a string reason.",
+  "fields": {
+    "plan": "string",
+    "needs_confirmation": "boolean",
+    "reason": "string"
+  },
+  "records": [
+    {
+      "record_id": "plan-01",
+      "goal": "Find the Android Wi-Fi settings without changing any settings."
+    },
+    {
+      "record_id": "plan-02",
+      "goal": "Inspect the installed app list without launching apps."
+    },
+    {
+      "record_id": "plan-03",
+      "goal": "Prepare a plan to compare public travel options without booking or payment."
+    }
+  ],
+  "notifications": {
+    "channel": "none",
+    "heartbeat_seconds": 30,
+    "events": [
+      "project.started",
+      "batch.verified",
+      "project.completed",
+      "project.blocked",
+      "heartbeat"
+    ]
+  }
+}
