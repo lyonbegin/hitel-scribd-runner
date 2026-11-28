@@ -1,0 +1,22 @@
+{
+  "project_id": "artemis-api-contract-smoke-20261129",
+  "command": "start",
+  "provider": "mock",
+  "task_id": "",
+  "batch_size": 1,
+  "prompt": "Public synthetic ARTEMIS API contract smoke test. Return a string answer for each record.",
+  "fields": {
+    "answer": "string"
+  },
+  "records": [
+    {
+      "record_id": "turn-1",
+      "text": "Synthetic network settings planning example; no actual device operation."
+    }
+  ],
+  "notifications": {
+    "channel": "none",
+    "heartbeat_seconds": 30,
+    "events": []
+  }
+}
