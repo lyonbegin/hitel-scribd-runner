@@ -1,0 +1,90 @@
+name: HITEL Fly API scenarios
+on:
+  push:
+    branches: [restore/hitel-ai-batch-framework-20261129]
+    paths: ['.github/workflows/hitel-fly-scenarios.yml']
+  workflow_dispatch:
+    inputs:
+      live:
+        description: Run one arithmetic question when the task queue is clear
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: hitel-fly-scenarios
+  cancel-in-progress: false
+jobs:
+  scenarios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      HOST: https://ai-unni-participant.fly.dev
+      HITEL_FLY_API: https://ai-unni-participant.fly.dev/integrations/v1/public
+      HITEL_TASK_ID: artemis-web2-20261129
+      PYTHONPATH: web2api/client
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Fly service
+        run: |
+          curl --fail --silent --show-error --max-time 25 "$HOST/health" | jq -e 'select(.status=="ok" and .service=="hitel-web2-reconstructed") | {status,version}'
+      - name: Verify registered task and worker heartbeat
+        run: |
+          python - <<'PY'
+          from hitel_transport import approved_task
+          from web2_client import get
+          task = approved_task()
+          status = get('/isolated/tasks/' + task + '/status')
+          print(status)
+          assert status['worker_heartbeat_recent'] is True
+          PY
+      - name: Reconcile previous job by request ID
+        run: |
+          python - <<'PY'
+          import os
+          from web2_client import get
+          job = get('/jobs/job_2aad578cef884643afec29e33242931d')
+          assert job and job['task_id'] == os.environ['HITEL_TASK_ID']
+          request = get('/requests/' + job['request_id'])
+          assert request and all(request[k] == job[k] for k in ('job_id','request_id','room_id','task_id'))
+          print(job['job_id'], job['status'], job.get('error'))
+          PY
+      - name: Verify result retrieval and unknown-request handling
+        run: |
+          python - <<'PY'
+          import uuid
+          from urllib.error import HTTPError
+          from web2_client import get, result
+          job = get('/jobs/job_2aad578cef884643afec29e33242931d')
+          if job['result_ready']:
+              result(job['job_id'], job)
+              print('Ready result integrity verified')
+          else:
+              try:
+                  get('/jobs/' + job['job_id'] + '/result')
+              except HTTPError as exc:
+                  assert exc.code == 409
+                  print('Unfinished result: HTTP 409')
+              else:
+                  raise AssertionError('Expected HTTP 409')
+          assert get('/requests/probe-' + uuid.uuid4().hex) is None
+          print('Unknown request: HTTP 404')
+          PY
+      - name: Run one live arithmetic question
+        if: inputs.live
+        env:
+          ARTEMIS_REQUEST_ID: fly-check-${{ github.run_id }}
+        run: |
+          python - <<'PY'
+          import os
+          from web2_client import get
+          from hitel_transport import complete
+          status = get('/isolated/tasks/' + os.environ['HITEL_TASK_ID'] + '/status')
+          if any(status['counts'].get(k, 0) for k in ('queued','running','stalled')):
+              raise SystemExit('Task queue occupied: no new request submitted')
+          if os.environ['GITHUB_RUN_ATTEMPT'] != '1':
+              raise SystemExit('Review original request before a new submission')
+          answer = complete('19 + 23의 결과를 숫자만 답해 주십시오.', timeout=420)
+          assert answer.strip() == '42', 'Unexpected arithmetic answer'
+          print('Live result: 42')
+          PY
