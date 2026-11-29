@@ -29,7 +29,7 @@ jobs:
           '
       - name: Run queue and response-parser unit tests
         run: |
-          docker run --rm --entrypoint /bin/sh -v "$PWD/web2api/tests:/tests:ro" web2-regression:local -ec '
+          docker run --rm --entrypoint /bin/sh -v "$PWD/web2api/tests:/tests:ro" -v "$PWD/web2api/client:/client:ro" web2-regression:local -ec '
             pip install --quiet httpx
             PYTHONPATH=/app python -m unittest discover -s /tests -v
           '
