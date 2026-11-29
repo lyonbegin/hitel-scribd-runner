@@ -46,7 +46,7 @@ jobs:
           HITEL_PROJECT_ID: ${{ inputs.project_id }}
           HITEL_API_BASE: ${{ vars.HITEL_API_BASE }}
           HITEL_OIDC_AUDIENCE: ${{ vars.HITEL_OIDC_AUDIENCE }}
-          HITEL_LOCAL_SERVER: ${{ vars.HITEL_LOCAL_RUNNER != '' }}
+          HITEL_LOCAL_SERVER: ${{ vars.HITEL_LOCAL_SERVER == 'true' }}
           HITEL_ALLOW_LIVE: ${{ vars.HITEL_ALLOW_LIVE }}
           HITEL_EVENT_WEBHOOK_URL: ${{ secrets.HITEL_EVENT_WEBHOOK_URL }}
           HITEL_EVENT_WEBHOOK_SECRET: ${{ secrets.HITEL_EVENT_WEBHOOK_SECRET }}
