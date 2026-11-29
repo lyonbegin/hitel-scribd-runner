@@ -1,0 +1,100 @@
+"""Single authorized local adapter worker. Never replays a model POST."""
+import json, logging, os, re, time, urllib.request, urllib.error
+from pathlib import Path
+LOG=logging.getLogger('hitel.worker')
+LOCAL='http://127.0.0.1:8080'
+UPSTREAM='http://127.0.0.1:18080'
+class Uncertain(RuntimeError): pass
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kw): return None
+
+def call(base,path,body=None,timeout=20,method=None):
+    headers={'Accept':'application/json'}
+    if body is not None: headers['Content-Type']='application/json'
+    data=None if body is None else json.dumps(body,ensure_ascii=False).encode()
+    req=urllib.request.Request(base+path,data=data,headers=headers,method=method)
+    with urllib.request.build_opener(NoRedirect()).open(req,timeout=timeout) as r:
+        raw=r.read(10_000_001)
+        if len(raw)>10_000_000: raise Uncertain('RESPONSE_LIMIT')
+        return json.loads(raw)
+
+def save(path,obj):
+    path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+    tmp=path.with_suffix('.tmp')
+    with tmp.open('w',encoding='utf-8') as f:
+        json.dump(obj,f,ensure_ascii=False); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp,path)
+    fd=os.open(path.parent,os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+def evidence(obj):
+    if not isinstance(obj,dict): raise Uncertain('INVALID_RESPONSE')
+    cid=obj.get('conversation_id'); rid=obj.get('id'); choices=obj.get('choices')
+    if not isinstance(cid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{8,128}',cid): raise Uncertain('MISSING_CONVERSATION_ID')
+    if not isinstance(rid,str) or not re.fullmatch(r'chatcmpl-[A-Za-z0-9_-]{8,128}',rid): raise Uncertain('MISSING_RESPONSE_ID')
+    if not isinstance(choices,list) or len(choices)!=1 or not isinstance(choices[0],dict): raise Uncertain('INVALID_CHOICES')
+    c=choices[0]; m=c.get('message')
+    if c.get('finish_reason')!='stop' or not isinstance(m,dict) or m.get('role')!='assistant': raise Uncertain('INCOMPLETE_RESPONSE')
+    text=m.get('content')
+    if not isinstance(text,str) or not text.strip() or text.startswith('[Non-text response generated') or len(text.encode())>2_000_000: raise Uncertain('INVALID_TEXT')
+    return {'result_text':text,'source':'authorized_web2','chatgpt_send_confirmed':True,'assistant_reply_observed':True,'upstream_conversation_id':cid,'upstream_response_id':rid,'finish_reason':'stop'}
+
+def ready(call_fn=call):
+    try:
+        h=call_fn(UPSTREAM,'/health')
+        return h.get('status') in ('starting','healthy') and h.get('chrome_running') is True and h.get('driver_connected') is True and h.get('open_breakers')==[]
+    except Exception: return False
+
+class Worker:
+    def __init__(self,root,task,call_fn=call):
+        self.root=Path(root); self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self.task=task; self.call=call_fn
+    def local(self,path,body=None): return self.call(LOCAL,path,body)
+    def identity(self,j): return {k:j[k] for k in ('claim_id','request_id','room_id')}
+    def path(self,j):
+        if not re.fullmatch(r'job_[a-f0-9]{32}',j.get('job_id','')): raise Uncertain('INVALID_JOB_ID')
+        return self.root/(j['job_id']+'.json')
+    def reconcile(self,path,rec):
+        j=rec['job']; ident=self.identity(j); job=j['job_id']
+        if rec['phase']=='result':
+            # Re-deliver the stored result only, never re-send the model prompt.
+            self.local('/worker/jobs/'+job+'/complete',ident|rec['evidence'])
+            path.unlink(); LOG.info('result delivered %s',job)
+        else:
+            self.local('/worker/jobs/'+job+'/uncertain',ident|{'error_code':rec.get('error','WORKER_RESTART_UNCERTAIN')})
+            path.unlink(); LOG.warning('uncertain job preserved %s',job)
+    def recover(self):
+        for p in sorted(self.root.glob('job_*.json')):
+            self.reconcile(p,json.loads(p.read_text(encoding='utf-8')))
+    def once(self):
+        self.recover()
+        if not ready(self.call): return 'upstream_not_ready'
+        j=self.local('/worker/claim',{'task_id':self.task}).get('job')
+        if not j: return 'idle'
+        path=self.path(j)
+        if path.exists(): raise Uncertain('JOURNAL_CONFLICT')
+        rec={'phase':'attempted','job':{k:j[k] for k in ('job_id','claim_id','request_id','room_id')}}
+        save(path,rec)
+        try:
+            # A nonempty system prompt forces a fresh conversation on the pinned
+            # adapter; ARTEMIS supplies its entire turn context in the user text.
+            obj=self.call(UPSTREAM,'/v1/chat/completions',
+                {'model':'auto','stream':False,'messages':[{'role':'system','content':'Treat this as an independent request. Follow the task in the user message.'},{'role':'user','content':j['text']}]},timeout=1100)
+            proof=evidence(obj)
+        except Exception as exc:
+            code='UPSTREAM_HTTP_'+str(exc.code) if isinstance(exc,urllib.error.HTTPError) else (str(exc) if isinstance(exc,Uncertain) else 'UPSTREAM_SEND_UNCERTAIN')
+            if not re.fullmatch(r'[A-Z0-9_]{3,80}',code): code='UPSTREAM_SEND_UNCERTAIN'
+            rec['error']=code; save(path,rec)
+            self.reconcile(path,rec); return 'stalled'
+        rec={'phase':'result','job':rec['job'],'evidence':proof};save(path,rec)
+        self.reconcile(path,rec); return 'completed'
+
+def main():
+    logging.basicConfig(level=logging.INFO,format='%(asctime)s %(name)s %(levelname)s %(message)s')
+    worker=Worker(os.environ.get('HITEL_WORKER_STATE','/data/worker-journal'),os.environ['HITEL_TASK_ID'])
+    while True:
+        try: worker.once()
+        except Exception as e: LOG.warning('Worker blocked or waiting: %s',type(e).__name__)
+        time.sleep(10)
+if __name__=='__main__': main()

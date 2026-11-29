@@ -1,0 +1,12 @@
+services:
+  hitel:
+    build: .
+    environment:
+      HITEL_TASK_ID: restore-live-check-20261129
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:5900:5900"
+    volumes:
+      - hitel-data:/data
+volumes:
+  hitel-data:

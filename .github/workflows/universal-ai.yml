@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   run:
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.HITEL_LOCAL_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -37,6 +37,7 @@ jobs:
         run: cd universal && python -m unittest -v test_engine test_notifications
       - name: Run durable project queue
         env:
+          HITEL_LOCAL_SERVER: ${{ vars.HITEL_LOCAL_RUNNER != '' }}
           HITEL_ALLOW_LIVE: ${{ vars.HITEL_ALLOW_LIVE }}
           HITEL_EVENT_WEBHOOK_URL: ${{ secrets.HITEL_EVENT_WEBHOOK_URL }}
           HITEL_EVENT_WEBHOOK_SECRET: ${{ secrets.HITEL_EVENT_WEBHOOK_SECRET }}

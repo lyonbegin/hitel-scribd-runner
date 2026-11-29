@@ -1,0 +1,10 @@
+__pycache__/
+**/__pycache__/
+*.pyc
+reference/
+tests/
+client/
+local-backup-*/
+*.zip
+*.md
+TEST_RESULTS.txt
