@@ -7,7 +7,7 @@ from runtime.worker import Worker,UPSTREAM,evidence,Uncertain,ready
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
-        self.c=TestClient(create_app(self.root/'db.sqlite'));self.task='artemis-web2-20261129';self.posts=0;self.fail_completion=False;self.fail_upstream=False;self.online=True
+        self.c=TestClient(create_app(self.root/'db.sqlite'));self.task='artemis-web2-20261129';self.posts=0;self.fail_completion=False;self.fail_upstream=False;self.online=True;self.composer_ready=True
         self.c.put('/admin/tasks/'+self.task,json={'enabled':True}).raise_for_status()
         self.w=Worker(self.root/'journal',self.task,self.call)
     def tearDown(self): self.c.close();self.tmp.cleanup()
@@ -16,7 +16,7 @@ class WorkerTests(unittest.TestCase):
     def reply(self): return {'id':'chatcmpl-fixture0001','conversation_id':'fixture-conv-0001','choices':[{'finish_reason':'stop','message':{'role':'assistant','content':'synthetic test result'}}]}
     def call(self,base,path,body=None,timeout=20,method=None):
         if base==UPSTREAM:
-            if path=='/health': return {'status':'starting','chrome_running':self.online,'driver_connected':self.online,'open_breakers':[]}
+            if path=='/health': return {'status':'starting','chrome_running':self.online,'driver_connected':self.online,'composer_ready':self.composer_ready,'open_breakers':[]}
             self.posts+=1
             if self.fail_upstream: raise TimeoutError('synthetic uncertain POST')
             return self.reply()
@@ -36,6 +36,14 @@ class WorkerTests(unittest.TestCase):
         j=self.submit();self.fail_upstream=True;self.assertEqual(self.w.once(),'stalled');self.assertEqual(self.state(j)['status'],'stalled');self.w.once();self.assertEqual(self.posts,1)
     def test_not_ready_does_not_claim(self):
         j=self.submit();self.online=False;self.assertEqual(self.w.once(),'upstream_not_ready');self.assertEqual(self.state(j)['status'],'queued');self.assertEqual(self.posts,0)
+    def test_missing_composer_preserves_queue_until_ready(self):
+        j=self.submit();self.composer_ready=False
+        self.assertEqual(self.w.once(),'upstream_not_ready')
+        self.assertEqual(self.state(j)['status'],'queued');self.assertEqual(self.posts,0)
+        self.composer_ready=True
+        self.assertEqual(self.w.once(),'completed');self.assertEqual(self.posts,1)
+    def test_health_without_composer_field_is_not_ready(self):
+        self.assertFalse(ready(lambda *args: {'status':'healthy','chrome_running':True,'driver_connected':True,'open_breakers':[]}))
     def test_missing_completion_rejected(self):
         obj=self.reply();obj['choices'][0]['finish_reason']='length'
         with self.assertRaises(Uncertain): evidence(obj)
