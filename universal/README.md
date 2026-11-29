@@ -11,3 +11,12 @@
 5. 로컬 회귀시험은 저장소 루트에서 `cd universal && python -m unittest -v test_engine test_notifications`로 실행합니다.
 
 [API 계약](API.md)과 [기존 기능 브랜치의 한국어 API 안내서](../docs/HITEL_UNIVERSAL_AI_PUBLIC_API_GUIDE_KO.md)를 참조하십시오. 안내서에 나오는 과거 브랜치명은 실행 시 `restore/hitel-ai-batch-framework-20261129`로 지정하십시오.
+
+
+## 연결 사전검사 수정 브랜치 (2026-11-30)
+
+- 이 브랜치의 push는 오프라인 회귀시험만 수행합니다. 실제 시험은 승인된 프로젝트를 명시한 workflow_dispatch로 시작합니다. 기본 시험 ID는 `restore-live-check-20261129`입니다. 기존 restore 브랜치에는 이 변경이 적용되지 않았습니다.
+- 저장소 Actions 변수: `HITEL_ALLOW_LIVE=true`는 운영자 승인 후에만 설정합니다. `HITEL_API_BASE`는 승인된 HTTPS API의 `/integrations/v1/public`까지 포함한 주소이며 미설정이면 기존 Railway 주소를 유지합니다. 다른 원격 주소는 서버에서 승인한 `HITEL_OIDC_AUDIENCE`를 명시해야 합니다. 원격 POST는 기존 GitHub OIDC 인증을 유지합니다. `HITEL_LOCAL_SERVER`는 독립적으로 설정하며, self-hosted runner 선택과 동일하지 않습니다.
+- 새 POST 전 Task 상태, Task ID, enabled, worker heartbeat 및 미해결 stalled 작업을 검사합니다. 404, 미승인, 작업자 오프라인 또는 불명확한 상태에서는 전송하지 않습니다. 사전검사 실패는 기존 미확정 제출과 달리 POST 전에 발생하므로 설정 복구 후 다시 실행할 수 있습니다. 이미 전송을 시도한 요청은 기존 checkpoint를 대조하고 재전송하지 않습니다.
+- 거부된 프로젝트 또는 blocked 상태는 성공 종료로 표시하지 않습니다. 실패한 run에서 watchdog 후속 실행을 시작하지 않습니다. 선택한 프로젝트 ID는 후속 실행에도 유지합니다.
+- 실제 성공 기준: `state.json`의 `verified_ai_completed=1`, `status=complete` 및 `results.csv`의 `check-1,42`. 오프라인 시험은 실제 AI 완료를 증명하지 않습니다.
