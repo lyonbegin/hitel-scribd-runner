@@ -83,7 +83,9 @@ def preflight(p):
         raise PreflightBlocked("task disabled")
     if status.get("worker_heartbeat_recent") is not True:
         raise PreflightBlocked("worker not ready")
-    if status.get("counts",{}).get("stalled",0):
+    counts=status.get("counts") or {}
+    if not isinstance(counts,dict):raise PreflightBlocked("invalid task counts")
+    if counts.get("stalled",0):
         raise PreflightBlocked("task has unresolved stalled work")
     print("PREFLIGHT_READY",p["project_id"],flush=True)
 def submit(p,b,text):
@@ -209,7 +211,14 @@ def process(path,deadline):
 def main():
     deadline=time.monotonic()+int(os.getenv("HITEL_RUN_SECONDS","1200"))
     failures=0
-    for path in sorted((ROOT/"projects").glob("*/project.json")):
+    selected=os.getenv("HITEL_PROJECT_ID","")
+    paths=sorted((ROOT/"projects").glob("*/project.json"))
+    if selected:
+        paths=[p for p in paths if p.parent.name==selected]
+        if not paths:
+            print("PROJECT_NOT_FOUND",selected,flush=True)
+            return 1
+    for path in paths:
         if time.monotonic()>=deadline:break
         try:process(path,deadline)
         except (ValueError,Blocked) as e:
