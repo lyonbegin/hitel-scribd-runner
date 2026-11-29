@@ -43,7 +43,7 @@ def evidence(obj):
 def ready(call_fn=call):
     try:
         h=call_fn(UPSTREAM,'/health')
-        return h.get('status') in ('starting','healthy') and h.get('chrome_running') is True and h.get('driver_connected') is True and h.get('open_breakers')==[]
+        return h.get('status') in ('starting','healthy') and h.get('chrome_running') is True and h.get('driver_connected') is True and h.get('composer_ready') is True and h.get('open_breakers')==[]
     except Exception: return False
 
 class Worker:
