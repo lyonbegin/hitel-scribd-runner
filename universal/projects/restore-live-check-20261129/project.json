@@ -1,0 +1,17 @@
+{
+  "project_id": "restore-live-check-20261129",
+  "task_id": "restore-live-check-20261129",
+  "command": "start",
+  "provider": "hitel",
+  "batch_size": 1,
+  "prompt": "각 입력의 두 정수를 더하여 sum 필드에 숫자로 반환하십시오.",
+  "fields": {
+    "sum": "number"
+  },
+  "records": [
+    {
+      "record_id": "check-1",
+      "text": "19 + 23"
+    }
+  ]
+}
