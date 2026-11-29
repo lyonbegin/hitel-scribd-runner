@@ -2,7 +2,7 @@ name: HITEL Universal Actions backend
 run-name: HITEL Universal ${{ inputs.handoff || github.run_id }}
 on:
   push:
-    branches: [restore/hitel-ai-batch-framework-20261129]
+    branches: [fix/hitel-universal-live-preflight-20261130]
     paths: ['universal/engine.py', 'universal/notifications.py', 'universal/test_notifications.py', 'universal/test_engine.py', 'universal/watchdog.py', 'universal/projects/**', '.github/workflows/universal-ai.yml']
   workflow_dispatch:
     inputs:
@@ -12,6 +12,11 @@ on:
       depth:
         type: string
         default: '0'
+      project_id:
+        description: Approved project to execute
+        type: string
+        required: true
+        default: restore-live-check-20261129
 permissions:
   contents: write
   actions: write
@@ -36,7 +41,11 @@ jobs:
       - name: Run offline regression
         run: cd universal && python -m unittest -v test_engine test_notifications
       - name: Run durable project queue
+        if: github.event_name == 'workflow_dispatch'
         env:
+          HITEL_PROJECT_ID: ${{ inputs.project_id }}
+          HITEL_API_BASE: ${{ vars.HITEL_API_BASE }}
+          HITEL_OIDC_AUDIENCE: ${{ vars.HITEL_OIDC_AUDIENCE }}
           HITEL_LOCAL_SERVER: ${{ vars.HITEL_LOCAL_RUNNER != '' }}
           HITEL_ALLOW_LIVE: ${{ vars.HITEL_ALLOW_LIVE }}
           HITEL_EVENT_WEBHOOK_URL: ${{ secrets.HITEL_EVENT_WEBHOOK_URL }}
@@ -57,7 +66,7 @@ jobs:
           retention-days: 90
   watchdog:
     needs: run
-    if: always() && !cancelled()
+    if: github.event_name == 'workflow_dispatch' && success()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -68,5 +77,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           HANDOFF_DEPTH: ${{ inputs.depth || '0' }}
+          HITEL_PROJECT_ID: ${{ inputs.project_id }}
           HITEL_ALLOW_LIVE: ${{ vars.HITEL_ALLOW_LIVE }}
         run: python universal/watchdog.py
