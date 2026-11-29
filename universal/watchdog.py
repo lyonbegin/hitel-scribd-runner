@@ -3,9 +3,12 @@ import json,os,pathlib,subprocess
 from engine import sha,definition,read,ROOT,live_allowed
 def gh(*args):return subprocess.check_output(["gh","api",*args],text=True)
 def pending():
+    selected=os.getenv("HITEL_PROJECT_ID","")
     for p in (ROOT/"projects").glob("*/project.json"):
+        if selected and p.parent.name!=selected:continue
         project=read(p)
         if project.get("command")!="start":continue
+        if project.get("provider")=="hitel" and not live_allowed(project):continue
         s=ROOT/"state"/p.parent.name/"state.json"
         if not s.exists():
             if project.get("provider")=="mock" or live_allowed(project):return True
@@ -27,7 +30,7 @@ def main():
         if observed():print("WATCHDOG_CHILD_EXISTS");return
     except subprocess.CalledProcessError:
         print("WATCHDOG_DISPATCH_NOT_REGISTERED_OR_UNAUTHORIZED");return
-    payload={"ref":branch,"inputs":{"handoff":token,"depth":str(depth+1)}}
+    payload={"ref":branch,"inputs":{"handoff":token,"depth":str(depth+1),"project_id":os.getenv("HITEL_PROJECT_ID","")}}
     r=subprocess.run(["gh","api","-X","POST",endpoint+"/dispatches","--input","-"],input=json.dumps(payload),text=True)
     if r.returncode==0:print("WATCHDOG_DISPATCH_ACCEPTED")
     else:
