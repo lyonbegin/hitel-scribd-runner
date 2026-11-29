@@ -10,6 +10,6 @@ ARG UPSTREAM_COMMIT=497527dceabfa3f95961e23c291e618c5570f1ac
 RUN git clone --no-checkout https://github.com/Octo-Lex/ChatGPT-Web2API.git /tmp/vendor && git -C /tmp/vendor checkout --detach "$UPSTREAM_COMMIT" && test "$(git -C /tmp/vendor rev-parse HEAD)" = "$UPSTREAM_COMMIT" && python /tmp/patch_vendor.py /tmp/vendor && pip install --no-cache-dir /tmp/vendor && rm -rf /tmp/vendor
 COPY server ./server
 COPY runtime ./runtime
-RUN chmod 755 /app/runtime/*.sh
+RUN sed -i 's/\r$//' /app/runtime/*.sh && chmod 755 /app/runtime/*.sh && test -s /app/runtime/entrypoint.sh && /bin/sh -n /app/runtime/entrypoint.sh
 EXPOSE 8080
 ENTRYPOINT ["/usr/bin/tini","-s","--","/app/runtime/entrypoint.sh"]
