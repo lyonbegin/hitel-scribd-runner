@@ -1,0 +1,75 @@
+name: ChatGPT live DOM inspection
+on:
+  push:
+    branches: [fix/web2-composer-readiness-20261130]
+    paths: ['.github/workflows/chatgpt-live-dom-inspection.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Install browser tooling
+        run: |
+          python -m pip install playwright
+          google-chrome --version
+      - name: Inspect real public ChatGPT page
+        run: |
+          mkdir -p evidence
+          python -u - <<'PY'
+          import asyncio, json
+          from pathlib import Path
+          from playwright.async_api import async_playwright
+          JS = """() => {
+            const visible = e => !!(e.getClientRects().length && e.offsetWidth && e.offsetHeight && getComputedStyle(e).visibility === 'visible' && !e.closest('[hidden],[inert],[aria-hidden=true]'));
+            const describe = e => ({
+              tag:e.tagName.toLowerCase(), id:e.id, role:e.getAttribute('role'),
+              name:e.getAttribute('name'), type:e.getAttribute('type'),
+              testid:e.getAttribute('data-testid'), aria_label:e.getAttribute('aria-label'),
+              placeholder:e.getAttribute('placeholder'), editable:e.isContentEditable,
+              disabled:!!e.disabled, visible:visible(e),
+              class_name:typeof e.className === 'string' ? e.className.slice(0,300) : null,
+              form: e.closest('form') ? {id:e.closest('form').id,testid:e.closest('form').getAttribute('data-testid')} : null,
+              html:e.cloneNode(false).outerHTML.slice(0,800)
+            });
+            return {
+              path:location.pathname, title:document.title, ready:document.readyState,
+              editors:Array.from(document.querySelectorAll('textarea,input,[contenteditable],[role=textbox]')).slice(0,80).map(describe),
+              buttons:Array.from(document.querySelectorAll('button,[role=button],input[type=submit]')).filter(visible).slice(0,120).map(describe),
+              forms:Array.from(document.forms).map(describe),
+              frames:Array.from(document.querySelectorAll('iframe')).map(e=>({title:e.title,visible:visible(e)})),
+              selector_counts:Object.fromEntries(['#prompt-textarea','div.ProseMirror[contenteditable=true]','textarea#prompt-textarea','button[data-testid=send-button]','button[aria-label*="Send" i]','form button[type=submit]'].map(s=>[s,Array.from(document.querySelectorAll(s)).filter(visible).length]))
+            };
+          }"""
+          async def main():
+            report=[]
+            async with async_playwright() as p:
+              browser=await p.chromium.launch(channel="chrome",headless=True)
+              page=await browser.new_page(locale="en-US")
+              for i,url in enumerate(["https://chatgpt.com/","https://chatgpt.com/?model=auto"]):
+                entry={"requested_url":url}
+                try:
+                  response=await page.goto(url,wait_until="domcontentloaded",timeout=45000)
+                  entry["http_status"]=response.status if response else None
+                  await page.wait_for_timeout(8000)
+                  entry["dom"]=await page.evaluate(JS)
+                  await page.screenshot(path=f"evidence/page-{i}.png")
+                except Exception as exc:
+                  entry["error"]=str(exc)[:500]
+                report.append(entry)
+                print(json.dumps(entry,ensure_ascii=False,indent=2),flush=True)
+              await browser.close()
+            Path("evidence/dom.json").write_text(json.dumps(report,indent=2,ensure_ascii=False))
+            if not any(x.get("dom",{}).get("editors") for x in report):
+              raise SystemExit("LIVE_EDITOR_NOT_OBSERVED: inspect recorded HTTP status and page")
+          asyncio.run(main())
+          PY
+      - name: Upload DOM evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt-live-dom-evidence
+          path: evidence/
+          retention-days: 3
