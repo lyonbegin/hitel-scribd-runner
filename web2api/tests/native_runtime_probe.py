@@ -21,7 +21,7 @@ def probe(base,path):
         obj=call(base,path,timeout=3)
         if not isinstance(obj,dict):
             return {"unavailable":"invalid_response"}
-        keys=("status","chrome_running","cdp_connected","driver_connected","composer_ready","open_breakers","worker_heartbeat_recent","initialization_state","request_ready")
+        keys=("status","chrome_running","cdp_connected","driver_connected","composer_ready","open_breakers","worker_heartbeat_recent","initialization_state","request_ready","request_admission_ready")
         return {"http":200,**{k:obj[k] for k in keys if k in obj}}
     except urllib.error.HTTPError as e:
         return {"http":e.code}
@@ -49,7 +49,7 @@ def main():
         if b.get("initialization_state")=="failed":
             break
         if (a.get("http")==200 and c.get("http")==200 and b.get("http")==200
-            and b.get("request_ready") is True
+            and b.get("request_admission_ready") is True
             and b.get("chrome_running") is True and b.get("driver_connected") is True
             and b.get("composer_ready") is True and b.get("open_breakers")==[]
             and w.get("worker_heartbeat_recent") is True):
@@ -59,12 +59,12 @@ def main():
         b=probe(UPSTREAM,"/health")
     if not listener_observed:
         raise SystemExit("NATIVE_LISTENERS_NOT_READY")
-    if b.get("request_ready") is not True or w.get("worker_heartbeat_recent") is not True:
+    if b.get("request_admission_ready") is not True or w.get("worker_heartbeat_recent") is not True:
         emit("NATIVE_STARTUP_ONLY",listener_verified=True,driver_connected=transport_observed,
              session_initialization=b.get("initialization_state"),request_ready=False,
              actual_question_submitted=False)
         raise SystemExit("NATIVE_REQUEST_NOT_READY; NO_AUTHENTICATED_E2E_CLAIM")
-    emit("NATIVE_RUNTIME_READY",fresh_profile=True)
+    emit("NATIVE_RUNTIME_READY",fresh_profile=True,request_admission_ready=True,session_initialized=b.get("request_ready") is True)
     request_id="native-"+uuid.uuid4().hex
     body={"request_id":request_id,"room_name":"native-single-guest-diagnostic","text":"What is 17 + 25? Reply with only the number."}
     try:
