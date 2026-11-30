@@ -72,6 +72,33 @@ async def main():
         await d.dom.click_send()
         assert await page.locator("body").get_attribute("data-sent") == "without-button"
         print("PASS source-described send button without legacy testid", flush=True)
+        # Sanitized structure from the supplied Korean UI. No live user content.
+        for variant in ("exact", "renamed", "structural"):
+            attrs = {
+                "exact": 'class="ProseMirror" data-composer-markdown="" role="textbox" aria-multiline="true"',
+                "renamed": 'class="random-v2" role="textbox" aria-multiline="true"',
+                "structural": 'class="random-v3"'
+            }[variant]
+            label = 'aria-label="보내기"' if variant == "exact" else ''
+            form = '<form data-chatgpt-composer><fieldset><div contenteditable="true" '+attrs+'></div><button type="button" data-composer-voice-start="true">Voice</button></fieldset></form>'
+            await page.set_content('<style>[contenteditable=true]{min-height:30px;min-width:200px}</style><main><div style="display:none">'+form+'</div><div style="opacity:0">'+form+'</div>'+form+'<form><button type="submit" aria-label="Send">Unrelated</button></form></main>')
+            await page.evaluate("""(label) => {
+                const f = Array.from(document.forms).find(f => f.querySelector('[contenteditable]')?.offsetHeight && !f.closest('[style*="opacity:0"]'));
+                const e = f.querySelector('[contenteditable]');
+                e.addEventListener('input', () => {
+                    const b=f.querySelector('button');
+                    b.removeAttribute('data-composer-voice-start');
+                    b.type='submit';
+                    if(label) b.setAttribute('aria-label','보내기');
+                    b.textContent='Submit';
+                });
+                f.addEventListener('submit',ev=>{ev.preventDefault();document.body.dataset.sent=e.innerText});
+            }""", bool(label))
+            assert await d.dom._has_composer(), variant
+            await d.dom.type_message("실제 구조 확인")
+            await d.dom.click_send()
+            assert await page.locator("body").get_attribute("data-sent") == "실제 구조 확인", variant
+            print("PASS Korean UI structure", variant, flush=True)
         for markup in [
             '<textarea id="prompt-textarea" style="display:none"></textarea>',
             '<div class="ProseMirror" contenteditable="true"></div><div class="ProseMirror" contenteditable="true"></div>',
