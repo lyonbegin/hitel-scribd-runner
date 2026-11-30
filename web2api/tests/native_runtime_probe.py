@@ -21,7 +21,7 @@ def probe(base,path):
         obj=call(base,path,timeout=3)
         if not isinstance(obj,dict):
             return {"unavailable":"invalid_response"}
-        keys=("status","chrome_running","cdp_connected","driver_connected","composer_ready","open_breakers","worker_heartbeat_recent")
+        keys=("status","chrome_running","cdp_connected","driver_connected","composer_ready","open_breakers","worker_heartbeat_recent","initialization_state","request_ready")
         return {"http":200,**{k:obj[k] for k in keys if k in obj}}
     except urllib.error.HTTPError as e:
         return {"http":e.code}
@@ -32,21 +32,39 @@ def main():
     task=os.environ["HITEL_TASK_ID"]
     begin=time.monotonic()
     deadline=begin+120
+    listener_observed=False
+    transport_observed=False
     while time.monotonic()<deadline:
         a=probe(LOCAL,"/health")
         b=probe(UPSTREAM,"/health")
         c=probe("http://127.0.0.1:9222","/json/version")
         w=probe(LOCAL,PREFIX+"/isolated/tasks/"+task+"/status")
         emit("NATIVE_HEALTH",elapsed=round(time.monotonic()-begin,1),api=a,adapter=b,cdp=c,worker=w)
+        if not listener_observed and a.get("http")==200 and b.get("http")==200 and c.get("http")==200:
+            listener_observed=True
+            emit("NATIVE_LISTENERS_READY",session_initialization=b.get("initialization_state"),request_ready=b.get("request_ready"))
+        if listener_observed and not transport_observed and b.get("driver_connected") is True:
+            transport_observed=True
+            emit("NATIVE_CDP_DRIVER_CONNECTED",session_initialization=b.get("initialization_state"))
+        if b.get("initialization_state")=="failed":
+            break
         if (a.get("http")==200 and c.get("http")==200 and b.get("http")==200
+            and b.get("request_ready") is True
             and b.get("chrome_running") is True and b.get("driver_connected") is True
             and b.get("composer_ready") is True and b.get("open_breakers")==[]
             and w.get("worker_heartbeat_recent") is True):
             break
         time.sleep(2)
     else:
-        raise SystemExit("NATIVE_RUNTIME_NOT_READY")
-    emit("NATIVE_RUNTIME_READY",authenticated=False)
+        b=probe(UPSTREAM,"/health")
+    if not listener_observed:
+        raise SystemExit("NATIVE_LISTENERS_NOT_READY")
+    if b.get("request_ready") is not True or w.get("worker_heartbeat_recent") is not True:
+        emit("NATIVE_STARTUP_ONLY",listener_verified=True,driver_connected=transport_observed,
+             session_initialization=b.get("initialization_state"),request_ready=False,
+             actual_question_submitted=False)
+        raise SystemExit("NATIVE_REQUEST_NOT_READY; NO_AUTHENTICATED_E2E_CLAIM")
+    emit("NATIVE_RUNTIME_READY",fresh_profile=True)
     request_id="native-"+uuid.uuid4().hex
     body={"request_id":request_id,"room_name":"native-single-guest-diagnostic","text":"What is 17 + 25? Reply with only the number."}
     try:
@@ -74,7 +92,7 @@ def main():
             ok=(isinstance(text,str) and text.strip()=="42" and obj.get("verified_live") is True)
             emit("GUEST_API_RESULT",expected="42",exact_match=ok,
                 public_answer=text if ok else None,conversation_id_present=bool(obj.get("upstream_conversation_id")),
-                response_id_present=bool(obj.get("upstream_response_id")),authenticated=False)
+                response_id_present=bool(obj.get("upstream_response_id")),fresh_profile=True)
             if not ok: raise SystemExit("GUEST_API_RESULT_NOT_VERIFIED")
             return
         if status in ("stalled","abandoned","failed"):
