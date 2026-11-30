@@ -63,7 +63,7 @@ async def main():
                 return
             item["finished"] = True
             mime = item["mime"].lower()
-            if item["status"] == 200 and ("json" in mime or "event-stream" in mime):
+            if item["status"] == 200 and "conversation" in item["path"] and ("ndjson" in mime or "event-stream" in mime):
                 try:
                     response = await session.send("Network.getResponseBody", {"requestId": rid})
                     import base64
@@ -76,12 +76,17 @@ async def main():
                             result = parser.result()
                             item["sse_events"] = parser.events
                             item["final_verified"] = bool(result and result["text"].strip() == nonce)
-                        else:
-                            value = json.loads(data)
-                            item["json_shape"] = type(value).__name__
-                            if isinstance(value, dict):
-                                # Only schema names from an explicit allowlist.
-                                item["schema_keys"] = sorted(set(value) & {"message","messages","conversation_id","type","status","content","error","data","result","response","choices","done"})
+                        elif "ndjson" in mime:
+                            # Frame each JSON line independently. Log schema only;
+                            # never log response contents or hidden model output.
+                            rows = [json.loads(line) for line in data.splitlines() if line.strip()]
+                            item["ndjson_lines"] = len(rows)
+                            item["ndjson_object_lines"] = sum(isinstance(row, dict) for row in rows)
+                            item["ndjson_shapes"] = sorted({type(row).__name__ for row in rows})
+                            allowed = {"message","messages","conversation_id","type","status","content","error","data","result","response","choices","done","event","op","path","value","role","author","channel","end_turn"}
+                            item["schema_keys"] = sorted({k for row in rows if isinstance(row, dict) for k in row if k in allowed})
+                            # A completed transfer alone is not a final assistant
+                            # message. Keep the strict final-answer check separate.
                 except Exception as exc:
                     item["body_check"] = type(exc).__name__
             print("NETWORK_FINISHED", json.dumps(item), flush=True)
