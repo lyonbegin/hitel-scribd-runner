@@ -1,4 +1,4 @@
-name: ChatGPT live DOM inspection
+name: ChatGPT live DOM inspection (Xvfb headed Chrome)
 on:
   workflow_dispatch:
 permissions:
@@ -11,12 +11,15 @@ jobs:
       - name: Install browser tooling
         run: |
           python -m pip install playwright
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth
           google-chrome --version
+          command -v Xvfb
       - name: Inspect real public ChatGPT page
         run: |
           mkdir -p evidence
-          python -u - <<'PY'
-          import asyncio, json
+          xvfb-run -a -s '-screen 0 1440x900x24' python -u - <<'PY'
+          import asyncio, json, os
           from pathlib import Path
           from playwright.async_api import async_playwright
           JS = """() => {
@@ -43,7 +46,8 @@ jobs:
           async def main():
             report=[]
             async with async_playwright() as p:
-              browser=await p.chromium.launch(channel="chrome",headless=True)
+              print("DISPLAY", os.environ.get("DISPLAY"), "HEADLESS", False, flush=True)
+              browser=await p.chromium.launch(channel="chrome",headless=False)
               page=await browser.new_page(locale="en-US")
               for i,url in enumerate(["https://chatgpt.com/","https://chatgpt.com/?model=auto"]):
                 entry={"requested_url":url}
@@ -51,6 +55,16 @@ jobs:
                   response=await page.goto(url,wait_until="domcontentloaded",timeout=45000)
                   entry["http_status"]=response.status if response else None
                   await page.wait_for_timeout(8000)
+                  if entry["http_status"] is not None and entry["http_status"] >= 400:
+                    entry["dom"]=await page.evaluate(JS)
+                    await page.screenshot(path=f"evidence/page-{i}.png")
+                    report.append(entry)
+                    print(json.dumps(entry,ensure_ascii=False,indent=2),flush=True)
+                    break
+                  editors=page.locator("form[data-chatgpt-composer] [contenteditable=true], div.ProseMirror[contenteditable=true], textarea#prompt-textarea").filter(visible=True)
+                  if await editors.count()==1:
+                    await editors.first.fill("DOM inspection only")
+                    await page.wait_for_timeout(1000)
                   entry["dom"]=await page.evaluate(JS)
                   await page.screenshot(path=f"evidence/page-{i}.png")
                 except Exception as exc:
@@ -65,7 +79,7 @@ jobs:
                 raise SystemExit("LIVE_PAGE_BLOCKED: HTTP " + str(entry.get("http_status")))
               if not any(e.get("visible") and (e.get("editable") or e.get("tag")=="textarea") for e in dom.get("editors",[])):
                 raise SystemExit("LIVE_EDITOR_NOT_OBSERVED")
-              if not any(e.get("visible") and (e.get("testid")=="send-button" or "send" in (e.get("aria_label") or "").lower()) for e in dom.get("buttons",[])):
+              if not any(e.get("visible") and (e.get("testid")=="send-button" or "send" in (e.get("aria_label") or "").lower() or (e.get("type")=="submit" and e.get("aria_label")=="보내기")) for e in dom.get("buttons",[])):
                 raise SystemExit("LIVE_SEND_BUTTON_NOT_OBSERVED")
             print("LIVE_EDITOR_AND_SEND_BUTTON_OBSERVED")
           asyncio.run(main())
