@@ -32,6 +32,7 @@ async def main():
 
         cases = [
             ("legacy", '<textarea id="prompt-textarea"></textarea>'),
+            ("guest-mobile", '<textarea id="mobile-composer-prompt" data-mobile-composer-prompt name="prompt" aria-label="Chat with ChatGPT" placeholder="Ask ChatGPT" required></textarea>'),
             ("prosemirror", '<div id="prompt-textarea" class="ProseMirror" contenteditable="true" role="textbox"></div>'),
             ("no-role", '<div id="prompt-textarea" contenteditable="true"></div>'),
             ("named-textarea", '<textarea name="prompt-textarea"></textarea>'),
