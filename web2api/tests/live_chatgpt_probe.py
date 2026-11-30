@@ -37,7 +37,7 @@ async def main():
         d.dom = ChatGPTDom(d)
         # Observe only the browser's normal requests. No replay, headers,
         # cookies, private request payloads, or raw response content in logs.
-        from chatgpt_web2api.hitel_stream_capture import FinalText, SSE
+        from chatgpt_web2api.hitel_stream_capture import FinalText, SSE, NDJSONFinal
         observed = {}
         tasks = set()
         armed = False
@@ -85,8 +85,17 @@ async def main():
                             item["ndjson_shapes"] = sorted({type(row).__name__ for row in rows})
                             allowed = {"message","messages","conversation_id","type","status","content","error","data","result","response","choices","done","event","op","path","value","role","author","channel","end_turn"}
                             item["schema_keys"] = sorted({k for row in rows if isinstance(row, dict) for k in row if k in allowed})
-                            # A completed transfer alone is not a final assistant
-                            # message. Keep the strict final-answer check separate.
+                            decoder = NDJSONFinal()
+                            decoder.feed(data)
+                            decoder.finish()
+                            item["revision_modes"] = sorted(decoder.modes)
+                            item["terminal_observed"] = decoder.terminal
+                            item["end_observed"] = decoder.done
+                            item["assistant_start_observed"] = bool(decoder.started or decoder.started_without_id)
+                            item["completed_content_count"] = sum(m["status"] == "complete" for m in decoder.messages.values())
+                            result = decoder.result()
+                            item["final_verified"] = bool(result and result["text"].strip() == nonce)
+                            print("LIVE_NETWORK_FINAL_VERIFIED", item["final_verified"], flush=True)
                 except Exception as exc:
                     item["body_check"] = type(exc).__name__
             print("NETWORK_FINISHED", json.dumps(item), flush=True)
@@ -156,9 +165,8 @@ async def main():
                 if visible and not reported_visible:
                     print("LIVE_VISIBLE_EXPECTED_TEXT", json.dumps(visible), flush=True)
                     reported_visible = True
-                if visible and (any(v["final_verified"] for v in observed.values() if "final_verified" in v)
-                                or any(v["in_assistant_unit"] and v["complete"] for v in visible)):
-                    print(json.dumps({"live_guest_reply_verified": True, "authenticated_web2api_verified": False, "fly_deployed": False}), flush=True)
+                if any(v.get("final_verified") is True for v in observed.values()):
+                    print(json.dumps({"live_guest_reply_verified": True, "network_final_verified": True, "authenticated_web2api_verified": False, "fly_deployed": False}), flush=True)
                     return
                 await asyncio.sleep(1)
             print("NETWORK_SUMMARY", json.dumps(list(observed.values())), flush=True)
