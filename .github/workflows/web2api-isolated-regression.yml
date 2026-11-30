@@ -42,6 +42,7 @@ jobs:
             python /tests/test_composer_browser.py
           '
       - name: Live ChatGPT guest DOM smoke (not a fixture)
+        if: github.event_name == 'workflow_dispatch'
         run: |
           docker run --rm --entrypoint /bin/sh -v "$PWD/web2api/tests:/tests:ro" web2-regression:local -ec '
             apt-get update -qq
