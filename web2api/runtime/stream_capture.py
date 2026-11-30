@@ -115,6 +115,73 @@ class SSE:
             elif line.startswith('event:'): self.name=line[6:].lstrip(' ')
             elif line.startswith('data:'): self.lines.append(line[5:].removeprefix(' '))
 
+class NDJSONFinal:
+    """Decode the observed guest conversation response, not hidden activity.
+    Only a completed content record with explicit assistant-start evidence
+    and terminal events is eligible. Unknown revision modes fail closed.
+    """
+    def __init__(self):
+        self.cid=None; self.started=set(); self.started_without_id=False
+        self.messages={}; self.terminal=False; self.done=False
+        self.events=0; self.failed=False; self.buf=b''; self.size=0
+        self.modes=set()
+    def feed(self,data):
+        self.size+=len(data)
+        if self.size>LIMIT*8: raise StreamError('NDJSON_BYTE_LIMIT')
+        self.buf+=data
+        while b'\n' in self.buf:
+            line,self.buf=self.buf.split(b'\n',1)
+            if line.strip(): self.record(json.loads(line))
+    def finish(self):
+        if self.buf.strip(): self.record(json.loads(self.buf))
+        self.buf=b''
+    def record(self,obj):
+        self.events+=1
+        if self.events>50000 or not isinstance(obj,dict):
+            raise StreamError('NDJSON_INVALID_RECORD')
+        t=obj.get('type'); detail=obj.get('detail')
+        if not isinstance(detail,dict): detail={}
+        cid=detail.get('conversationId')
+        if cid is not None:
+            if not isinstance(cid,str) or not ID.fullmatch(cid) or (self.cid and cid!=self.cid):
+                raise StreamError('NDJSON_CONVERSATION_MISMATCH')
+            self.cid=cid
+        if t=='error' or obj.get('error'): self.failed=True
+        if t=='control':
+            kind=detail.get('kind')
+            if kind=='assistant-content-started':
+                mid=detail.get('messageId')
+                if isinstance(mid,str) and ID.fullmatch(mid): self.started.add(mid)
+                elif mid is None: self.started_without_id=True
+            elif kind=='terminal-received': self.terminal=True
+        elif t=='end': self.done=True
+        elif t=='content':
+            mid=obj.get('messageId'); rev=obj.get('revision'); mode=obj.get('mode')
+            text=obj.get('markdown'); status=obj.get('status')
+            if isinstance(mode,str) and re.fullmatch(r'[a-zA-Z_-]{1,32}',mode): self.modes.add(mode)
+            if not isinstance(mid,str) or not ID.fullmatch(mid) or type(rev) is not int or not isinstance(text,str):
+                return
+            if len(text.encode())>LIMIT: raise StreamError('NDJSON_TEXT_LIMIT')
+            previous=self.messages.get(mid)
+            if previous and rev<=previous['revision']: return
+            # Do not assume that a patch is a full snapshot. Support only
+            # explicitly named snapshot/replace modes or append with a matching base.
+            if mode in ('replace','snapshot','full'):
+                full=text
+            elif mode=='append' and previous and previous['text'] is not None and obj.get('baseRevision')==previous['revision']:
+                full=previous['text']+text
+            else:
+                full=None
+            if full is not None and len(full.encode())>LIMIT: raise StreamError('NDJSON_TEXT_LIMIT')
+            self.messages[mid]={'revision':rev,'text':full,'status':status}
+    def result(self):
+        if self.failed: raise StreamError('NDJSON_REMOTE_ERROR')
+        if not (self.done and self.terminal and self.cid): return None
+        candidates=[(mid,m) for mid,m in self.messages.items() if m['status']=='complete' and m['text'] and m['text'].strip() and (mid in self.started or (self.started_without_id and len(self.messages)==1))]
+        if len(candidates)!=1: raise StreamError('NDJSON_FINAL_AMBIGUOUS_OR_MISSING')
+        mid,m=candidates[0]
+        return {'conversation_id':self.cid,'message_id':mid,'text':m['text']}
+
 class NetworkTurn:
     """Observer on the existing CDP event dispatch; no private HTTP replay.
     Scope.future is supplied by the already-installed browser identity listener.
@@ -123,7 +190,7 @@ class NetworkTurn:
     EVENTS=('Network.requestWillBeSent','Network.responseReceived','Network.eventSourceMessageReceived','Network.dataReceived','Network.loadingFinished','Network.loadingFailed')
     def __init__(self, driver, scope):
         self.d=driver;self.scope=scope;self.old={};self.event=FinalText();self.raw=FinalText();self.sse=SSE(self.raw)
-        self.request_id=None;self.response=None;self.finished=False;self.failure=None;self.raw_error=None;self.event_error=None
+        self.ndjson=None;self.request_id=None;self.response=None;self.finished=False;self.failure=None;self.raw_error=None;self.event_error=None
         self.enable_task=None;self.pending=[];self.pending_size=0;self.raw_enabled=False;self.closed=False
         self.candidates=set(); self.early=[]; self.early_bytes=0
     def attach(self):
@@ -170,7 +237,8 @@ class NetworkTurn:
         if key=='Network.responseReceived':
             r=p.get('response') or {};self.response=(r.get('status'),r.get('mimeType',''))
             LOG.info('stream HTTP status=%s mime=%s',self.response[0],self.response[1])
-            if self.response[0]!=200 or 'event-stream' not in self.response[1].lower(): self.failure='STREAM_HTTP_OR_MIME';return
+            if self.response[0]!=200 or not any(x in self.response[1].lower() for x in ('event-stream','ndjson')): self.failure='STREAM_HTTP_OR_MIME';return
+            if 'ndjson' in self.response[1].lower(): self.ndjson=NDJSONFinal()
             if self.enable_task is None: self.enable_task=asyncio.create_task(self.enable_raw())
         elif key=='Network.eventSourceMessageReceived':
             if not self.event_error:
@@ -179,7 +247,7 @@ class NetworkTurn:
         elif key=='Network.dataReceived' and p.get('data'):
             try:
                 b=base64.b64decode(p['data'],validate=True)
-                if self.raw_enabled: self.sse.feed(b)
+                if self.raw_enabled: (self.ndjson or self.sse).feed(b)
                 else:
                     self.pending_size+=len(b)
                     if self.pending_size>LIMIT*8: raise StreamError('STREAM_BYTE_LIMIT')
@@ -190,8 +258,9 @@ class NetworkTurn:
     async def enable_raw(self):
         try:
             r=await self.d._cdp('Network.streamResourceContent',{'requestId':self.request_id},timeout=10)
-            self.sse.feed(base64.b64decode(r.get('bufferedData',''),validate=True))
-            for b in self.pending: self.sse.feed(b)
+            decoder=self.ndjson or self.sse
+            decoder.feed(base64.b64decode(r.get('bufferedData',''),validate=True))
+            for b in self.pending: decoder.feed(b)
             self.pending.clear();self.raw_enabled=True
         except Exception as exc:
             self.raw_error=type(exc).__name__;LOG.warning('raw stream unavailable: %s',self.raw_error)
@@ -205,7 +274,7 @@ class NetworkTurn:
                 LOG.info('stream waiting elapsed_s=%.1f http=%s event_count=%d raw_count=%d network_finished=%s event_error=%s raw_error=%s',loop.time()-start,self.response[0] if self.response else None,self.event.events,self.raw.events,self.finished,self.event_error,self.raw_error)
                 next_log=loop.time()+10
             if self.failure: raise StreamError(self.failure)
-            for reader,error in ((self.event,self.event_error),(self.raw,self.raw_error)):
+            for reader,error in ((self.ndjson,self.raw_error),) if self.ndjson else ((self.event,self.event_error),(self.raw,self.raw_error)):
                 if not error:
                     try: result=reader.result()
                     except StreamError as e:
@@ -223,7 +292,10 @@ class NetworkTurn:
                 try:
                     r=await self.d._cdp('Network.getResponseBody',{'requestId':self.request_id},timeout=10)
                     body=r.get('body',''); data=base64.b64decode(body,validate=True) if r.get('base64Encoded') else body.encode()
-                    replay=FinalText(); SSE(replay).feed(data);result=replay.result()
+                    if self.ndjson:
+                        replay=NDJSONFinal(); replay.feed(data); replay.finish(); result=replay.result()
+                    else:
+                        replay=FinalText(); SSE(replay).feed(data);result=replay.result()
                     if result and self.response and self.response[0]==200: return result
                 except Exception as exc: LOG.warning('completed response read unavailable: %s',type(exc).__name__)
                 raise StreamError('STREAM_ENDED_WITHOUT_FINAL')
