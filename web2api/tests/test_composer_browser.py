@@ -56,6 +56,22 @@ async def main():
             await d.dom.click_send()
             assert await page.locator("output").text_content() == prompt, (i, name, "send mismatch")
             print(f"PASS {i+1:03d}/100 {name}", flush=True)
+        # Original source documents a send button without legacy testid.
+        # A named textarea can be ready even before any send button exists.
+        await page.set_content('<main><form><textarea name="prompt-textarea"></textarea></form></main>')
+        assert await d.dom._has_composer(), "named composer incorrectly depends on send button"
+        await d.dom.type_message("without-button")
+        assert await page.locator("textarea").input_value() == "without-button"
+        await page.evaluate("""() => {
+            const f=document.querySelector('form');
+            const b=document.createElement('button');
+            b.type='submit';b.setAttribute('aria-label','Send message');
+            b.textContent='Send';f.append(b);
+            f.addEventListener('submit', e=>{e.preventDefault();document.body.dataset.sent=f.querySelector('textarea').value;});
+        }""")
+        await d.dom.click_send()
+        assert await page.locator("body").get_attribute("data-sent") == "without-button"
+        print("PASS source-described send button without legacy testid", flush=True)
         for markup in [
             '<textarea id="prompt-textarea" style="display:none"></textarea>',
             '<div class="ProseMirror" contenteditable="true"></div><div class="ProseMirror" contenteditable="true"></div>',
