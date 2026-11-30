@@ -39,7 +39,7 @@ async def main():
         ]
         for i in range(100):
             name, markup = cases[i % len(cases)]
-            await page.set_content('<main><form>' + markup +
+            await page.set_content('<style>[contenteditable=true]{min-height:24px;min-width:200px}</style><main><form>' + markup +
                 '<button type="submit" data-testid="send-button" aria-label="Send">Send</button></form><output></output></main>')
             await page.evaluate("""() => {
               const f = document.querySelector('form');
@@ -61,7 +61,7 @@ async def main():
             '<div class="ProseMirror" contenteditable="true"></div><div class="ProseMirror" contenteditable="true"></div>',
             '<input name="search">',
         ]:
-            await page.set_content(markup)
+            await page.set_content('<style>[contenteditable=true]{min-height:24px;min-width:200px}</style>' + markup)
             assert not await d.dom._has_composer(), "unsafe candidate accepted"
         await browser.close()
         print(json.dumps({"local_browser_cases":100,"live_chatgpt_verified":False,"fly_deployed":False}))
