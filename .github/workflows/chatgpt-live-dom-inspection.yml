@@ -1,8 +1,5 @@
 name: ChatGPT live DOM inspection
 on:
-  push:
-    branches: [fix/web2-composer-readiness-20261130]
-    paths: ['.github/workflows/chatgpt-live-dom-inspection.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -62,8 +59,15 @@ jobs:
                 print(json.dumps(entry,ensure_ascii=False,indent=2),flush=True)
               await browser.close()
             Path("evidence/dom.json").write_text(json.dumps(report,indent=2,ensure_ascii=False))
-            if not any(x.get("dom",{}).get("editors") for x in report):
-              raise SystemExit("LIVE_EDITOR_NOT_OBSERVED: inspect recorded HTTP status and page")
+            for entry in report:
+              dom=entry.get("dom",{})
+              if not isinstance(entry.get("http_status"),int) or entry["http_status"] >= 400:
+                raise SystemExit("LIVE_PAGE_BLOCKED: HTTP " + str(entry.get("http_status")))
+              if not any(e.get("visible") and (e.get("editable") or e.get("tag")=="textarea") for e in dom.get("editors",[])):
+                raise SystemExit("LIVE_EDITOR_NOT_OBSERVED")
+              if not any(e.get("visible") and (e.get("testid")=="send-button" or "send" in (e.get("aria_label") or "").lower()) for e in dom.get("buttons",[])):
+                raise SystemExit("LIVE_SEND_BUTTON_NOT_OBSERVED")
+            print("LIVE_EDITOR_AND_SEND_BUTTON_OBSERVED")
           asyncio.run(main())
           PY
       - name: Upload DOM evidence
