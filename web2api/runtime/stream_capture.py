@@ -67,20 +67,41 @@ class FinalText:
                 if not isinstance(mid, str) or not ID.fullmatch(mid):
                     raise StreamError('STREAM_BAD_MESSAGE_ID')
                 parts = content.get('parts') or []
-                if len(parts) > 1 or any(not isinstance(p, str) for p in parts):
+                if not isinstance(parts,list) or len(parts)>256 or any(not isinstance(p, str) for p in parts):
                     raise StreamError('STREAM_UNSUPPORTED_CONTENT')
                 meta = m.get('metadata') or {}
                 self.current = mid
-                self.messages[mid] = {'text': ''.join(parts), 'status': m.get('status'), 'end': m.get('end_turn'), 'hidden': bool(meta.get('is_visually_hidden_from_conversation')), 'complete': meta.get('is_complete')}
+                self.messages[mid] = {'parts': list(parts), 'text': ''.join(parts), 'status': m.get('status'), 'end': m.get('end_turn'), 'hidden': bool(meta.get('is_visually_hidden_from_conversation')), 'complete': meta.get('is_complete')}
         patches = v if isinstance(v, list) else [obj] if 'p' in obj else []
         if self.current and patches:
             target = self.messages[self.current]
             for p in patches:
                 if not isinstance(p, dict): continue
                 path, op, value = p.get('p'), p.get('o'), p.get('v')
-                if path == '/message/content/parts/0' and op in ('append', 'replace'):
-                    if not isinstance(value, str): raise StreamError('STREAM_UNSUPPORTED_CONTENT')
-                    target['text'] = target['text'] + value if op == 'append' else value
+                part_path = re.fullmatch(r'/message/content/parts/(\d+|-)', path or '')
+                if part_path and op in ('append', 'replace', 'add', 'remove'):
+                    parts = target['parts']
+                    key = part_path.group(1)
+                    index = len(parts) if key == '-' else int(key)
+                    if index >= 256 or index > len(parts):
+                        raise StreamError('STREAM_PART_INDEX_INVALID')
+                    if op == 'remove':
+                        if index >= len(parts): raise StreamError('STREAM_PART_INDEX_INVALID')
+                        parts.pop(index)
+                    else:
+                        if not isinstance(value,str): raise StreamError('STREAM_UNSUPPORTED_CONTENT')
+                        if op == 'add': parts.insert(index,value)
+                        elif index == len(parts):
+                            if op != 'append': raise StreamError('STREAM_PART_INDEX_INVALID')
+                            parts.append(value)
+                        else: parts[index] = parts[index] + value if op == 'append' else value
+                    target['text'] = ''.join(parts)
+                elif path == '/message/content/parts' and op in ('replace','add'):
+                    if not isinstance(value,list) or len(value)>256 or any(not isinstance(x,str) for x in value):
+                        raise StreamError('STREAM_UNSUPPORTED_CONTENT')
+                    target['parts']=list(value);target['text']=''.join(value)
+                elif path == '/message/metadata/is_complete' and op in ('replace','add'):
+                    target['complete']=value
                 elif path == '/message/status' and op == 'replace': target['status'] = value
                 elif path == '/message/end_turn' and op == 'replace': target['end'] = value
                 elif path == '/message/metadata/is_visually_hidden_from_conversation':
@@ -178,6 +199,8 @@ class NDJSONFinal:
         if self.failed: raise StreamError('NDJSON_REMOTE_ERROR')
         if not (self.done and self.terminal and self.cid): return None
         candidates=[(mid,m) for mid,m in self.messages.items() if m['status']=='complete' and m['text'] and m['text'].strip() and (mid in self.started or (self.started_without_id and len(self.messages)==1))]
+        if not candidates and any(m['status']=='complete' and m['text']=='' for m in self.messages.values()):
+            raise StreamError('NDJSON_EMPTY_PUBLIC_TEXT')
         if len(candidates)!=1: raise StreamError('NDJSON_FINAL_AMBIGUOUS_OR_MISSING')
         mid,m=candidates[0]
         return {'conversation_id':self.cid,'message_id':mid,'text':m['text']}
