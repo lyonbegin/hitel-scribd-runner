@@ -7,7 +7,8 @@ import json
 import os
 import secrets
 import time
-from pathlib import Path
+from urllib.parse import urlsplit
+import re
 
 async def main():
     from playwright.async_api import async_playwright
@@ -34,6 +35,63 @@ async def main():
                 return getattr(self.dom, name)
         d = Driver()
         d.dom = ChatGPTDom(d)
+        # Observe only the browser's normal requests. No replay, headers,
+        # cookies, private request payloads, or raw response content in logs.
+        from chatgpt_web2api.hitel_stream_capture import FinalText, SSE
+        observed = {}
+        tasks = set()
+        armed = False
+        def record_response(params):
+            if not armed:
+                return
+            resp = params.get("response", {})
+            url = urlsplit(resp.get("url", ""))
+            kind = params.get("type")
+            if url.hostname != "chatgpt.com" or kind not in ("Document", "Fetch", "XHR", "EventSource"):
+                return
+            if len(observed) >= 80:
+                return
+            rid = params["requestId"]
+            path = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}", ":id", url.path)
+            observed[rid] = {"path": path, "kind": kind, "status": resp.get("status"),
+                             "mime": resp.get("mimeType", ""), "finished": False}
+            print("NETWORK_RESPONSE", json.dumps(observed[rid]), flush=True)
+        async def completed(params):
+            rid = params.get("requestId")
+            item = observed.get(rid)
+            if not item:
+                return
+            item["finished"] = True
+            mime = item["mime"].lower()
+            if item["status"] == 200 and ("json" in mime or "event-stream" in mime):
+                try:
+                    response = await session.send("Network.getResponseBody", {"requestId": rid})
+                    import base64
+                    raw = response.get("body", "")
+                    data = base64.b64decode(raw) if response.get("base64Encoded") else raw.encode()
+                    if len(data) <= 4_000_000:
+                        if "event-stream" in mime:
+                            parser = FinalText()
+                            SSE(parser).feed(data)
+                            result = parser.result()
+                            item["sse_events"] = parser.events
+                            item["final_verified"] = bool(result and result["text"].strip() == nonce)
+                        else:
+                            value = json.loads(data)
+                            item["json_shape"] = type(value).__name__
+                            if isinstance(value, dict):
+                                # Only schema names from an explicit allowlist.
+                                item["schema_keys"] = sorted(set(value) & {"message","messages","conversation_id","type","status","content","error","data","result","response","choices","done"})
+                except Exception as exc:
+                    item["body_check"] = type(exc).__name__
+            print("NETWORK_FINISHED", json.dumps(item), flush=True)
+        def finished(params):
+            task = asyncio.create_task(completed(params))
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+        session.on("Network.responseReceived", record_response)
+        session.on("Network.loadingFinished", finished)
+        await session.send("Network.enable")
         async def diagnostics():
             try:
                 info = await page.evaluate("""() => ({
@@ -61,26 +119,44 @@ async def main():
                 print("LIVE_COMPOSER_READY", url, flush=True)
             nonce = "WEB2API-" + secrets.token_hex(5).upper()
             prompt = "Reply with exactly this string and nothing else: " + nonce
-            before = await page.locator('[data-message-author-role="assistant"],[data-conversation-role="assistant"]').count()
             await d.dom.type_message(prompt)
             print("LIVE_INPUT_VERIFIED", flush=True)
+            armed = True
             await d.dom.click_send()
             print("LIVE_SEND_DISPATCHED", flush=True)
             # Stop normally if the public site requests sign-in or denies access.
+            reported_visible = False
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:
                 if await page.get_by_role("dialog").filter(has_text="Log in").count():
                     raise RuntimeError("LIVE_SIGNIN_REQUIRED")
-                nodes = page.locator('[data-message-author-role="assistant"],[data-conversation-role="assistant"]')
-                if await nodes.count() > before:
-                    reply = (await nodes.last.inner_text()).strip()
-                    stop = page.locator('button[data-testid="stop-button"],button[aria-label*="Stop generating" i]')
-                    if reply == nonce and not await stop.count():
-                        await asyncio.sleep(2)
-                        if (await nodes.last.inner_text()).strip() == nonce and not await stop.count():
-                            print(json.dumps({"live_guest_dom_verified":True,"authenticated_web2api_verified":False,"fly_deployed":False}), flush=True)
-                            return
+                # Current logged-in markup uses an h4 role marker, not the body.
+                # Guest markup can differ. Look only at actual rendered text outside
+                # input forms and exclude user-message nodes. This is supporting
+                # evidence, not on its own proof that generation finished.
+                visible = await page.evaluate("""(nonce) => {
+                    const seen = [];
+                    for (const e of document.querySelectorAll('main p, main div, main span, article p, article div, article span')) {
+                        if (!e.getClientRects().length || !e.offsetWidth || !e.offsetHeight ||
+                            e.closest('form,textarea,[contenteditable=true],[hidden],[inert],[aria-hidden=true],[data-message-author-role=user],[data-conversation-role=user]')) continue;
+                        if ((e.innerText || '').trim() !== nonce ||
+                            Array.from(e.children).some(c => (c.innerText || '').trim() === nonce)) continue;
+                        const unit = e.closest('[data-chatgpt-search-message-ids],[data-message-author-role=assistant]');
+                        const turn = e.closest('[data-talvt-turn-state]');
+                        seen.push({tag:e.tagName,role:e.getAttribute('role'),in_assistant_unit:!!(unit && (unit.matches('[data-message-author-role=assistant]') || unit.querySelector('[data-conversation-role=assistant]'))),complete:!!(turn && turn.getAttribute('data-talvt-turn-state')==='complete')});
+                        if (seen.length >= 8) break;
+                    }
+                    return seen;
+                }""", nonce)
+                if visible and not reported_visible:
+                    print("LIVE_VISIBLE_EXPECTED_TEXT", json.dumps(visible), flush=True)
+                    reported_visible = True
+                if visible and (any(v["final_verified"] for v in observed.values() if "final_verified" in v)
+                                or any(v["in_assistant_unit"] and v["complete"] for v in visible)):
+                    print(json.dumps({"live_guest_reply_verified": True, "authenticated_web2api_verified": False, "fly_deployed": False}), flush=True)
+                    return
                 await asyncio.sleep(1)
+            print("NETWORK_SUMMARY", json.dumps(list(observed.values())), flush=True)
             raise RuntimeError("LIVE_ASSISTANT_REPLY_NOT_VERIFIED")
         finally:
             await diagnostics()
