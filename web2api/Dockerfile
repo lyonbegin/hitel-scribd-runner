@@ -1,7 +1,8 @@
 FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends git chromium xvfb x11vnc gosu tini fonts-liberation fonts-noto-cjk ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends git chromium chromium-sandbox xvfb x11vnc gosu tini fonts-liberation fonts-noto-cjk ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN dpkg-query -W chromium-sandbox && test -u /usr/lib/chromium/chrome-sandbox && stat -c '%U %G %a %n' /usr/lib/chromium/chrome-sandbox
 RUN useradd --system --create-home --shell /bin/sh hitel
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
