@@ -1,0 +1,66 @@
+name: Web2API native Ubuntu runtime acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/web2-native-runner-20261201]
+    paths:
+      - '.github/workflows/web2api-native-runtime.yml'
+      - 'web2api/runtime/**'
+      - 'web2api/server/**'
+      - 'web2api/tests/native_runtime_probe.py'
+permissions:
+  contents: read
+concurrency:
+  group: web2api-native-runtime
+  cancel-in-progress: false
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native X11 and pinned Web2API
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth fonts-liberation fonts-noto-cjk
+          sudo install -d -o root -g root -m 1777 /tmp/.X11-unix
+          google-chrome --version
+          python --version
+          id
+          git clone --no-checkout https://github.com/Octo-Lex/ChatGPT-Web2API.git "$RUNNER_TEMP/hitel-vendor"
+          git -C "$RUNNER_TEMP/hitel-vendor" checkout --detach 497527dceabfa3f95961e23c291e618c5570f1ac
+          test "$(git -C "$RUNNER_TEMP/hitel-vendor" rev-parse HEAD)" = 497527dceabfa3f95961e23c291e618c5570f1ac
+          python web2api/runtime/patch_vendor.py "$RUNNER_TEMP/hitel-vendor"
+          python -m pip install -r web2api/requirements.txt "$RUNNER_TEMP/hitel-vendor"
+          python -m compileall -q web2api/runtime web2api/server
+      - name: Launch actual supervisor and exercise public task API
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/native-evidence"
+          export HITEL_DATA_DIR="$RUNNER_TEMP/hitel-fresh-runtime"
+          export HITEL_CHROME_PATH="$(command -v google-chrome)"
+          export HITEL_API_HOST=127.0.0.1
+          export HITEL_TASK_ID=isolated-native-test
+          export HITEL_STARTUP_DIAGNOSTICS=1
+          export PYTHONPATH="$GITHUB_WORKSPACE/web2api"
+          python -u -m runtime.supervisor > "$RUNNER_TEMP/hitel-native.log" 2>&1 &
+          supervisor_pid=$!
+          trap 'kill -TERM "$supervisor_pid" 2>/dev/null || true; wait "$supervisor_pid" || true' EXIT
+          python -u web2api/tests/native_runtime_probe.py | tee native-evidence/acceptance.jsonl
+      - name: Preserve redacted startup diagnostics
+        if: always()
+        run: |
+          mkdir -p native-evidence
+          if test -f "$RUNNER_TEMP/hitel-native.log"; then
+            python -c 'import sys,re; [print(re.sub(r"https?://[^\s]+", "[URL REDACTED]", line),end="") for line in sys.stdin if not re.search(r"(?i)authorization|cookie|bearer|password|token|secret|api[_-]?key|signature",line)]' < "$RUNNER_TEMP/hitel-native.log" > native-evidence/supervisor.log
+            tail -n 100 native-evidence/supervisor.log
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-runtime-evidence
+          path: native-evidence/
+          retention-days: 3
