@@ -2,8 +2,8 @@ name: Web2API full runtime startup (isolated)
 on:
   workflow_dispatch:
   push:
-    branches: [fix/web2-composer-readiness-20261130]
-    paths: ['.github/workflows/web2api-full-runtime-startup.yml']
+    branches: [fix/web2-runtime-diagnostics-20261201]
+    paths: ['.github/workflows/web2api-full-runtime-startup.yml', 'web2api/runtime/supervisor.py', 'web2api/Dockerfile']
 permissions:
   contents: read
 jobs:
@@ -18,8 +18,11 @@ jobs:
         run: |
           docker run -d --name hitel-runtime-check --shm-size=512m -e HITEL_TASK_ID=isolated-startup-test hitel-full-runtime:local
       - name: Check actual supervisor processes and endpoints
+        shell: bash
         run: |
-          docker exec -i hitel-runtime-check python -u - <<'PY'
+          mkdir -p runtime-evidence
+          set -o pipefail
+          docker exec -i hitel-runtime-check python -u - <<'PY' | tee runtime-evidence/health-probes.jsonl
           import json, time, urllib.request, urllib.error
           from pathlib import Path
           def probe(port,path):
@@ -57,6 +60,27 @@ jobs:
               raise SystemExit("ADAPTER_NOT_READY_WITH_FRESH_PROFILE")
           print("ADAPTER_READY_WITH_FRESH_PROFILE; NO AUTHENTICATED END_TO_END CLAIM")
           PY
+      - name: Preserve container diagnostics before cleanup
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p runtime-evidence
+          docker version > runtime-evidence/docker-version.txt 2>&1 || true
+          docker inspect --format '{{json .State}}' hitel-runtime-check > runtime-evidence/container-state.json 2>&1 || true
+          docker top hitel-runtime-check -eo pid,ppid,stat,comm > runtime-evidence/processes.txt 2>&1 || true
+          # Isolated fresh profile only. Keep diagnostic logs with sensitive
+          # URL query strings and credential-like lines excluded.
+          docker logs --timestamps hitel-runtime-check 2>&1 | python -c 'import sys,re; [print(re.sub(r"https?://[^\s]+", "[URL REDACTED]", line),end="") for line in sys.stdin if not re.search(r"(?i)authorization|cookie|bearer|password|token|secret|api[_-]?key|signature",line)]' > runtime-evidence/container.log || true
+          cat runtime-evidence/container-state.json
+          cat runtime-evidence/processes.txt
+          tail -n 100 runtime-evidence/container.log
+      - name: Upload runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-startup-evidence
+          path: runtime-evidence/
+          retention-days: 3
       - name: Stop isolated container
         if: always()
         run: docker rm -f hitel-runtime-check || true
