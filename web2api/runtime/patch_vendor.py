@@ -125,21 +125,33 @@ s = replace_exact(s, "        # A1: count existing assistants BEFORE sending (fa
 compile(s, str(p), 'exec')
 p.write_text(s, encoding='utf-8')
 
-# UI evidence 2026-11-30: send is a localized submit control created only after input.
-# Scope to the unique visible editor's own form; never select by global button index.
-p = root / "chatgpt_dom.py"
-s = p.read_text(encoding="utf-8")
-_send_expr = """(()=>{const visible=e=>e.isConnected&&e.getClientRects().length>0&&e.offsetWidth>0&&e.offsetHeight>0&&!e.closest('[hidden],[inert],[aria-hidden=true]')&&(()=>{for(let n=e;n;n=n.parentElement){const c=getComputedStyle(n);if(c.display==='none'||c.visibility==='hidden'||c.visibility==='collapse'||c.opacity==='0')return false;}return true;})();const editable=e=>visible(e)&&(e.isContentEditable||(e.tagName==='TEXTAREA'&&!e.disabled&&!e.readOnly));const all=Array.from(document.querySelectorAll('form[data-chatgpt-composer] [data-composer-markdown][contenteditable=true], #prompt-textarea[contenteditable=true], div.ProseMirror[contenteditable=true], main form [contenteditable=true][role=textbox][aria-multiline=true], textarea#prompt-textarea, textarea[name=prompt-textarea]')).filter(editable);if(all.length!==1)return null;const f=all[0].closest('form');if(!f)return null;const buttons=Array.from(f.querySelectorAll('button')).filter(b=>visible(b)&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&b.getAttribute('aria-busy')!=='true'&&!b.matches('[data-testid=stop-button],[data-composer-voice-start],[data-dictation-button]'));const strong=buttons.filter(b=>b.matches('[data-testid=send-button],button[type=submit][aria-label="보내기"],button[type=submit][aria-label*="Send" i]'));if(strong.length)return strong.length===1?strong[0]:null;const structural=buttons.filter(b=>b.type==='submit');return structural.length===1?structural[0]:null;})()"""
-# Escape quotes for a Python double-quoted source literal, not the JS runtime.
-_send_literal = json.dumps(_send_expr, ensure_ascii=False)
-_old = """f"  var btn = document.querySelector('{SEND_BUTTON_SELECTOR}')"
-                f"       || document.querySelector('{SEND_BUTTON_FALLBACK_SELECTOR}')"
-                f"       || document.querySelector('{SEND_BUTTON_BROAD_SELECTOR}');" """
-# Both send probes contain the same selector chain with different indentation.
+# UI evidence 2026-11-30: share one resolver across readiness, focus, verification,
+# diagnostics and navigation. Identifiers first, semantic form structure second.
 import re, json
-_pattern = r'f"  var btn = document\.querySelector\(\x27\{SEND_BUTTON_SELECTOR\}\x27\)"\s*f"       \|\| document\.querySelector\(\x27\{SEND_BUTTON_FALLBACK_SELECTOR\}\x27\)"\s*f"       \|\| document\.querySelector\(\x27\{SEND_BUTTON_BROAD_SELECTOR\}\x27\);"'
-s, _n = re.subn(_pattern, lambda m: json.dumps("  var btn = " + _send_expr + ";", ensure_ascii=False), s)
-if _n != 2:
-    raise SystemExit("Pinned send lookup layout changed")
-compile(s, str(p), "exec")
-p.write_text(s, encoding="utf-8")
+_editor_expr = "(()=>{const visible=e=>e.isConnected&&e.getClientRects().length>0&&e.offsetWidth>0&&e.offsetHeight>0&&!e.closest('[hidden],[inert],[aria-hidden=true]')&&(()=>{for(let n=e;n;n=n.parentElement){const c=getComputedStyle(n);if(c.display==='none'||c.visibility==='hidden'||c.visibility==='collapse'||c.opacity==='0')return false;}return true;})();const editable=e=>visible(e)&&(e.isContentEditable||(e.tagName==='TEXTAREA'&&!e.disabled&&!e.readOnly));const select=s=>Array.from(document.querySelectorAll(s)).filter(editable);const exact=select('form[data-chatgpt-composer] [data-composer-markdown][contenteditable=true],#prompt-textarea[contenteditable=true],div.ProseMirror[contenteditable=true],textarea#prompt-textarea,textarea[name=prompt-textarea]');if(exact.length)return exact.length===1?exact[0]:null;const fallback=select('main form [contenteditable=true],main form textarea').filter(e=>{const f=e.closest('form');return !!f&&(e.getAttribute('aria-multiline')==='true'||(e.isContentEditable&&e.getAttribute('role')==='textbox')||!!e.closest('fieldset'))&&!e.closest('nav,aside,[role=dialog]');});return fallback.length===1?fallback[0]:null;})()"
+_send_expr = "(()=>{const visible=e=>e.isConnected&&e.getClientRects().length>0&&e.offsetWidth>0&&e.offsetHeight>0&&!e.closest('[hidden],[inert],[aria-hidden=true]')&&(()=>{for(let n=e;n;n=n.parentElement){const c=getComputedStyle(n);if(c.display==='none'||c.visibility==='hidden'||c.visibility==='collapse'||c.opacity==='0')return false;}return true;})();const editor=(()=>{const visible=e=>e.isConnected&&e.getClientRects().length>0&&e.offsetWidth>0&&e.offsetHeight>0&&!e.closest('[hidden],[inert],[aria-hidden=true]')&&(()=>{for(let n=e;n;n=n.parentElement){const c=getComputedStyle(n);if(c.display==='none'||c.visibility==='hidden'||c.visibility==='collapse'||c.opacity==='0')return false;}return true;})();const editable=e=>visible(e)&&(e.isContentEditable||(e.tagName==='TEXTAREA'&&!e.disabled&&!e.readOnly));const select=s=>Array.from(document.querySelectorAll(s)).filter(editable);const exact=select('form[data-chatgpt-composer] [data-composer-markdown][contenteditable=true],#prompt-textarea[contenteditable=true],div.ProseMirror[contenteditable=true],textarea#prompt-textarea,textarea[name=prompt-textarea]');if(exact.length)return exact.length===1?exact[0]:null;const fallback=select('main form [contenteditable=true],main form textarea').filter(e=>{const f=e.closest('form');return !!f&&(e.getAttribute('aria-multiline')==='true'||(e.isContentEditable&&e.getAttribute('role')==='textbox')||!!e.closest('fieldset'))&&!e.closest('nav,aside,[role=dialog]');});return fallback.length===1?fallback[0]:null;})();if(!editor)return null;const f=editor.closest('form');if(!f)return null;const text=editor.tagName==='TEXTAREA'?editor.value:editor.innerText;if(!text||!text.trim())return null;const buttons=Array.from(f.querySelectorAll('button')).filter(b=>b.form===f&&visible(b)&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&b.getAttribute('aria-busy')!=='true'&&!b.matches('[data-testid=stop-button],[data-composer-voice-start],[data-dictation-button]'));const strong=buttons.filter(b=>b.matches('[data-testid=send-button],button[type=submit][aria-label=\"보내기\"],button[type=submit][aria-label*=\"Send\" i]'));if(strong.length)return strong.length===1?strong[0]:null;const structural=buttons.filter(b=>b.getAttribute('type')==='submit');return structural.length===1?structural[0]:null;})()"
+# Match only the previously installed unique-visible-selector expressions.
+# A single resolver replaces both legacy selector tiers; it returns null on ambiguity.
+_expr_pattern = r"\(\(a\)=>a\.length===1\?a\[0\]:null\)\(Array\.from\(document\.querySelectorAll\(.*?\)\)\.filter\(e=>e\.isConnected.*?!e\.readOnly\)\)\)\)"
+for filename, expected in (("chatgpt_dom.py", 8), ("cdp_driver.py", 8)):
+    p = root / filename
+    s = p.read_text(encoding="utf-8")
+    def _replace_editor(m):
+        line_start = s.rfind("\n", 0, m.start()) + 1
+        prefix = s[line_start:m.start()]
+        expr = _editor_expr
+        # Existing source has f-strings and ordinary concatenated strings.
+        # Double braces for f-strings and escape the surrounding Python literal.
+        if re.search(r'\bf"', prefix):
+            expr = expr.replace("{", "{{").replace("}", "}}")
+        return json.dumps(expr, ensure_ascii=False)[1:-1]
+    s, n = re.subn(_expr_pattern, _replace_editor, s)
+    if n != expected:
+        raise SystemExit(f"Pinned editor resolver layout changed: {filename}: {n}/{expected}")
+    if filename == "chatgpt_dom.py":
+        pattern = r'f"  var btn = document\.querySelector\(\x27\{SEND_BUTTON_SELECTOR\}\x27\)"\s*f"       \|\| document\.querySelector\(\x27\{SEND_BUTTON_FALLBACK_SELECTOR\}\x27\)"\s*f"       \|\| document\.querySelector\(\x27\{SEND_BUTTON_BROAD_SELECTOR\}\x27\);"'
+        s, n = re.subn(pattern, lambda m: json.dumps("  var btn = " + _send_expr + ";", ensure_ascii=False), s)
+        if n != 2:
+            raise SystemExit(f"Pinned send lookup layout changed: {n}")
+    compile(s, str(p), "exec")
+    p.write_text(s, encoding="utf-8")
