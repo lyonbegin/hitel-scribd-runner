@@ -41,12 +41,15 @@ jobs:
             pip install --quiet playwright
             python /tests/test_composer_browser.py
           '
-      - name: Live ChatGPT guest DOM smoke (not a fixture)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Live ChatGPT guest DOM smoke (one public request, no credentials)
         run: |
-          docker run --rm --entrypoint /bin/sh -v "$PWD/web2api/tests:/tests:ro" web2-regression:local -ec '
-            apt-get update -qq
-            apt-get install -y --no-install-recommends libatomic1
-            pip install --quiet playwright
-            python /tests/live_chatgpt_probe.py
-          '
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+          python -m pip install --quiet playwright 'websockets>=12' 'aiohttp>=3.9' 'portalocker>=2.7'
+          mkdir -p /tmp/hitel-installed
+          cid=$(docker create web2-regression:local)
+          docker cp "$cid:/usr/local/lib/python3.12/site-packages/chatgpt_web2api" /tmp/hitel-installed/
+          docker rm "$cid"
+          export PYTHONPATH=/tmp/hitel-installed
+          export HITEL_TEST_CHROME="$(command -v google-chrome)"
+          xvfb-run -a -s '-screen 0 1440x900x24' python -u web2api/tests/live_chatgpt_probe.py
