@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [fix/web2-runtime-diagnostics-20261201]
-    paths: ['.github/workflows/web2api-full-runtime-startup.yml', 'web2api/runtime/supervisor.py', 'web2api/Dockerfile']
+    paths: ['.github/workflows/web2api-full-runtime-startup.yml', 'web2api/runtime/supervisor.py', 'web2api/Dockerfile', 'web2api/runtime/entrypoint.sh', 'web2api/runtime/patch_vendor.py']
 permissions:
   contents: read
 jobs:
@@ -16,7 +16,7 @@ jobs:
         run: docker build -t hitel-full-runtime:local web2api
       - name: Start exact production entrypoint with empty local data
         run: |
-          docker run -d --name hitel-runtime-check --shm-size=512m -e HITEL_TASK_ID=isolated-startup-test hitel-full-runtime:local
+          docker run -d --name hitel-runtime-check --shm-size=512m -e HITEL_TASK_ID=isolated-startup-test -e HITEL_STARTUP_DIAGNOSTICS=1 hitel-full-runtime:local
       - name: Check actual supervisor processes and endpoints
         shell: bash
         run: |
@@ -51,8 +51,8 @@ jobs:
           for _ in range(45):
               state={"processes":processes(),"api":probe(8080,"/health"),"adapter":probe(18080,"/health"),"cdp":probe(9222,"/json/version")}
               print(json.dumps(state),flush=True)
-              if set(("supervisor","api","worker","adapter","Xvfb","chrome")).issubset(state["processes"]) and state["api"].get("http")==200 and state["cdp"].get("http")==200:
-                  print("FULL_RUNTIME_PROCESSES_STARTED; LOGIN_AND_ADAPTER_READINESS_SEPARATE",flush=True)
+              if set(("supervisor","api","worker","adapter","Xvfb","chrome")).issubset(state["processes"]) and state["api"].get("http")==200 and state["cdp"].get("http")==200 and state["adapter"].get("http")==200 and state["adapter"].get("composer_ready"):
+                  print("FULL_RUNTIME_PROCESSES_STARTED; FRESH_PROFILE_COMPOSER_READY",flush=True)
                   break
               time.sleep(2)
           else: raise SystemExit("FULL_RUNTIME_STARTUP_NOT_VERIFIED")
