@@ -24,6 +24,11 @@ def launch(cmd,env=None,name=None):
 def main():
     signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
     task=os.environ.get('HITEL_TASK_ID','artemis-web2-20261129'); os.environ['HITEL_TASK_ID']=task
+    data=Path(os.environ.get('HITEL_DATA_DIR','/data')).resolve()
+    data.mkdir(mode=0o700,parents=True,exist_ok=True)
+    (data/'chrome-profile').mkdir(mode=0o700,exist_ok=True)
+    os.environ.setdefault('HITEL_DB',str(data/'hitel.sqlite3'))
+    os.environ.setdefault('HITEL_WORKER_STATE',str(data/'worker-journal'))
     # The local adapter is loopback-only and has no configured API key.
     os.environ.pop('W2A_API_KEYS',None)
     os.environ['DISPLAY']=':99'
@@ -34,7 +39,7 @@ def main():
             report_process(xv.component,xv,'EXITED');raise RuntimeError('Xvfb exited')
         time.sleep(.2)
     else: raise RuntimeError('X display did not start')
-    api=launch([sys.executable,'-m','uvicorn','server.main:app','--host','0.0.0.0','--port','8080','--workers','1','--no-access-log'],name='api')
+    api=launch([sys.executable,'-m','uvicorn','server.main:app','--host',os.environ.get('HITEL_API_HOST','0.0.0.0'),'--port','8080','--workers','1','--no-access-log'],name='api')
     for _ in range(40):
         if api.poll() is not None:
             report_process(api.component,api,'EXITED');raise RuntimeError('API exited')
@@ -47,10 +52,10 @@ def main():
     if not any(t.get('id')==task for t in current['tasks']):
         call(LOCAL,'/admin/tasks/'+task,body={'enabled':True},method='PUT')
     # Do not automatically re-enable a task disabled by the operator.
-    config={'chrome_path':'/usr/bin/chromium','user_data_dir':'/data/chrome-profile','headless':False,
+    config={'chrome_path':os.environ.get('HITEL_CHROME_PATH','/usr/bin/chromium'),'user_data_dir':str(data/'chrome-profile'),'headless':False,
         'host':'127.0.0.1','port':18080,'cdp_port':9222,'tab_mode':'owned','parallel_tabs':False,
         'request_timeout':1000,'detector_hard_timeout_seconds':900}
-    path=Path('/tmp/hitel-upstream.json');path.write_text(json.dumps(config),encoding='utf-8');path.chmod(0o600)
+    path=data/'upstream.json';path.write_text(json.dumps(config),encoding='utf-8');path.chmod(0o600)
     adapter=launch(['chatgpt-web2api','start','--config',str(path)],name='adapter')
     worker=launch([sys.executable,'-m','runtime.worker'],name='worker')
     notified=False
