@@ -1,6 +1,9 @@
 name: ChatGPT live DOM inspection (Xvfb headed Chrome)
 on:
   workflow_dispatch:
+  push:
+    branches: [fix/web2-composer-readiness-20261130]
+    paths: ['.github/workflows/chatgpt-live-dom-inspection.yml']
 permissions:
   contents: read
 jobs:
