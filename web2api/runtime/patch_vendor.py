@@ -155,3 +155,24 @@ for filename, expected in (("chatgpt_dom.py", 8), ("cdp_driver.py", 8)):
             raise SystemExit(f"Pinned send lookup layout changed: {n}")
     compile(s, str(p), "exec")
     p.write_text(s, encoding="utf-8")
+
+# Isolated startup diagnostics only; leave the normal browser security flags
+# unchanged. Forward stderr when explicitly requested by the fresh-profile test.
+p = root / "chrome.py"
+s = p.read_text(encoding="utf-8")
+a = "            stdout=subprocess.DEVNULL,\n            stderr=subprocess.DEVNULL,"
+b = "            stdout=subprocess.DEVNULL,\n            stderr=None if __import__('os').environ.get('HITEL_STARTUP_DIAGNOSTICS') == '1' else subprocess.DEVNULL,"
+if s.count(a) != 1:
+    raise SystemExit("Pinned Chrome launch layout changed")
+s = s.replace(a,b)
+a = """        while time.monotonic() < deadline:
+            if await self._cdp_alive():"""
+b = """        while time.monotonic() < deadline:
+            if self._process is not None and self._process.poll() is not None:
+                raise RuntimeError(f"CHROME_PROCESS_EXITED_BEFORE_CDP returncode={self._process.returncode}")
+            if await self._cdp_alive():"""
+if s.count(a) != 1:
+    raise SystemExit("Pinned CDP wait layout changed")
+s = s.replace(a,b)
+compile(s, str(p), "exec")
+p.write_text(s, encoding="utf-8")
