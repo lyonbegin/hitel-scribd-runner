@@ -176,3 +176,113 @@ if s.count(a) != 1:
 s = s.replace(a,b)
 compile(s, str(p), "exec")
 p.write_text(s, encoding="utf-8")
+
+# Bind the local HTTP service independently of browser session initialization.
+# Preserve upstream session checks and normal manual login. Do not claim the
+# adapter can send until the existing driver initialization really completes.
+p = root / "service.py"
+s = p.read_text(encoding="utf-8")
+a = """        try:
+            await self._driver.connect()
+        except OwnedTabRequiredError:
+            # Parallel-mode fail-closed must propagate, not become a login wait.
+            raise
+        except Exception as e:
+            logger.info("Auth failed: %s — waiting for login", e)
+            # Not logged in — wait for user to complete login
+            await self._wait_for_login()
+            await self._driver.connect()
+
+        # 3. API server
+        self._server = APIServer(cfg, self._driver, breakers=self._breakers)
+        self._runner = await self._start_server()
+
+        self._print_banner()
+
+        # 4. Wait for shutdown signal
+        await self._shutdown_event.wait()
+"""
+b = """        # Start the loopback HTTP listener independently of session readiness.
+        self._driver._hitel_initialization_state = "pending"
+        self._server = APIServer(cfg, self._driver, breakers=self._breakers)
+        self._runner = await self._start_server()
+        logger.info("HITEL_HTTP_LISTENER_READY")
+        self._print_banner()
+        self._initial_connect_task = asyncio.create_task(self._initialize_session())
+        await self._shutdown_event.wait()
+
+    async def _initialize_session(self) -> None:
+        try:
+            try:
+                await self._driver.connect()
+            except OwnedTabRequiredError:
+                raise
+            except Exception as e:
+                logger.info("HITEL_SESSION_INITIALIZATION_WAIT: %s", type(e).__name__)
+                # Existing normal manual-login flow, not a startup prerequisite.
+                await self._wait_for_login()
+                await self._driver.connect()
+            self._driver._hitel_initialization_state = "ready"
+            logger.info("HITEL_SESSION_READY")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self._driver._hitel_initialization_state = "failed"
+            logger.warning("HITEL_SESSION_INITIALIZATION_FAILED: %s", type(e).__name__)
+"""
+if s.count(a)!=1: raise SystemExit("Pinned service startup layout changed")
+s=s.replace(a,b)
+a="""        if self._runner:
+            await self._runner.cleanup()
+"""
+b="""        task = getattr(self, "_initial_connect_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if self._runner:
+            await self._runner.cleanup()
+"""
+if s.count(a)!=1: raise SystemExit("Pinned service shutdown layout changed")
+s=s.replace(a,b)
+compile(s,str(p),"exec")
+p.write_text(s,encoding="utf-8")
+
+p=root/"api_server.py"
+s=p.read_text(encoding="utf-8")
+a='        self.app = web.Application(client_max_size=10 * 1024 * 1024)'
+b="""        @web.middleware
+        async def session_gate(request, handler):
+            if request.path not in ("/health", "/"):
+                if err := self._check_auth(request):
+                    return err
+                state = getattr(self._driver, "_hitel_initialization_state", "ready")
+                if state != "ready":
+                    return web.json_response(
+                        {"error": {"message": "Browser session initialization incomplete",
+                                   "type": "session_not_ready", "state": state}}, status=503)
+            return await handler(request)
+        self.app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[session_gate])"""
+if s.count(a)!=1: raise SystemExit("Pinned API middleware layout changed")
+s=s.replace(a,b)
+a="        driver_connected = bool(self._driver.is_connected)\n"
+b="""        initialization_state = getattr(self._driver, "_hitel_initialization_state", "ready")
+        driver_connected = bool(self._driver.is_connected)
+"""
+if s.count(a)!=1: raise SystemExit("Pinned API health layout changed")
+s=s.replace(a,b)
+a="        if driver_connected:\n            try:\n                composer_ready ="
+b="        if driver_connected and initialization_state == 'ready':\n            try:\n                composer_ready ="
+if s.count(a)!=1: raise SystemExit("Pinned API composer health layout changed")
+s=s.replace(a,b)
+a='        open_kinds = [k.value for k in BreakerKind if self._breakers.is_open(k)]'
+b="""        if initialization_state != "ready" and status != "broken":
+            status = "starting" if initialization_state == "pending" else "degraded"
+        open_kinds = [k.value for k in BreakerKind if self._breakers.is_open(k)]"""
+if s.count(a)!=1: raise SystemExit("Pinned health status layout changed")
+s=s.replace(a,b)
+a='                "composer_ready": composer_ready is True,'
+b='                "composer_ready": composer_ready is True,\n                "initialization_state": initialization_state,\n                "request_ready": initialization_state == "ready" and driver_connected and composer_ready is True and not open_kinds,'
+if s.count(a)!=1: raise SystemExit("Pinned health output layout changed")
+s=s.replace(a,b)
+compile(s,str(p),"exec")
+p.write_text(s,encoding="utf-8")
