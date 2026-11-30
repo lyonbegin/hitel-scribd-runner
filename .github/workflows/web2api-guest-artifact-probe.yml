@@ -3,7 +3,9 @@ on:
   workflow_dispatch:
   push:
     branches: [fix/web2-composer-readiness-20261130]
-    paths: ['.github/workflows/web2api-guest-artifact-probe.yml']
+    paths:
+      - '.github/workflows/web2api-guest-artifact-probe.yml'
+      - '.github/scripts/web2api_guest_artifact_probe.py'
 permissions:
   contents: read
 jobs:
