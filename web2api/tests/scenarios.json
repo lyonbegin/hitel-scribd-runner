@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "T01",
+      "type": "text",
+      "turns": [
+        {
+          "prompt": "Answer with only the number: 17 + 25.",
+          "expected": "42",
+          "match": "exact"
+        }
+      ]
+    },
+    {
+      "id": "T02",
+      "type": "text",
+      "turns": [
+        {
+          "prompt": "Reply exactly with this Korean sentence, no quotes: 한글 응답 검증",
+          "expected": "한글 응답 검증",
+          "match": "exact"
+        }
+      ]
+    },
+    {
+      "id": "T03",
+      "type": "text",
+      "turns": [
+        {
+          "prompt": "Return only a JSON object with keys ok (boolean true) and value (integer 42), without markdown.",
+          "expected": {
+            "ok": true,
+            "value": 42
+          },
+          "match": "json"
+        }
+      ]
+    },
+    {
+      "id": "T04",
+      "type": "text",
+      "turns": [
+        {
+          "prompt": "Remember the code ORANGE-731. Reply only OK.",
+          "expected": "OK",
+          "match": "exact"
+        },
+        {
+          "prompt": "What was the code I asked you to remember? Reply only with the code.",
+          "expected": "ORANGE-731",
+          "match": "exact"
+        }
+      ]
+    },
+    {
+      "id": "F01",
+      "type": "xlsx",
+      "prompt": "Create an actual downloadable Excel .xlsx workbook named hitel-test.xlsx with one sheet and cell A1 containing HITEL_TEST and B1 containing the number 42. Return the file, not instructions or code.",
+      "expected": {
+        "A1": "HITEL_TEST",
+        "B1": 42
+      }
+    },
+    {
+      "id": "I01",
+      "type": "image",
+      "prompt": "Generate an actual image: a solid blue circle centered on a plain white background, square composition. Return the generated image, not SVG code or instructions.",
+      "expected": {
+        "format": [
+          "PNG",
+          "JPEG",
+          "WEBP"
+        ],
+        "square": true,
+        "min_side": 256
+      }
+    }
+  ]
+}
