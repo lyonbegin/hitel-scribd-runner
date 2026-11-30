@@ -89,7 +89,7 @@ def replace_exact(source, before, after, count):
 
 p = root / "chatgpt_dom.py"
 s = p.read_text(encoding='utf-8')
-s = replace_exact(s, "COMPOSER_SELECTOR = 'div[role=\"textbox\"]#prompt-textarea, div[role=\"textbox\"].ProseMirror'", "COMPOSER_SELECTOR = '#prompt-textarea[contenteditable=\"true\"], div.ProseMirror[contenteditable=\"true\"], main form:has(button[data-testid=\"send-button\"], button[aria-label*=\"Send\" i]:not([data-testid=\"stop-button\"])) [role=\"textbox\"][contenteditable=\"true\"]'", 1)
+s = replace_exact(s, "COMPOSER_SELECTOR = 'div[role=\"textbox\"]#prompt-textarea, div[role=\"textbox\"].ProseMirror'", "COMPOSER_SELECTOR = 'form[data-chatgpt-composer] [data-composer-markdown][contenteditable=\"true\"], #prompt-textarea[contenteditable=\"true\"], div.ProseMirror[contenteditable=\"true\"], main form [contenteditable=\"true\"][role=\"textbox\"][aria-multiline=\"true\"]'", 1)
 s = replace_exact(s, "COMPOSER_FALLBACK_SELECTOR = \"textarea#prompt-textarea\"", "COMPOSER_FALLBACK_SELECTOR = 'textarea#prompt-textarea, textarea[name=\"prompt-textarea\"]'", 1)
 s = replace_exact(s, "document.querySelector('{COMPOSER_SELECTOR}')", "((a)=>a.length===1?a[0]:null)(Array.from(document.querySelectorAll('{COMPOSER_SELECTOR}')).filter(e=>e.isConnected&&e.getClientRects().length>0&&e.offsetWidth>0&&e.offsetHeight>0&&getComputedStyle(e).visibility===\\\"visible\\\"&&getComputedStyle(e).opacity!==\\\"0\\\"&&!e.closest(\\\"[hidden],[inert],[aria-hidden=true]\\\")&&(e.isContentEditable||(e.tagName===\\\"TEXTAREA\\\"&&!e.disabled&&!e.readOnly))))", 2)
 s = replace_exact(s, "document.querySelector('{COMPOSER_FALLBACK_SELECTOR}')", "((a)=>a.length===1?a[0]:null)(Array.from(document.querySelectorAll('{COMPOSER_FALLBACK_SELECTOR}')).filter(e=>e.isConnected&&e.getClientRects().length>0&&e.offsetWidth>0&&e.offsetHeight>0&&getComputedStyle(e).visibility===\\\"visible\\\"&&getComputedStyle(e).opacity!==\\\"0\\\"&&!e.closest(\\\"[hidden],[inert],[aria-hidden=true]\\\")&&(e.isContentEditable||(e.tagName===\\\"TEXTAREA\\\"&&!e.disabled&&!e.readOnly))))", 2)
@@ -124,3 +124,22 @@ s = replace_exact(s, "        # Settle time for sentinel init\n        await asy
 s = replace_exact(s, "        # A1: count existing assistants BEFORE sending (fail-closed baseline).\n        initial_count = await self._read_assistant_count_baseline()\n", "        # Recheck readiness immediately before arming this turn.\n        if not await self._wait_for_composer(timeout=15):\n            await self._capture_selector_diagnostic(\"composer (pre-send)\")\n            raise SendReadinessError(\"Composer not ready before send; message not sent\")\n        # A1: count existing assistants BEFORE sending (fail-closed baseline).\n        initial_count = await self._read_assistant_count_baseline()\n", 1)
 compile(s, str(p), 'exec')
 p.write_text(s, encoding='utf-8')
+
+# UI evidence 2026-11-30: send is a localized submit control created only after input.
+# Scope to the unique visible editor's own form; never select by global button index.
+p = root / "chatgpt_dom.py"
+s = p.read_text(encoding="utf-8")
+_send_expr = """(()=>{const visible=e=>e.isConnected&&e.getClientRects().length>0&&e.offsetWidth>0&&e.offsetHeight>0&&!e.closest('[hidden],[inert],[aria-hidden=true]')&&(()=>{for(let n=e;n;n=n.parentElement){const c=getComputedStyle(n);if(c.display==='none'||c.visibility==='hidden'||c.visibility==='collapse'||c.opacity==='0')return false;}return true;})();const editable=e=>visible(e)&&(e.isContentEditable||(e.tagName==='TEXTAREA'&&!e.disabled&&!e.readOnly));const all=Array.from(document.querySelectorAll('form[data-chatgpt-composer] [data-composer-markdown][contenteditable=true], #prompt-textarea[contenteditable=true], div.ProseMirror[contenteditable=true], main form [contenteditable=true][role=textbox][aria-multiline=true], textarea#prompt-textarea, textarea[name=prompt-textarea]')).filter(editable);if(all.length!==1)return null;const f=all[0].closest('form');if(!f)return null;const buttons=Array.from(f.querySelectorAll('button')).filter(b=>visible(b)&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&b.getAttribute('aria-busy')!=='true'&&!b.matches('[data-testid=stop-button],[data-composer-voice-start],[data-dictation-button]'));const strong=buttons.filter(b=>b.matches('[data-testid=send-button],button[type=submit][aria-label="보내기"],button[type=submit][aria-label*="Send" i]'));if(strong.length)return strong.length===1?strong[0]:null;const structural=buttons.filter(b=>b.type==='submit');return structural.length===1?structural[0]:null;})()"""
+# Escape quotes for a Python double-quoted source literal, not the JS runtime.
+_send_literal = json.dumps(_send_expr, ensure_ascii=False)
+_old = """f"  var btn = document.querySelector('{SEND_BUTTON_SELECTOR}')"
+                f"       || document.querySelector('{SEND_BUTTON_FALLBACK_SELECTOR}')"
+                f"       || document.querySelector('{SEND_BUTTON_BROAD_SELECTOR}');" """
+# Both send probes contain the same selector chain with different indentation.
+import re, json
+_pattern = r'f"  var btn = document\.querySelector\(\x27\{SEND_BUTTON_SELECTOR\}\x27\)"\s*f"       \|\| document\.querySelector\(\x27\{SEND_BUTTON_FALLBACK_SELECTOR\}\x27\)"\s*f"       \|\| document\.querySelector\(\x27\{SEND_BUTTON_BROAD_SELECTOR\}\x27\);"'
+s, _n = re.subn(_pattern, lambda m: json.dumps("  var btn = " + _send_expr + ";", ensure_ascii=False), s)
+if _n != 2:
+    raise SystemExit("Pinned send lookup layout changed")
+compile(s, str(p), "exec")
+p.write_text(s, encoding="utf-8")
