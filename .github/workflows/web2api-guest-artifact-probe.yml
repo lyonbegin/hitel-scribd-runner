@@ -1,0 +1,37 @@
+name: Web2API guest file and image validation
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/web2-composer-readiness-20261130]
+    paths: ['.github/workflows/web2api-guest-artifact-probe.yml']
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build existing Web2API image
+        run: docker build -t web2-artifact:local web2api
+      - name: Install normal browser and validation dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+          python -m pip install --quiet playwright pillow 'websockets>=12' 'aiohttp>=3.9' 'portalocker>=2.7'
+          mkdir -p /tmp/hitel-installed
+          cid=$(docker create web2-artifact:local)
+          docker cp "$cid:/usr/local/lib/python3.12/site-packages/chatgpt_web2api" /tmp/hitel-installed/
+          docker rm "$cid"
+      - name: Run normal guest browser artifact tests
+        run: |
+          export PYTHONPATH=/tmp/hitel-installed
+          export HITEL_TEST_CHROME="$(command -v google-chrome)"
+          xvfb-run -a -s '-screen 0 1440x900x24' python -u .github/scripts/web2api_guest_artifact_probe.py
+      - name: Preserve validation report and actual returned files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: guest-artifact-evidence
+          path: guest-artifact-evidence/
+          retention-days: 3
