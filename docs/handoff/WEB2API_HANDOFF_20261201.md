@@ -150,3 +150,90 @@ Excel 생성 캡처: 중간 메시지에 finished_successfully와 end_turn=false
 2026-11-30T09:21:55.4418249Z [36;1melse: raise SystemExit("FULL_RUNTIME_STARTUP_NOT_VERIFIED")[0m
 2026-11-30T09:23:25.9219911Z FULL_RUNTIME_STARTUP_NOT_VERIFIED
 ```
+
+
+## 9. GitHub Actions 테스트 환경 상세 (실제 YAML, Dockerfile 및 실행 로그 대조)
+
+### 9.1 실행 환경의 구분
+
+| 항목 | GitHub Actions 호스트 (공개 페이지 테스트) | Docker 컨테이너 (운영 이미지 및 로컬 테스트) |
+|---|---|---|
+| OS | runs-on: ubuntu-latest; 당시 로그는 Ubuntu 26.04, runner image ubuntu26/20261122.9 | python:3.12-slim-bookworm (Debian Bookworm) |
+| Python | 호스트의 기본 python 사용, 버전 미고정 | Python 3.12 계열, 이미지 digest 미고정 |
+| 브라우저 | 호스트에 설치된 google-chrome; DOM 검사 #46387610791에서 158.0.8127.36 확인 | apt chromium, 정확한 버전 미고정 |
+| 디스플레이 | xvfb-run, 1440x900x24, headless=False; 실제 로그 DISPLAY :99 | 런타임 Xvfb :99, 1280x900x24, headless=False |
+| 인증 | 비로그인, 매 사례 새로운 브라우저 컨텍스트 | 전체 기동 시험은 빈 프로필, 실제 운영은 사용자가 정상 로그인한 프로필 |
+| 네트워크 | 공개 페이지에 정상 브라우저 요청; 인증 정보나 운영 볼륨 미사용 | 루프백 어댑터 및 CDP, 로컬 작업 서버 |
+| 검증 범위 | 설치된 패키지의 일부 동작 및 실제 공개 응답 | 단위 테스트, 로컬 브라우저, 전체 기동 별도 검사 |
+
+중요: 시나리오 테스트는 Docker에서 완성된 chatgpt_web2api 패키지를 호스트로 복사하여 Playwright와 함께 실행한다. 운영 supervisor/worker/API 전체를 실행하는 테스트가 아니다. 따라서 호스트 브라우저 성공이 운영 API 반환 성공을 의미하지 않는다. 브라우저 버전 158.0.8127.36은 실제 DOM 검사 로그에서 확인한 값이지 모든 실행에서 검증한 값이나 고정 설정은 아니다.
+
+### 9.2 Docker 이미지 설정
+
+기준 파일: web2api/Dockerfile, web2api/requirements.txt, web2api/runtime/entrypoint.sh.
+- Base: python:3.12-slim-bookworm; WORKDIR /app.
+- ENV PYTHONDONTWRITEBYTECODE=1, PYTHONUNBUFFERED=1.
+- apt: git chromium xvfb x11vnc gosu tini fonts-liberation fonts-noto-cjk ca-certificates.
+- 서버 의존성: fastapi==0.128.2, uvicorn==0.48.0, pydantic==2.13.5.
+- upstream: Docker 빌드 중 Octo-Lex/ChatGPT-Web2API를 497527dceabfa3f95961e23c291e618c5570f1ac에 detach한 뒤 HEAD 검증. patch_vendor.py 및 stream_capture.py로 변경 적용 후 pip 설치.
+- server/, runtime/을 /app에 복사; 셸 스크립트 CRLF 정리 및 문법 검사.
+- 시스템 계정 hitel 생성. entrypoint는 /data, /data/worker-journal, /data/chrome-profile 생성, 소유권 지정, 저널/프로필 권한 700 지정 후 gosu hitel로 supervisor 실행.
+- 컨테이너 entrypoint: /usr/bin/tini -s -- /app/runtime/entrypoint.sh.
+- Dockerfile EXPOSE 8080. Base digest, apt 버전 및 upstream의 모든 전이 의존성은 고정되지 않았다.
+
+### 9.3 운영 supervisor 설정 (실제 코드)
+
+| 설정 | 값 |
+|---|---|
+| DISPLAY | :99 |
+| Xvfb | 1280x900x24, -nolisten tcp, -noreset |
+| API | uvicorn server.main:app, 0.0.0.0:8080, workers=1 |
+| Web2API adapter | 127.0.0.1:18080 |
+| CDP | 9222 |
+| chrome_path | /usr/bin/chromium |
+| user_data_dir | /data/chrome-profile |
+| headless | false |
+| tab_mode | owned |
+| parallel_tabs | false |
+| request_timeout | 1000초 |
+| detector_hard_timeout_seconds | 900초 |
+| worker | python -m runtime.worker, 10초 주기 상태 확인 |
+| HITEL_TASK_ID 기본값 | artemis-web2-20261129 |
+| adapter 설정 파일 | /tmp/hitel-upstream.json, 권한 600 |
+
+위 값은 코드 설정이지 정상 기동이 입증된 값이 아니다. 전체 기동 시험에서는 API 8080만 정상, 18080 및 9222 접근 실패, adapter 종료와 Chromium 미기동이 관측되었다. 원인 확정에 필요한 컨테이너 stdout/stderr가 해당 시험에 보존되지 않은 결함이 있다. 로컬 compose는 8080 및 5900을 127.0.0.1에만 매핑하고 hitel-data 볼륨을 /data에 연결한다. VNC 로그인은 별도 사용자 작업이며 GitHub 호스트 시험에서는 사용하지 않았다.
+
+### 9.4 Actions 워크플로별 실행 정의
+
+| 파일 (.github/workflows/) | 실행 조건 | timeout | 실제 검증 |
+|---|---|---|---|
+| web2api-isolated-regression.yml | 해당 브랜치 web2api/** 또는 YAML push, workflow_dispatch | 20분 | Docker 빌드, 설치 검사, 단위, 로컬 Chromium 100회, 공개 페이지 응답 1건 |
+| web2api-scenario-validation.yml | 해당 YAML push, workflow_dispatch | 25분 | 질문 6개 사례 (연속 대화 포함 총 최대 7회), 파일/이미지 포함 |
+| web2api-guest-artifact-probe.yml | 해당 YAML 또는 probe 스크립트 push, workflow_dispatch | 15분 | 실제 Excel·이미지 생성 및 사용자 제공 다운로드 확인 |
+| web2api-full-runtime-startup.yml | 해당 YAML push, workflow_dispatch | 12분 | 실제 운영 entrypoint와 프로세스 및 health 검증 |
+
+모두 GitHub-hosted ubuntu-latest, actions/checkout@v4, permissions contents: read. 예약 실행 없음. 회귀 검증은 동시 실행 취소를 사용하고, 시나리오는 동시 실행 취소를 사용하지 않는다. 시나리오 JSON 또는 runner 스크립트 단독 변경은 현재 시나리오 YAML의 push paths에 포함되지 않으므로 workflow_dispatch 또는 YAML 변경이 필요하다.
+
+### 9.5 테스트 스크립트 재현 절차 (기존 설정 기록)
+
+회귀 검증: Docker 이미지 web2-regression:local을 web2api 디렉터리에서 빌드한다. /bin/sh entrypoint로 셸 문법 및 compileall 검사. tests를 /tests:ro, client를 /client:ro 마운트한다. httpx 설치 후 PYTHONPATH=/app python -m unittest discover -s /tests -v 실행. 별도 컨테이너에서 libatomic1, playwright 설치 후 python /tests/test_composer_browser.py 실행.
+
+호스트 공개 페이지 시험: apt xvfb xauth 설치, pip playwright, websockets>=12, aiohttp>=3.9, portalocker>=2.7 설치. 파일/시나리오 시험에는 pillow도 추가. Docker create로 빌드한 이미지에서 /usr/local/lib/python3.12/site-packages/chatgpt_web2api를 /tmp/hitel-installed/에 복사한 후 임시 컨테이너 제거. PYTHONPATH=/tmp/hitel-installed, HITEL_TEST_CHROME은 command -v google-chrome으로 설정. xvfb-run -a -s '-screen 0 1440x900x24'에서 각 Python 테스트 스크립트 실행. 실제 로그인 쿠키, API 키, 운영 볼륨은 전달하지 않음. 접근 거부 또는 인증 필요 시 중단하고 우회하지 않는다.
+
+실행 스크립트:
+- 회귀: web2api/tests/live_chatgpt_probe.py (고유 문자열 1건)
+- 시나리오: .github/scripts/web2api_scenario_runner.py, 입력 web2api/tests/scenarios.json
+- 파일: .github/scripts/web2api_guest_artifact_probe.py
+
+전체 런타임 시험: 이미지 hitel-full-runtime:local, 컨테이너 hitel-runtime-check, --shm-size=512m, HITEL_TASK_ID=isolated-startup-test, 빈 데이터. docker exec로 8080/health, 18080/health, 9222/json/version과 /proc 프로세스를 최대 45회(2초 간격) 확인. 마지막에 docker rm -f로 정리. 이 시험에는 실제 로그인 및 질문 송신 단계가 없다.
+
+### 9.6 결과 보존 및 미비점
+
+- 시나리오: scenario-evidence/ (report.json, 네트워크 요약, 실제 확보된 파일), upload-artifact@v4, if: always(), retention-days: 3.
+- 파일/이미지: guest-artifact-evidence/ (report.json, xlsx-network.json, image-network.json, 확보 파일), 동일 보존기간 3일.
+- 전체 런타임 기동 시험: 상세 컨테이너 로그 업로드 단계 없음. 재현 시 실패한 프로세스 로그부터 확보 필요.
+- host Python/Chrome 및 pip 의존성 일부가 미고정이라 장기 재현성에 한계가 있다.
+- 로그인 E2E는 미구현/미실행 상태다. 기존 README의 self-hosted runner 변수 HITEL_LOCAL_RUNNER, HITEL_ALLOW_LIVE 설명은 별도 로컬 구성 안내이며, 이 문서의 GitHub-hosted 시험에서 설정하거나 성공을 확인한 사항이 아니다.
+- 운영 서버에 배포하거나 로그인 프로필을 옮긴 작업은 없음.
+
+근거 파일은 섹션 2의 소스 고정 커밋에 포함되어 있다. 실행 환경 로그: https://github.com/lyonbegin/hitel-scribd-runner/actions/runs/46387610791/job/141741786049 및 https://github.com/lyonbegin/hitel-scribd-runner/actions/runs/46439031259/job/141918901052.
