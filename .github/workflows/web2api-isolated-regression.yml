@@ -36,6 +36,8 @@ jobs:
       - name: Run Chromium composer regression (local fixture, 100 iterations)
         run: |
           docker run --rm --entrypoint /bin/sh -v "$PWD/web2api/tests:/tests:ro" web2-regression:local -ec '
+            apt-get update -qq
+            apt-get install -y --no-install-recommends libatomic1
             pip install --quiet playwright
             python /tests/test_composer_browser.py
           '
