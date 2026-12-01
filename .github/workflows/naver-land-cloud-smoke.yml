@@ -18,7 +18,8 @@ jobs:
       - name: Install and verify
         run: |
           python -m venv /tmp/naver-venv
-          /tmp/naver-venv/bin/pip install ./upstream
+          printf 'mcp<2\n' > /tmp/naver-constraints.txt
+          /tmp/naver-venv/bin/pip install -c /tmp/naver-constraints.txt ./upstream
           cd upstream
           /tmp/naver-venv/bin/python -m compileall -q naver_land.py regions.py server.py
           /tmp/naver-venv/bin/python -c "import naver_land, server; print('IMPORT_OK')"
