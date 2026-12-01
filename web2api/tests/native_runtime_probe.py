@@ -9,6 +9,7 @@ import os
 import time
 import uuid
 import urllib.error
+import asyncio
 from runtime.worker import call, LOCAL, UPSTREAM
 
 PREFIX="/integrations/v1/public"
@@ -27,6 +28,30 @@ def probe(base,path):
         return {"http":e.code}
     except Exception as e:
         return {"unavailable":type(e).__name__}
+
+async def startup_pages():
+    """Read structural diagnostics only; never navigate or submit a question."""
+    import websockets
+    targets=call("http://127.0.0.1:9222","/json/list",timeout=3)
+    for target in targets:
+        if target.get("type")!="page" or not target.get("url","").startswith("https://chatgpt.com/"):
+            continue
+        async with websockets.connect(target["webSocketDebuggerUrl"],max_size=1000000) as ws:
+            expr="""JSON.stringify({ready:document.readyState,visibility:document.visibilityState,
+              focused:document.hasFocus(),title:document.title.slice(0,120),
+              main:document.querySelectorAll('main').length,
+              editors:document.querySelectorAll('textarea,[contenteditable=true]').length,
+              body_chars:document.body?.innerText?.length||0,
+              body_elements:Array.from(document.body?.children||[]).map(e=>({tag:e.tagName,id:e.id})),
+              scripts:Array.from(document.scripts).map(e=>({external:!!e.src,type:e.type,chars:e.textContent.length})),
+              resources:performance.getEntriesByType('resource').map(e=>({type:e.initiatorType,
+                host:new URL(e.name,location.href).hostname,status:e.responseStatus,size:e.decodedBodySize}))})"""
+            await ws.send(json.dumps({"id":1,"method":"Runtime.evaluate","params":{"expression":expr,"returnByValue":True}}))
+            while True:
+                msg=json.loads(await asyncio.wait_for(ws.recv(),5))
+                if msg.get("id")==1:
+                    emit("STARTUP_PAGE",structure=json.loads(msg.get("result",{}).get("result",{}).get("value","{}")))
+                    break
 
 def main():
     task=os.environ["HITEL_TASK_ID"]
@@ -60,6 +85,10 @@ def main():
     if not listener_observed:
         raise SystemExit("NATIVE_LISTENERS_NOT_READY")
     if b.get("request_admission_ready") is not True or w.get("worker_heartbeat_recent") is not True:
+        try:
+            asyncio.run(asyncio.wait_for(startup_pages(),15))
+        except Exception as exc:
+            emit("STARTUP_PAGE_ERROR",error=type(exc).__name__)
         emit("NATIVE_STARTUP_ONLY",listener_verified=True,driver_connected=transport_observed,
              session_initialization=b.get("initialization_state"),request_ready=False,
              actual_question_submitted=False)
