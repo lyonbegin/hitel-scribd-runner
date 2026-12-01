@@ -16,7 +16,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work
-          url='https://d.apkpure.net/b/XAPK/com.nhn.android.search?version=latest'
+          url='https://d.apkpure.net/b/XAPK/com.nhn.android.search?version=12.24.65'
           curl -fL --max-time 100 --max-filesize 600000000 --proto '=https' --proto-redir '=https' -o work/naver.xapk -w '\nHTTP=%{http_code} SIZE=%{size_download}\n' "$url"
           sha256sum work/naver.xapk
           python3 - <<'PY'
@@ -39,7 +39,8 @@ jobs:
           BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
           for apk in work/*.apk; do
             echo "=== $apk ==="
-            "$BT/aapt" dump badging "$apk" | sed -n '1,3p'
-            "$BT/aapt" dump xmltree "$apk" AndroidManifest.xml | grep -E 'E: application|A: android:debuggable|A: package|A: split' || true
+            "$BT/aapt" dump badging "$apk" | sed -n '1,3p' || true
+            "$BT/aapt" dump xmltree "$apk" AndroidManifest.xml > "$apk.manifest.txt"
+            grep -E 'E: application|A: android:debuggable|A: package|A: split' "$apk.manifest.txt" || true
           done
           echo 'PUBLIC_CANDIDATE_INSPECTED; exact uploaded file identity NOT established.'
