@@ -35,6 +35,7 @@ p.write_text(s.replace(a,b),encoding='utf-8')
 import shutil
 root=Path(sys.argv[1])/'src/chatgpt_web2api'
 shutil.copyfile(Path(__file__).with_name('stream_capture.py'),root/'hitel_stream_capture.py')
+shutil.copyfile(Path(__file__).with_name('startup_dom.py'),root/'hitel_startup_dom.py')
 
 # Composer drift: prefer the real editable node, reject invisible or ambiguous candidates.
 # Keep login/profile and rate-limit handling unchanged. Source anchors are pinned.
@@ -170,6 +171,8 @@ b = """        # Start the loopback HTTP listener independently of session readi
     async def _initialize_session(self) -> None:
         try:
             await self._driver.connect(transport_only=True)
+            from .hitel_startup_dom import prepare_composer
+            await prepare_composer(self._driver)
             self._driver._hitel_initialization_state = "transport_ready"
             logger.info("HITEL_TRANSPORT_READY")
         except asyncio.CancelledError:
