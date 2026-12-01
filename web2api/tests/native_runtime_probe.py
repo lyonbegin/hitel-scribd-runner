@@ -65,40 +65,48 @@ def main():
              actual_question_submitted=False)
         raise SystemExit("NATIVE_REQUEST_NOT_READY; NO_AUTHENTICATED_E2E_CLAIM")
     emit("NATIVE_RUNTIME_READY",fresh_profile=True,request_admission_ready=True,session_initialized=b.get("request_ready") is True)
-    request_id="native-"+uuid.uuid4().hex
-    body={"request_id":request_id,"room_name":"native-single-guest-diagnostic","text":"What is 17 + 25? Reply with only the number."}
-    try:
-        accepted=call(LOCAL,PREFIX+"/isolated/tasks/"+task+"/chat",body,timeout=15)
-    except Exception as e:
-        emit("SUBMIT_UNCERTAIN",error=type(e).__name__,request_id=request_id)
-        raise SystemExit("NO_REPLAY")
-    emit("JOB_ACCEPTED",request_id=request_id,status=accepted.get("status"),accepted=accepted.get("accepted"))
-    if not accepted.get("accepted"):
-        raise SystemExit("JOB_NOT_ACCEPTED")
-    deadline=time.monotonic()+180
-    while time.monotonic()<deadline:
+    nonce="DOM_"+uuid.uuid4().hex[:12]
+    cases=[("arithmetic","What is 17 + 25? Reply with only the number.","42"),
+           ("nonce","Reply with exactly this string and nothing else: "+nonce,nonce),
+           ("korean","다음 문구만 그대로 답변하세요. 다른 설명은 하지 마세요: 화면 응답 확인","화면 응답 확인")]
+    for case_id,prompt,expected in cases:
+        request_id="native-"+uuid.uuid4().hex
+        body={"request_id":request_id,"room_name":"native-dom-"+case_id,"text":prompt}
         try:
-            obj=call(LOCAL,PREFIX+"/requests/"+request_id,timeout=8)
+            accepted=call(LOCAL,PREFIX+"/isolated/tasks/"+task+"/chat",body,timeout=15)
         except Exception as e:
-            emit("POLL_ERROR",error=type(e).__name__)
+            emit("SUBMIT_UNCERTAIN",error=type(e).__name__,request_id=request_id)
+            raise SystemExit("NO_REPLAY")
+        emit("JOB_ACCEPTED",request_id=request_id,status=accepted.get("status"),accepted=accepted.get("accepted"))
+        if not accepted.get("accepted"):
+            raise SystemExit("JOB_NOT_ACCEPTED")
+        deadline=time.monotonic()+180
+        while time.monotonic()<deadline:
+            try:
+                obj=call(LOCAL,PREFIX+"/requests/"+request_id,timeout=8)
+            except Exception as e:
+                emit("POLL_ERROR",error=type(e).__name__)
+                time.sleep(2)
+                continue
+            status=obj.get("status")
+            emit("JOB_STATUS",request_id=request_id,status=status,error=obj.get("error"),
+                sent=obj.get("chatgpt_send_confirmed"),reply=obj.get("assistant_reply_observed"),
+                live=obj.get("verified_live"),elapsed=round(time.monotonic()-begin,1))
+            if status=="completed":
+                text=obj.get("result_text")
+                ok=(isinstance(text,str) and text.strip()==expected and obj.get("verified_live") is True)
+                emit("GUEST_API_RESULT",case=case_id,expected=expected,exact_match=ok,
+                    public_answer=text,conversation_id_present=bool(obj.get("upstream_conversation_id")),
+                    response_id_present=bool(obj.get("upstream_response_id")),fresh_profile=True)
+                if not ok: raise SystemExit("GUEST_API_RESULT_NOT_VERIFIED")
+                break
+            if status in ("stalled","abandoned","failed"):
+                raise SystemExit("GUEST_API_JOB_FAILED")
             time.sleep(2)
-            continue
-        status=obj.get("status")
-        emit("JOB_STATUS",request_id=request_id,status=status,error=obj.get("error"),
-            sent=obj.get("chatgpt_send_confirmed"),reply=obj.get("assistant_reply_observed"),
-            live=obj.get("verified_live"),elapsed=round(time.monotonic()-begin,1))
-        if status=="completed":
-            text=obj.get("result_text")
-            ok=(isinstance(text,str) and text.strip()=="42" and obj.get("verified_live") is True)
-            emit("GUEST_API_RESULT",expected="42",exact_match=ok,
-                public_answer=text if ok else None,conversation_id_present=bool(obj.get("upstream_conversation_id")),
-                response_id_present=bool(obj.get("upstream_response_id")),fresh_profile=True)
-            if not ok: raise SystemExit("GUEST_API_RESULT_NOT_VERIFIED")
-            return
-        if status in ("stalled","abandoned","failed"):
-            raise SystemExit("GUEST_API_JOB_FAILED")
-        time.sleep(2)
-    raise SystemExit("GUEST_API_RESULT_TIMEOUT_NO_REPLAY")
+        else:
+            raise SystemExit("GUEST_API_RESULT_TIMEOUT_NO_REPLAY")
+
+    emit("DOM_ACCEPTANCE_SUMMARY",passed=len(cases),total=len(cases),fresh_profile=True)
 
 if __name__=="__main__":
     main()

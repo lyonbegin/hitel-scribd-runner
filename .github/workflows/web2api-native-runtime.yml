@@ -36,6 +36,8 @@ jobs:
           python web2api/runtime/patch_vendor.py "$RUNNER_TEMP/hitel-vendor"
           python -m pip install -r web2api/requirements.txt "$RUNNER_TEMP/hitel-vendor"
           python -m compileall -q web2api/runtime web2api/server
+      - name: Verify DOM turn ownership and completion regressions
+        run: PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_guest_dom.py -v
       - name: Launch actual supervisor and exercise public task API
         shell: bash
         run: |
