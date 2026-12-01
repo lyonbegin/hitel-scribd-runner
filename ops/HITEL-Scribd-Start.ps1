@@ -118,6 +118,11 @@ except Exception as exc:
     $cdp = $null
     $lastProbe = ''
     $profiles = @($profile,(Join-Path $root 'ScribdCDPProfile-v3'))
+    # User-started Chrome on the agreed local port; retain original fallback.
+    if (Test-HitelCdp 'http://127.0.0.1:14055') {
+        $cdp = 'http://127.0.0.1:14055'
+        $profiles = @()
+    }
     foreach ($dir in $profiles) {
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $owners = @(Get-HitelChrome $dir)
