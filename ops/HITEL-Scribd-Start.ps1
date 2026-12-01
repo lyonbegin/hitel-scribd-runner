@@ -6,7 +6,9 @@ $env:PYTHONIOENCODING = 'utf-8'
 $root = Join-Path $env:LOCALAPPDATA 'HITEL'
 $work = Join-Path $root 'ScribdPC'
 $profile = Join-Path $root 'ScribdCDPProfile'
-$downloads = Join-Path $root 'ScribdDownloads'
+$downloads = 'D:\Scribd'
+# The CI self-test never downloads documents and may run without a D: drive.
+if ($env:HITEL_CDP_SELFTEST -eq '1') { $downloads = Join-Path $root 'ScribdDownloads-SelfTest' }
 New-Item -ItemType Directory -Force -Path $work,$profile,$downloads | Out-Null
 try {
     Write-Host '=== HITEL Scribd PC 다운로드 ===' -ForegroundColor Cyan
@@ -370,14 +372,17 @@ async def one(ctx,r):
     diagnostics.mkdir(parents=True,exist_ok=True)
     return await asyncio.wait_for(one_permitted_download_test(ctx,r,dest,diagnostics),timeout=145)
 def existing_pdf_ids(folder, valid_ids):
-    # Old engine saves ID_suggested_filename, which need not end in .pdf.
-    # Trust actual local PDF bytes, not a successful log or filename extension.
+    # Accept the original PC filename or the nearest document-ID folder.
+    # Only count actual PDF content, not temporary files or result logs.
     found=set()
     for path in folder.rglob("*"):
         if not path.is_file() or path.suffix.lower() in (".part",".crdownload",".tmp"):continue
-        match=re.match(r"^(\d+)(?:_|\.|$)",path.name)
-        if match and match.group(1) in valid_ids and pdf(path):
-            found.add(match.group(1))
+        candidates=[path.name]+list(reversed(path.relative_to(folder).parts[:-1]))
+        for name in candidates:
+            match=re.match(r"^(\d+)(?:[_ .-]|$)",name)
+            if match and match.group(1) in valid_ids:
+                if pdf(path):found.add(match.group(1))
+                break
     return found
 
 async def run_worker_pool(pending, worker, limit=10):
@@ -391,6 +396,7 @@ async def run_worker_pool(pending, worker, limit=10):
 
 async def main():
     rows=load()
+    print(f"기존 PDF 검사 폴더: {dest}",flush=True)
     existing=existing_pdf_ids(dest,{r["document_id"] for r in rows})
     pending=[r for r in rows if r["document_id"] not in existing]
     skipped=len(rows)-len(pending)
