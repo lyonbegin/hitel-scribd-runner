@@ -1,0 +1,38 @@
+name: Web2API production image packaging
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/web2-dom-live-20261201]
+    paths:
+      - '.github/workflows/web2api-container-build.yml'
+      - 'web2api/Dockerfile'
+      - 'web2api/.dockerignore'
+      - 'web2api/requirements.txt'
+      - 'web2api/runtime/**'
+      - 'web2api/server/**'
+permissions:
+  contents: read
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build exact production Dockerfile
+        run: docker build --progress=plain -t hitel-web2api:packaging web2api
+      - name: Verify installed adapter modules and dependencies
+        run: |
+          docker run --rm --entrypoint python hitel-web2api:packaging -m pip check
+          docker run --rm -i --entrypoint python hitel-web2api:packaging - <<'PY'
+          import inspect
+          from chatgpt_web2api import hitel_dom_reader, hitel_startup_dom
+          from chatgpt_web2api.cdp_driver import CDPDriver
+          from runtime import dom_reader, startup_dom, worker, supervisor
+          assert hitel_dom_reader.SNAPSHOT == dom_reader.SNAPSHOT
+          assert hitel_startup_dom.STATE == startup_dom.STATE
+          source = inspect.getsource(inspect.unwrap(CDPDriver.send_and_stream))
+          assert "from .hitel_dom_reader import send_and_read" in source
+          assert "_fetch_text_for_turn(" not in source
+          print("PRODUCTION_IMAGE_IMPORTS_OK; DOM_READER_AND_STARTUP_PATCH_INSTALLED")
+          print("PACKAGING_CHECK_ONLY; NO_FLY_DEPLOYMENT_OR_LIVE_CHAT_CLAIM")
+          PY
