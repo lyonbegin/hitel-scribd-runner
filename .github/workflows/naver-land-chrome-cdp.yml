@@ -1,0 +1,146 @@
+name: Naver Land Chrome CDP smoke
+on:
+  push:
+    branches: ['feature/naver-land-chrome-cdp']
+    paths: ['.github/workflows/naver-land-chrome-cdp.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  chrome-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install diagnostic dependencies
+        run: |
+          python -m pip install websocket-client
+          google-chrome --version
+          command -v Xvfb
+          mkdir -p evidence
+      - name: M0 M1 - Chrome and passive CDP network smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          Xvfb :99 -screen 0 1920x1080x24 > evidence/xvfb.log 2>&1 &
+          export DISPLAY=:99
+          google-chrome --remote-debugging-address=127.0.0.1 --remote-debugging-port=9555 --user-data-dir="$RUNNER_TEMP/chrome-cdp-smoke" --no-first-run --no-default-browser-check about:blank > evidence/chrome.log 2>&1 &
+          CHROME_PID=$!
+          trap 'kill "$CHROME_PID" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import json, time, urllib.request, websocket, base64
+          from urllib.parse import urlsplit
+          from pathlib import Path
+          target = "https://new.land.naver.com/complexes"
+          host = "new.land.naver.com"
+          def get(path):
+              with urllib.request.urlopen("http://127.0.0.1:9555"+path, timeout=2) as r:
+                  return json.load(r)
+          for _ in range(30):
+              try:
+                  v=get("/json/version")
+                  pages=[t for t in get("/json/list") if t.get("type")=="page"]
+                  if pages:
+                      break
+              except Exception:
+                  pass
+              time.sleep(1)
+          else:
+              raise SystemExit("M0_FAIL CDP not ready")
+          print("M0_PORT_READY", v.get("Browser"), flush=True)
+          ws=websocket.create_connection(pages[0]["webSocketDebuggerUrl"], suppress_origin=True, timeout=1)
+          f=Path("evidence/network.jsonl").open("w",encoding="utf-8",buffering=1)
+          seq=0
+          pending={}
+          reqs={}
+          document_ok=False
+          bodies=0
+          stopped=None
+          def log(event,**data):
+              row={"event":event,**data}
+              line=json.dumps(row,ensure_ascii=False)
+              print(line,flush=True)
+              f.write(line+"\n")
+          def send(method,params=None,context=None):
+              global seq
+              seq+=1
+              pending[seq]=(method,context)
+              ws.send(json.dumps({"id":seq,"method":method,"params":params or {}}))
+          send("Network.enable",{"maxTotalBufferSize":33554432,"maxResourceBufferSize":4194304})
+          deadline=time.monotonic()+65
+          try:
+              while time.monotonic()<deadline:
+                  try:
+                      raw=ws.recv()
+                  except websocket.WebSocketTimeoutException:
+                      continue
+                  if not raw:
+                      raise RuntimeError("CDP_DISCONNECTED")
+                  m=json.loads(raw)
+                  if m.get("id") in pending:
+                      method,ctx=pending.pop(m["id"])
+                      if "error" in m:
+                          log("CDP_ERROR",method=method,code=m["error"].get("code"))
+                          if method in ("Network.enable","Page.navigate"):
+                              raise RuntimeError("CONTROL_COMMAND_FAILED")
+                          continue
+                      if method=="Network.enable":
+                          log("M0_NETWORK_READY")
+                          send("Page.navigate",{"url":target})
+                      elif method=="Page.navigate" and m.get("result",{}).get("errorText"):
+                          raise RuntimeError(m["result"]["errorText"])
+                      elif method=="Network.getResponseBody":
+                          v=m.get("result",{})
+                          body=v.get("body","")
+                          if v.get("base64Encoded"):
+                              body=base64.b64decode(body).decode("utf-8","replace")
+                          try:
+                              data=json.loads(body)
+                          except ValueError:
+                              log("NON_JSON",path=ctx["path"])
+                              continue
+                          bodies+=1
+                          log("AJAX_JSON",path=ctx["path"],status=ctx["status"],bytes=len(body.encode()),keys=list(data)[:20] if isinstance(data,dict) else [],count=len(data) if isinstance(data,list) else None)
+                      continue
+                  e=m.get("method","")
+                  p=m.get("params",{})
+                  rid=p.get("requestId")
+                  if e=="Network.requestWillBeSent":
+                      u=urlsplit(p.get("request",{}).get("url",""))
+                      if p.get("type")=="Document" and u.hostname=="financial.pstatic.net" and u.path=="/500.html":
+                          stopped="ERROR_PAGE"
+                          break
+                      if u.hostname==host and p.get("type") in ("Document","XHR","Fetch"):
+                          reqs[rid]={"path":u.path,"type":p.get("type")}
+                  elif e=="Network.responseReceived" and rid in reqs:
+                      r=p.get("response",{})
+                      info=reqs[rid]
+                      info.update(status=r.get("status"),mime=r.get("mimeType",""))
+                      log("RESPONSE",**info)
+                      if info["status"] in (401,403,429):
+                          stopped="HTTP_"+str(info["status"])
+                          break
+                      if info["type"]=="Document" and info["status"]==200:
+                          document_ok=True
+                  elif e=="Network.loadingFinished":
+                      info=reqs.pop(rid,None)
+                      if info and info["type"] in ("XHR","Fetch") and info.get("status")==200 and "json" in info.get("mime","").lower():
+                          send("Network.getResponseBody",{"requestId":rid},info)
+                  elif e=="Network.loadingFailed":
+                      info=reqs.pop(rid,None)
+                      if info:
+                          log("LOADING_FAILED",**info,error=p.get("errorText"))
+              log("SUMMARY",document_ok=document_ok,json_bodies=bodies,stop_reason=stopped)
+              if stopped or not document_ok or not bodies:
+                  raise SystemExit("M1_NOT_VERIFIED")
+              log("M1_PASS")
+          finally:
+              ws.close()
+              f.close()
+          PY
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: naver-land-chrome-cdp-evidence
+          path: evidence/
+          retention-days: 3
