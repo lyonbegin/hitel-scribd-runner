@@ -1,0 +1,118 @@
+name: Naver manifest-only debug build
+on:
+  push:
+    branches: ['test/naver-land-cloud-smoke-20261201']
+    paths: ['.github/workflows/naver-manifest-debug-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manifest-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Fetch pinned public XAPK
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/input work/output work/evidence
+          curl -fsSL --max-time 120 --max-filesize 600000000 -o work/naver.xapk 'https://d.apkpure.net/b/XAPK/com.nhn.android.search?version=latest'
+          echo '3fb66d8f8e6a68c41f920cab3823a2eddbb435fef15a7481bc154770f0325336  work/naver.xapk' | sha256sum -c -
+          python3 - <<'PY'
+          import zipfile, pathlib, shutil
+          with zipfile.ZipFile('work/naver.xapk') as z:
+              for n in ['com.nhn.android.search.apk','config.arm64_v8a.apk','config.xxhdpi.apk']:
+                  with z.open(n) as src,open('work/input/'+n,'wb') as dst:
+                      shutil.copyfileobj(src,dst)
+          with zipfile.ZipFile('work/input/com.nhn.android.search.apk') as z:
+              pathlib.Path('work/original.xml').write_bytes(z.read('AndroidManifest.xml'))
+          PY
+      - name: Edit only the application manifest debug setting
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --max-time 90 -o work/APKEditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.9/APKEditor-1.4.9.jar
+          cat > work/ManifestOnly.java <<'JAVA'
+          import java.io.File;
+          import java.lang.reflect.Method;
+          public class ManifestOnly {
+              static Object invoke(Object obj,String name,Class<?>[] types,Object... args)throws Exception {
+                  return obj.getClass().getMethod(name,types).invoke(obj,args);
+              }
+              public static void main(String[] args)throws Exception {
+                  Class<?> cls=Class.forName("com.reandroid.arsc.chunk.xml.ResXmlDocument");
+                  Object doc=cls.getDeclaredConstructor().newInstance();
+                  invoke(doc,"readBytes",new Class[]{File.class},new File(args[0]));
+                  Object root;
+                  try { root=invoke(doc,"getDocumentElement",new Class[0]); }
+                  catch(NoSuchMethodException e){root=invoke(doc,"getResXmlElement",new Class[0]);}
+                  Object app;
+                  try { app=invoke(root,"getElement",new Class[]{String.class},"application"); }
+                  catch(NoSuchMethodException e){app=invoke(root,"getChildElement",new Class[]{String.class},"application");}
+                  if(app==null)throw new IllegalStateException("No application element");
+                  Object attr=invoke(app,"getOrCreateAndroidAttribute",new Class[]{String.class,int.class},"debuggable",0x0101000f);
+                  invoke(attr,"setValueAsBoolean",new Class[]{boolean.class},true);
+                  try {invoke(doc,"refreshFull",new Class[0]);}
+                  catch(NoSuchMethodException e){invoke(doc,"refresh",new Class[0]);}
+                  invoke(doc,"writeBytes",new Class[]{File.class},new File(args[1]));
+                  System.out.println("MANIFEST_EDIT_WRITTEN");
+              }
+          }
+          JAVA
+          java -cp work/APKEditor.jar work/ManifestOnly.java work/original.xml work/edited.xml
+          python3 - <<'PY'
+          import zipfile, pathlib
+          for src in pathlib.Path('work/input').glob('*.apk'):
+              with zipfile.ZipFile(src) as zi,zipfile.ZipFile('work/'+src.name,'w',allowZip64=True) as zo:
+                  for item in zi.infolist():
+                      n=item.filename
+                      if n.upper().startswith('META-INF/') and (n.upper().endswith(('.RSA','.DSA','.EC','.SF')) or n.upper()=='META-INF/MANIFEST.MF'):
+                          continue
+                      data=zi.read(item)
+                      if src.name=='com.nhn.android.search.apk' and n=='AndroidManifest.xml':
+                          data=pathlib.Path('work/edited.xml').read_bytes()
+                      zo.writestr(item,data)
+          PY
+      - name: Align and sign all splits with disposable test key
+        shell: bash
+        run: |
+          set -euo pipefail
+          BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          keytool -genkeypair -keystore work/test.p12 -storetype PKCS12 -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=Local Debug Test' >/dev/null
+          for apk in work/*.apk; do
+            name=$(basename "$apk")
+            "$BT/zipalign" -P 16 -f 4 "$apk" "work/aligned-$name"
+            "$BT/apksigner" sign --ks work/test.p12 --ks-pass pass:android --ks-key-alias test --out "work/output/$name" "work/aligned-$name"
+            "$BT/apksigner" verify --verbose --print-certs "work/output/$name" > "work/evidence/$name.sign.txt"
+            "$BT/aapt" dump xmltree "work/output/$name" AndroidManifest.xml > "work/evidence/$name.manifest.txt"
+          done
+          "$BT/aapt" dump xmltree work/input/com.nhn.android.search.apk AndroidManifest.xml > work/evidence/original.manifest.txt
+          grep -E 'A: android:debuggable.*0xffffffff' work/evidence/com.nhn.android.search.apk.manifest.txt
+          python3 - <<'PY'
+          import zipfile,pathlib,hashlib
+          def content(z):
+              return {n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist() if not (n.upper().startswith('META-INF/') and (n.upper().endswith(('.RSA','.DSA','.EC','.SF')) or n.upper()=='META-INF/MANIFEST.MF'))}
+          for src in pathlib.Path('work/input').glob('*.apk'):
+              with zipfile.ZipFile(src) as a, zipfile.ZipFile(pathlib.Path('work/output')/src.name) as b:
+                  aa,bb=content(a),content(b)
+                  changed={n for n in aa.keys()|bb.keys() if aa.get(n)!=bb.get(n)}
+                  expected={'AndroidManifest.xml'} if src.name=='com.nhn.android.search.apk' else set()
+                  print('NON_SIGNATURE_CHANGED',src.name,sorted(changed))
+                  assert changed==expected
+          print('MANIFEST_ONLY_VERIFIED')
+          PY
+          sha256sum work/output/*.apk > work/evidence/output-sha256.txt
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: naver-manifest-debug-evidence
+          path: work/evidence/
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Preserve local test APK set
+        uses: actions/upload-artifact@v4
+        with:
+          name: naver-manifest-only-debug-splits
+          path: work/output/*.apk
+          retention-days: 1
