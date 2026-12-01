@@ -23,10 +23,9 @@ def empty_home(state):
 async def prepare_composer(driver, timeout=45, empty_wait=10, poll_interval=.5):
     """Reload at most once, only after an empty home remains observable.
 
-    Never reload a conversation, login/challenge screen, or another owner's tab.
+    Never reload a populated page or another owner's tab.
     This runs during initialization, before job admission; it never sends text.
-    A false return keeps normal readiness checks in charge (manual login remains
-    possible). It does not turn transport connectivity into send readiness.
+    A false return keeps normal composer readiness checks in charge. It does not turn transport connectivity into send readiness.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout

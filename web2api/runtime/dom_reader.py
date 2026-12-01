@@ -1,7 +1,4 @@
-"""DOM-only text collection for both transcript layouts; no backend reads.
-
-The filename is retained for compatibility with existing container builds.
-"""
+"""Read text turns from observed DOM elements without account-state checks."""
 import asyncio
 import json
 import logging

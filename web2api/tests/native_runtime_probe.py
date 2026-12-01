@@ -1,8 +1,6 @@
-"""Native supervisor integration check: fresh profile, no login or fixtures.
+"""Native supervisor integration check through the public job API.
 
-Only submit through the job API, never launch a second browser or call a
-browser send method directly. This is a guest diagnostic, not authenticated
-acceptance. No retries of a potentially submitted question.
+Observe browser readiness and returned answers. Never replay a submitted job.
 """
 import json
 import os
@@ -67,10 +65,10 @@ def main():
         emit("NATIVE_HEALTH",elapsed=round(time.monotonic()-begin,1),api=a,adapter=b,cdp=c,worker=w)
         if not listener_observed and a.get("http")==200 and b.get("http")==200 and c.get("http")==200:
             listener_observed=True
-            emit("NATIVE_LISTENERS_READY",session_initialization=b.get("initialization_state"),request_ready=b.get("request_ready"))
+            emit("NATIVE_LISTENERS_READY",browser_initialization=b.get("initialization_state"),request_ready=b.get("request_ready"))
         if listener_observed and not transport_observed and b.get("driver_connected") is True:
             transport_observed=True
-            emit("NATIVE_CDP_DRIVER_CONNECTED",session_initialization=b.get("initialization_state"))
+            emit("NATIVE_CDP_DRIVER_CONNECTED",browser_initialization=b.get("initialization_state"))
         if b.get("initialization_state")=="failed":
             break
         if (a.get("http")==200 and c.get("http")==200 and b.get("http")==200
@@ -90,10 +88,10 @@ def main():
         except Exception as exc:
             emit("STARTUP_PAGE_ERROR",error=type(exc).__name__)
         emit("NATIVE_STARTUP_ONLY",listener_verified=True,driver_connected=transport_observed,
-             session_initialization=b.get("initialization_state"),request_ready=False,
+             browser_initialization=b.get("initialization_state"),request_ready=False,
              actual_question_submitted=False)
-        raise SystemExit("NATIVE_REQUEST_NOT_READY; NO_AUTHENTICATED_E2E_CLAIM")
-    emit("NATIVE_RUNTIME_READY",fresh_profile=True,request_admission_ready=True,session_initialized=b.get("request_ready") is True)
+        raise SystemExit("NATIVE_REQUEST_NOT_READY")
+    emit("NATIVE_RUNTIME_READY",fresh_profile=True,request_admission_ready=True,browser_ready=b.get("request_ready") is True)
     nonce="DOM_"+uuid.uuid4().hex[:12]
     cases=[("arithmetic","What is 17 + 25? Reply with only the number.","42"),
            ("nonce","Reply with exactly this string and nothing else: "+nonce,nonce),
@@ -124,16 +122,16 @@ def main():
             if status=="completed":
                 text=obj.get("result_text")
                 ok=(isinstance(text,str) and text.strip()==expected and obj.get("verified_live") is True)
-                emit("GUEST_API_RESULT",case=case_id,expected=expected,exact_match=ok,
+                emit("DOM_API_RESULT",case=case_id,expected=expected,exact_match=ok,
                     public_answer=text,conversation_id_present=bool(obj.get("upstream_conversation_id")),
                     response_id_present=bool(obj.get("upstream_response_id")),fresh_profile=True)
-                if not ok: raise SystemExit("GUEST_API_RESULT_NOT_VERIFIED")
+                if not ok: raise SystemExit("DOM_API_RESULT_NOT_VERIFIED")
                 break
             if status in ("stalled","abandoned","failed"):
-                raise SystemExit("GUEST_API_JOB_FAILED")
+                raise SystemExit("DOM_API_JOB_FAILED")
             time.sleep(2)
         else:
-            raise SystemExit("GUEST_API_RESULT_TIMEOUT_NO_REPLAY")
+            raise SystemExit("DOM_API_RESULT_TIMEOUT_NO_REPLAY")
 
     emit("DOM_ACCEPTANCE_SUMMARY",passed=len(cases),total=len(cases),fresh_profile=True)
 

@@ -1,7 +1,7 @@
 """Regression cases for DOM turn ownership and completion; not live E2E."""
 import copy
 import unittest
-from runtime.guest_dom import select_turn
+from runtime.dom_reader import select_turn
 CID="conversation-test-123"
 def state():
     return {"supported":True,"conversation_id":CID,"path":"/uc/"+CID,"messages":[
@@ -10,7 +10,7 @@ def state():
         {"id":"new-user-123","role":"user","text":"same prompt"},
         {"id":"new-answer-123","role":"assistant","text":"new answer","complete":True,"started":True,"actions":True,"busy":False}]}
 OLD={"old-user-123","old-answer-123"}
-class GuestDOMTests(unittest.TestCase):
+class DOMReaderTests(unittest.TestCase):
     def test_same_prompt_selects_only_new_turn(self):
         self.assertEqual(select_turn(state(),OLD,"same prompt")["text"],"new answer")
     def test_old_answer_is_never_reused(self):

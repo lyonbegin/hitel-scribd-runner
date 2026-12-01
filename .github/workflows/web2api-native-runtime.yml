@@ -38,7 +38,7 @@ jobs:
           python -m compileall -q web2api/runtime web2api/server
       - name: Verify DOM turn ownership and completion regressions
         run: |
-          PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_guest_dom.py -v
+          PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_dom_reader.py -v
           PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_startup_dom.py -v
       - name: Verify both DOM layouts in real Chromium fixtures
         run: |

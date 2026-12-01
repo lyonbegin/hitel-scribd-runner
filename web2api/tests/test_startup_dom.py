@@ -38,7 +38,7 @@ class StartupDOMTests(unittest.IsolatedAsyncioTestCase):
     async def test_still_empty_stops_without_reload_loop(self):
         d=Driver(recovers=False)
         self.assertFalse(await self.prepare(d)); self.assertEqual(d.reloads,1)
-    async def test_loading_login_challenge_and_conversation_not_reloaded(self):
+    async def test_loading_populated_and_conversation_pages_not_reloaded(self):
         for change in ({'ready':'loading'},{'text_chars':40},{'dialog_count':1},
                        {'message_count':2},{'home':False},{'body':False},
                        {'main_count':1},{'editor_count':1}):

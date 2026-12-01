@@ -134,9 +134,7 @@ s = s.replace(a,b)
 compile(s, str(p), "exec")
 p.write_text(s, encoding="utf-8")
 
-# Bind the local HTTP service independently of browser session initialization.
-# Preserve upstream session checks and normal manual login. Do not claim the
-# adapter can send until the existing driver initialization really completes.
+# Bind the local HTTP service independently of browser connection readiness.
 p = root / "service.py"
 s = p.read_text(encoding="utf-8")
 a = """        try:
@@ -165,21 +163,21 @@ b = """        # Start the loopback HTTP listener independently of session readi
         self._runner = await self._start_server()
         logger.info("HITEL_HTTP_LISTENER_READY")
         self._print_banner()
-        self._initial_connect_task = asyncio.create_task(self._initialize_session())
+        self._initial_connect_task = asyncio.create_task(self._initialize_browser())
         await self._shutdown_event.wait()
 
-    async def _initialize_session(self) -> None:
+    async def _initialize_browser(self) -> None:
         try:
-            await self._driver.connect(transport_only=True)
+            await self._driver.connect()
             from .hitel_startup_dom import prepare_composer
             await prepare_composer(self._driver)
-            self._driver._hitel_initialization_state = "transport_ready"
-            logger.info("HITEL_TRANSPORT_READY")
+            self._driver._hitel_initialization_state = "ready"
+            logger.info("HITEL_BROWSER_READY")
         except asyncio.CancelledError:
             raise
         except Exception as e:
             self._driver._hitel_initialization_state = "failed"
-            logger.warning("HITEL_SESSION_INITIALIZATION_FAILED: %s", type(e).__name__)
+            logger.warning("HITEL_BROWSER_INITIALIZATION_FAILED: %s", type(e).__name__)
 """
 if s.count(a)!=1: raise SystemExit("Pinned service startup layout changed")
 s=s.replace(a,b)
@@ -201,39 +199,18 @@ p.write_text(s,encoding="utf-8")
 p=root/"api_server.py"
 s=p.read_text(encoding="utf-8")
 a='        self.app = web.Application(client_max_size=10 * 1024 * 1024)'
-b="""        self._hitel_session_lock = asyncio.Lock()
-        @web.middleware
-        async def session_gate(request, handler):
+b="""        @web.middleware
+        async def connection_gate(request, handler):
             if request.path not in ("/health", "/"):
                 if err := self._check_auth(request):
                     return err
                 state = getattr(self._driver, "_hitel_initialization_state", "ready")
-                if state == "transport_ready" and request.path in ("/v1/chat/completions", "/chat/completions"):
-                    # Ordinary text chat uses the current browser page, including
-                    # a public guest composer if offered. Preserve all upstream
-                    # request handling and error responses; never fake credentials.
-                    return await handler(request)
-                if state == "transport_ready":
-                    # Perform the upstream session check only on a real request.
-                    # Do not acquire or manufacture credentials for guest users.
-                    async with self._hitel_session_lock:
-                        state = getattr(self._driver, "_hitel_initialization_state", "ready")
-                        if state == "transport_ready":
-                            try:
-                                await asyncio.wait_for(self._driver._hitel_finish_initialization(), timeout=30)
-                            except Exception as exc:
-                                logger.warning("HITEL_REQUEST_INITIALIZATION_FAILED: %s", type(exc).__name__)
-                                return web.json_response(
-                                    {"error": {"message": "Upstream session unavailable",
-                                               "type": "upstream_session_unavailable"}}, status=503)
-                            self._driver._hitel_initialization_state = "ready"
-                    state = getattr(self._driver, "_hitel_initialization_state", "ready")
                 if state != "ready":
                     return web.json_response(
                         {"error": {"message": "Browser connection incomplete",
-                                   "type": "session_not_ready", "state": state}}, status=503)
+                                   "type": "browser_not_ready", "state": state}}, status=503)
             return await handler(request)
-        self.app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[session_gate])"""
+        self.app = web.Application(client_max_size=10 * 1024 * 1024, middlewares=[connection_gate])"""
 if s.count(a)!=1: raise SystemExit("Pinned API middleware layout changed")
 s=s.replace(a,b)
 a="        driver_connected = bool(self._driver.is_connected)\n"
@@ -243,41 +220,29 @@ b="""        initialization_state = getattr(self._driver, "_hitel_initialization
 if s.count(a)!=1: raise SystemExit("Pinned API health layout changed")
 s=s.replace(a,b)
 a="        if driver_connected:\n            try:\n                composer_ready ="
-b="        if driver_connected and initialization_state in ('transport_ready', 'ready'):\n            try:\n                composer_ready ="
+b="        if driver_connected and initialization_state == 'ready':\n            try:\n                composer_ready ="
 if s.count(a)!=1: raise SystemExit("Pinned API composer health layout changed")
 s=s.replace(a,b)
 a='        open_kinds = [k.value for k in BreakerKind if self._breakers.is_open(k)]'
-b="""        if initialization_state not in ("transport_ready", "ready") and status != "broken":
+b="""        if initialization_state != "ready" and status != "broken":
             status = "starting" if initialization_state == "pending" else "degraded"
         open_kinds = [k.value for k in BreakerKind if self._breakers.is_open(k)]"""
 if s.count(a)!=1: raise SystemExit("Pinned health status layout changed")
 s=s.replace(a,b)
 a='                "composer_ready": composer_ready is True,'
-b='                "composer_ready": composer_ready is True,\n                "initialization_state": initialization_state,\n                "request_ready": initialization_state == "ready" and driver_connected and composer_ready is True and not open_kinds,\n                "request_admission_ready": initialization_state in ("transport_ready", "ready") and driver_connected and composer_ready is True and not open_kinds,'
+b='                "composer_ready": composer_ready is True,\n                "initialization_state": initialization_state,\n                "request_ready": initialization_state == "ready" and driver_connected and composer_ready is True and not open_kinds,\n                "request_admission_ready": initialization_state == "ready" and driver_connected and composer_ready is True and not open_kinds,'
 if s.count(a)!=1: raise SystemExit("Pinned health output layout changed")
 s=s.replace(a,b)
 compile(s,str(p),"exec")
 p.write_text(s,encoding="utf-8")
 
-# Separate CDP transport from authenticated upstream initialization.
+# Browser connection ends at CDP attachment. Text readiness is determined by
+# the composer; there is no separate browser login-state initialization.
 p=root/"cdp_driver.py"
 s=p.read_text(encoding="utf-8")
-a="    async def connect(self) -> None:"
-b="    async def connect(self, *, transport_only: bool = False) -> None:"
-if s.count(a)!=1: raise SystemExit("Pinned connect signature changed")
-s=s.replace(a,b)
-a="""        await self._attach_identity_listener()
-        # Wait for the freshly-grabbed tab"""
-b="""        await self._attach_identity_listener()
-        self._start_heartbeat()
-        if transport_only:
-            return
-        await self._hitel_finish_initialization()
-
-    async def _hitel_finish_initialization(self) -> None:
-        # Wait for the freshly-grabbed tab"""
-if s.count(a)!=1: raise SystemExit("Pinned CDP initialization layout changed")
-s=s.replace(a,b)
+start=s.index("        # Wait for the freshly-grabbed tab", s.index("    async def connect("))
+end=s.index("    def _start_heartbeat(",start)
+s=s[:start]+"        self._start_heartbeat()\n\n"+s[end:]
 compile(s,str(p),"exec")
 p.write_text(s,encoding="utf-8")
 
@@ -309,7 +274,7 @@ compile(s,str(p),"exec");p.write_text(s,encoding="utf-8")
 
 # Use the DOM collector for every ordinary text turn, independent of composer
 # type or authentication state. Keep profile and transport setup unchanged.
-shutil.copyfile(Path(__file__).with_name('guest_dom.py'),root/'hitel_guest_dom.py')
+shutil.copyfile(Path(__file__).with_name('dom_reader.py'),root/'hitel_dom_reader.py')
 p=root/'cdp_driver.py';s=p.read_text(encoding='utf-8')
 method=s.index('    async def send_and_stream(')
 doc_start=s.index('        '+chr(34)*3,method)
@@ -317,7 +282,7 @@ body_start=s.index('        # PR4 belt-and-suspenders:',doc_start)
 s=s[:doc_start]+'        '+chr(34)*3+'Send once and collect the completed, correlated DOM answer.'+chr(34)*3+'\n'+s[body_start:]
 start=s.index('        # A1: count existing assistants BEFORE sending (fail-closed baseline).',method)
 end=s.index('    async def _fetch_text_for_turn(',start)
-s=s[:start]+'''        from .hitel_guest_dom import send_and_read
+s=s[:start]+'''        from .hitel_dom_reader import send_and_read
         result = await send_and_read(self, text, timeout)
         yield StreamChunk(delta=result["text"])
         yield StreamChunk(delta="", finish_reason="stop")

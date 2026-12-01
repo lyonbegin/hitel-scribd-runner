@@ -9,7 +9,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from playwright.async_api import async_playwright
-from runtime.guest_dom import SNAPSHOT, select_turn, send_and_read
+from runtime.dom_reader import SNAPSHOT, select_turn, send_and_read
 
 CID='conversation-test-123'
 PROMPT='same prompt'
@@ -71,7 +71,7 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_hidden_actions_do_not_complete(self):
         state=await self.snapshot((user()+answer()).replace('<button','<button style="visibility:hidden"'))
         self.assertIsNone(select_turn(state,set(),PROMPT))
-    async def test_guest_transcript_still_supported(self):
+    async def test_transcript_layout_supported(self):
         await self.page.goto(self.base_url+'/uc/'+CID)
         state=await self.snapshot(f'<section data-conversation-id="{CID}"><ol data-conversation-transcript><li><div data-message-role="user" id="new-user-123"><div data-user-message-copy>{PROMPT}</div></div></li><li><div data-message-role="assistant" id="new-answer-123" data-message-complete data-assistant-content-started><div data-assistant-markdown-root>42</div><div data-assistant-message-actions><button>Copy</button></div></div></li></ol></section>')
         self.assertEqual(select_turn(state,set(),PROMPT)['text'],'42')
@@ -119,6 +119,23 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
             await send_and_read(Driver(),PROMPT,2)
 
 class PatchedRouteTests(unittest.TestCase):
+    def test_connection_has_no_browser_account_state_gate(self):
+        vendor=os.environ.get('VENDOR_DIR')
+        if not vendor:self.skipTest('VENDOR_DIR is required to check generated source')
+        root=Path(vendor)/'src/chatgpt_web2api'
+        module=ast.parse((root/'cdp_driver.py').read_text())
+        method=next(n for n in ast.walk(module) if isinstance(n,ast.AsyncFunctionDef) and n.name=='connect')
+        code=ast.unparse(method)
+        for forbidden in ('transport_only','_refresh_token','_hitel_finish_initialization','_wait_for_login'):
+            self.assertNotIn(forbidden,code)
+        api=(root/'api_server.py').read_text()
+        self.assertNotIn('_hitel_finish_initialization',api)
+        self.assertNotIn('transport_ready',api)
+        service=ast.parse((root/'service.py').read_text())
+        method=next(n for n in ast.walk(service) if isinstance(n,ast.AsyncFunctionDef) and n.name=='_initialize_browser')
+        self.assertIn('await self._driver.connect()',ast.unparse(method))
+        self.assertIn('await prepare_composer(self._driver)',ast.unparse(method))
+
     def test_all_composers_use_dom_collector_without_backend(self):
         vendor=os.environ.get('VENDOR_DIR')
         if not vendor:self.skipTest('VENDOR_DIR is required to check generated source')
