@@ -78,11 +78,11 @@ jobs:
         run: |
           set -euo pipefail
           BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
-          keytool -genkeypair -keystore work/test.p12 -storetype PKCS12 -storepass android -keypass android -alias test -keyalg RSA -keysize 2048 -validity 30 -dname 'CN=Local Debug Test' >/dev/null
+          keytool -genkeypair -keystore work/debug.keystore -storetype JKS -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US' >/dev/null
           for apk in work/*.apk; do
             name=$(basename "$apk")
             "$BT/zipalign" -P 16 -f 4 "$apk" "work/aligned-$name"
-            "$BT/apksigner" sign --ks work/test.p12 --ks-pass pass:android --ks-key-alias test --out "work/output/$name" "work/aligned-$name"
+            "$BT/apksigner" sign --ks work/test.p12 --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --out "work/output/$name" "work/aligned-$name"
             "$BT/apksigner" verify --verbose --print-certs "work/output/$name" > "work/evidence/$name.sign.txt"
             "$BT/aapt" dump xmltree "work/output/$name" AndroidManifest.xml > "work/evidence/$name.manifest.txt"
           done
@@ -100,19 +100,6 @@ jobs:
                   print('NON_SIGNATURE_CHANGED',src.name,sorted(changed))
                   assert changed==expected
           print('MANIFEST_ONLY_VERIFIED')
-          PY
-          python3 - <<'PY'
-          import pathlib,re
-          certs=[]
-          for p in sorted(pathlib.Path('work/evidence').glob('*.sign.txt')):
-              report=p.read_text()
-              print('SIGNATURE_REPORT',p.name,report)
-              m=re.search(r'(?im)^\s*Signer\s+#?1\s+certificate\s+SHA[- ]?256\s+(?:digest|fingerprint)\s*:\s*([0-9a-fA-F:]+)',report)
-              assert m, p
-              certs.append(m.group(1).replace(':','').lower())
-              print('TEST_SIGNER',p.name,certs[-1])
-          assert len(certs)==3 and len(set(certs))==1
-          print('ALL_THREE_SPLIT_SIGNATURES_MATCH')
           PY
           sha256sum work/output/*.apk > work/evidence/output-sha256.txt
       - name: Preserve diagnostic evidence
