@@ -1,0 +1,64 @@
+name: Naver Land isolated cloud smoke
+on:
+  push:
+    branches: ['test/naver-land-cloud-smoke-20261201']
+    paths: ['.github/workflows/naver-land-cloud-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mcp-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Clone pinned upstream source
+        run: |
+          git clone https://github.com/kimduksoo/naver-land-mcp.git upstream
+          git -C upstream checkout 6d857647c455d3bd8e28b41a2c95e7f4ac599cad
+      - name: Install and verify
+        run: |
+          python -m venv /tmp/naver-venv
+          /tmp/naver-venv/bin/pip install ./upstream
+          cd upstream
+          /tmp/naver-venv/bin/python -m compileall -q naver_land.py regions.py server.py
+          /tmp/naver-venv/bin/python -c "import naver_land, server; print('IMPORT_OK')"
+      - name: Single-page live read, stop on access restriction
+        working-directory: upstream
+        run: |
+          /tmp/naver-venv/bin/python - <<'PY'
+          import asyncio, json, httpx, naver_land
+          async def once(client, method, url, **kwargs):
+              # Do not retry, switch endpoints, or follow redirects after access denial.
+              r=await client.request(method,url,follow_redirects=False,**kwargs)
+              print(json.dumps({'http':r.status_code,'url':str(r.request.url),'location':r.headers.get('location'),'content_type':r.headers.get('content-type'),'bytes':len(r.content)},ensure_ascii=False),flush=True)
+              if r.status_code!=200:
+                  raise RuntimeError('HTTP_STOP_'+str(r.status_code))
+              return r
+          naver_land._request_with_retry=once
+          async def main():
+              client=naver_land.NaverLandClient()
+              try:
+                  result=await client.get_articles_by_coords(37.516,126.866,'1147000000','OPST','B2',0.015,1)
+                  rows=result.get('body',[])
+                  if not isinstance(rows,list) or not rows:
+                      raise RuntimeError('EMPTY_OR_UNEXPECTED_LIST')
+                  print('LIVE_ROWS',len(rows),'TOP_KEYS',list(result.keys()),'ROW_KEYS',list(rows[0].keys()))
+                  print('FEATURE_NONEMPTY',sum(bool(x.get('atclFetrDesc')) for x in rows))
+                  for x in rows[:3]:
+                      print(json.dumps({k:x.get(k) for k in ['atclNo','atclNm','atclFetrDesc','tradTpNm','prc','rentPrc']},ensure_ascii=False))
+              finally:
+                  await client.close()
+          asyncio.run(main())
+          PY
+  upstream-desktop-inspection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Clone pinned source and compile without starting GUI or anti-detection features
+        run: |
+          git clone https://github.com/twbeatles/naverland-scrapper.git upstream
+          git -C upstream checkout febb6c3f0734bc88e3182861c02567a8f7c7972a
+          python -m compileall -q upstream/src
+          echo SOURCE_COMPILE_OK
+          cat upstream/requirements.txt
+          echo 'Static compile only; not a live retrieval test.'
