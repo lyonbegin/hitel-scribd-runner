@@ -30,6 +30,14 @@ class ClientTests(unittest.TestCase):
         f=Fake();f.status='disabled'
         with self.assertRaises(c.ContractError):c.complete('goal',transport=f)
         self.assertEqual(f.posts,0);self.assertEqual(list(Path(self.tmp.name).glob('*')),[])
+    def test_failed_job_is_terminal_without_resubmit_or_poll(self):
+        f=Fake();c.complete('goal',transport=f)
+        f.job.update(status='failed',error='CONNECTION_LOST')
+        for _ in range(2):
+            with self.assertRaises(c.JobFailed) as result:
+                c.complete('goal',transport=f,sleep=lambda _:self.fail('must not keep polling'))
+            self.assertEqual(result.exception.error_code,'CONNECTION_LOST')
+        self.assertEqual(f.posts,1)
     def test_fixture_rejected(self):
         with self.assertRaises(w.Blocked):w.result('job_test',{'source':'fixture','verified_live':False})
     def test_hash(self):

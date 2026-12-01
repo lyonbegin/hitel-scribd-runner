@@ -39,6 +39,8 @@ def create_app(db_path=None, allow_fixture=False):
         columns={r[1] for r in c.execute('PRAGMA table_info(jobs)')}
         for key in ('upstream_conversation_id','upstream_response_id'):
             if key not in columns: c.execute('ALTER TABLE jobs ADD COLUMN '+key+' TEXT')
+        # Historical stalled rows are finished failures, not active queue entries.
+        c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'LEGACY_STALLED'),updated=? WHERE status='stalled'",(time.time(),))
     app=FastAPI(title='HITEL Web2 HTTP API reconstruction',version='3.0.0',docs_url=None,redoc_url=None,openapi_url=None)
     def task_id(t):
         if not TASK.fullmatch(t): raise HTTPException(422,'Invalid task ID')
@@ -121,7 +123,7 @@ def create_app(db_path=None, allow_fixture=False):
             if existing:
                 if existing['fingerprint']!=fp: raise HTTPException(409,'Request ID reused with different input')
                 return {'accepted':True,**proof(existing)}
-            if c.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running','stalled')").fetchone()[0]>=1000: raise HTTPException(429,'Queue full')
+            if c.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]>=1000: raise HTTPException(429,'Queue full')
             room='room_'+hashlib.sha256(json.dumps([task,b.room_name],ensure_ascii=False).encode()).hexdigest()[:32]
             job='job_'+uuid.uuid4().hex; now=time.time()
             c.execute('INSERT INTO jobs(job_id,request_id,task_id,room_id,room_name,text,fingerprint,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',(job,b.request_id,task,room,b.room_name,b.text,fp,'queued',now,now))
@@ -146,14 +148,27 @@ def create_app(db_path=None, allow_fixture=False):
         with db(True) as c:
             now=time.time()
             c.execute('INSERT INTO worker_state VALUES(1,?) ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat',(now,))
-            # One active claim per deployment, and never replay an uncertain send.
-            c.execute("UPDATE jobs SET status='stalled',error='CLAIM_TIMEOUT' WHERE status='running' AND updated<?",(now-1200,))
-            if c.execute("SELECT 1 FROM jobs WHERE status IN ('running','stalled') LIMIT 1").fetchone(): return {'job':None,'reason':'active_or_uncertain_job'}
+            # Only a currently executing job reserves the single browser slot.
+            c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'LEGACY_STALLED'),updated=? WHERE status='stalled'",(now,))
+            c.execute("UPDATE jobs SET status='failed',error='CLAIM_TIMEOUT',updated=? WHERE status='running' AND updated<?",(now,now-1200))
+            if c.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone(): return {'job':None,'reason':'active_job'}
             r=c.execute("SELECT j.* FROM jobs j JOIN tasks t ON t.id=j.task_id WHERE j.status='queued' AND t.enabled=1 AND j.task_id=? ORDER BY j.created LIMIT 1",(b.task_id,)).fetchone()
             if not r: return {'job':None}
             cid=uuid.uuid4().hex
             c.execute("UPDATE jobs SET status='running',claim_id=?,updated=? WHERE job_id=?",(cid,now,r['job_id']))
             return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid}}
+    @app.post('/worker/recover')
+    def recover(b:Claim):
+        """Called by the single worker between attempts, never during a POST.
+
+        Stored results are delivered first. Any remaining claim belongs to an
+        interrupted/failed attempt, including crashes before its journal write.
+        """
+        task_id(b.task_id)
+        with db(True) as c:
+            rows=c.execute("SELECT job_id FROM jobs WHERE task_id=? AND status IN ('running','stalled')",(b.task_id,)).fetchall()
+            c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'WORKER_RECOVERY_FAILED'),updated=? WHERE task_id=? AND status IN ('running','stalled')",(time.time(),b.task_id))
+            return {'failed_jobs':[r['job_id'] for r in rows]}
     @app.post('/worker/jobs/{job}/complete')
     def complete(job:str,b:Result):
         if b.source!='authorized_web2' and not (allow_fixture and b.source=='fixture'): raise HTTPException(422,'Unapproved result source')
@@ -164,21 +179,23 @@ def create_app(db_path=None, allow_fixture=False):
             if r['status']=='completed':
                 if r['result']!=b.result_text or r['source']!=b.source or r['upstream_conversation_id']!=b.upstream_conversation_id or r['upstream_response_id']!=b.upstream_response_id: raise HTTPException(409,'Immutable result mismatch')
                 return proof(r)
-            if r['status'] not in ('running','stalled'): raise HTTPException(409,'Not claimable')
+            if r['status']!='running': raise HTTPException(409,'Job already terminated')
             c.execute("UPDATE jobs SET status='completed',result=?,source=?,upstream_conversation_id=?,upstream_response_id=?,sent=1,observed=1,error=NULL,updated=? WHERE job_id=?",(b.result_text,b.source,b.upstream_conversation_id,b.upstream_response_id,time.time(),job))
             return proof(fetch(c,'job_id',job))
+    @app.post('/worker/jobs/{job}/fail')
     @app.post('/worker/jobs/{job}/uncertain')
     def uncertain(job:str,b:Failure):
         with db(True) as c:
             r=fetch(c,'job_id',job); claim_check(r,b)
+            if r['status'] in ('failed','completed','abandoned'): return proof(r)
             if r['status'] not in ('running','stalled'): raise HTTPException(409,'Invalid job state')
-            c.execute("UPDATE jobs SET status='stalled',error=?,updated=? WHERE job_id=?",(b.error_code,time.time(),job))
+            c.execute("UPDATE jobs SET status='failed',error=?,updated=? WHERE job_id=?",(b.error_code,time.time(),job))
             return proof(fetch(c,'job_id',job))
     @app.post('/admin/jobs/{job}/abandon')
     def abandon(job:str):
         with db(True) as c:
             r=fetch(c,'job_id',job)
-            if r['status']!='stalled': raise HTTPException(409,'Only a stalled job may be abandoned after operator review')
+            if r['status'] not in ('failed','stalled'): raise HTTPException(409,'Only a failed job may be abandoned')
             c.execute("UPDATE jobs SET status='abandoned',error='OPERATOR_ABANDONED_NO_REPLAY',updated=? WHERE job_id=?",(time.time(),job))
             return proof(fetch(c,'job_id',job))
     return app

@@ -2,6 +2,10 @@
 import hashlib, os, pathlib, re, time
 import web2_client as upstream
 class ContractError(ValueError): pass
+class JobFailed(ContractError):
+    def __init__(self,req,error):
+        self.request_id=req; self.error_code=error
+        super().__init__('Failed: '+req+'; '+str(error))
 class ProjectPending(TimeoutError):
     def __init__(self,req): self.request_id=req; super().__init__('Pending: '+req+'; resume with identical request ID and prompt')
 def approved_task():
@@ -38,7 +42,7 @@ def complete(prompt,*,timeout=1200,transport=upstream,sleep=time.sleep,clock=tim
         if r.get('status')=='completed':
             if not all(r.get(k) is True for k in ('result_ready','chatgpt_send_confirmed','assistant_reply_observed','verified_live')): raise ContractError('Completion evidence missing')
             return transport.result(job,r)
-        if r.get('status')=='stalled': raise ProjectPending(req)
+        if r.get('status') in ('failed','stalled','abandoned'): raise JobFailed(req,r.get('error') or r['status'])
         if r.get('status') not in ('queued','running'): raise ContractError('Unknown state')
         sleep(min(10,max(0,deadline-clock())))
     raise ProjectPending(req)

@@ -1,4 +1,4 @@
-import tempfile, unittest, hashlib, base64
+import tempfile, unittest, hashlib, base64, sqlite3, time
 from unittest.mock import patch
 from pathlib import Path
 from fastapi.testclient import TestClient
@@ -33,7 +33,7 @@ class Tests(unittest.TestCase):
             with TestClient(create_app(self.path)) as c:
                 self.assertEqual(c.get('/health').json()['version'],'3.0.0')
                 self.assertEqual(c.put('/admin/tasks/'+self.task,json={'enabled':True}).status_code,200)
-    def test_public_abandon_stalled_only(self):
+    def test_optional_abandon_failed_only(self):
         self.reg();self.submit();j=self.claim();url='/admin/jobs/'+j['job_id']+'/abandon'
         self.assertEqual(self.c.post(url).status_code,409)
         self.c.post('/worker/jobs/'+j['job_id']+'/uncertain',json={k:j[k] for k in ('claim_id','request_id','room_id')}|{'error_code':'CONNECTION_LOST'}).raise_for_status()
@@ -56,6 +56,51 @@ class Tests(unittest.TestCase):
     def test_durable_restart(self):
         self.reg();j=self.submit().json();self.c.close();self.c=TestClient(create_app(self.path,allow_fixture=True));self.assertEqual(self.submit().json()['job_id'],j['job_id'])
     def test_uncertain_no_replay(self):
-        self.reg();self.submit();j=self.claim();r=self.c.post('/worker/jobs/'+j['job_id']+'/uncertain',json={k:j[k] for k in ('claim_id','request_id','room_id')}|{'error_code':'CONNECTION_LOST'});self.assertEqual(r.json()['status'],'stalled');self.assertIsNone(self.claim());self.assertEqual(self.finish(j).status_code,200)
+        self.reg();self.submit();j=self.claim();r=self.c.post('/worker/jobs/'+j['job_id']+'/uncertain',json={k:j[k] for k in ('claim_id','request_id','room_id')}|{'error_code':'CONNECTION_LOST'});self.assertEqual(r.json()['status'],'failed');self.assertIsNone(self.claim());self.assertEqual(self.finish(j).status_code,409)
     def test_no_fixture_in_prod(self): self.reg();self.submit();j=self.claim();self.c.close();self.c=TestClient(create_app(self.path));self.assertEqual(self.finish(j).status_code,422)
     def test_immutable_result(self): self.reg();self.submit();j=self.claim();self.assertEqual(self.finish(j).status_code,200);self.assertEqual(self.finish(j).status_code,200);self.assertEqual(self.finish(j,'other').status_code,409)
+    def test_failure_releases_next_job_and_remains_terminal(self):
+        self.reg();first=self.submit().json();j=self.claim()
+        second=self.submit(self.body|{'request_id':'request-002'}).json()
+        body={k:j[k] for k in ('claim_id','request_id','room_id')}|{'error_code':'CONNECTION_LOST'}
+        url='/worker/jobs/'+j['job_id']+'/fail'
+        self.assertEqual(self.c.post(url,json=body).json()['status'],'failed')
+        self.assertEqual(self.c.post(url,json=body).json()['error'],'CONNECTION_LOST')
+        self.assertEqual(self.claim()['job_id'],second['job_id'])
+        self.assertEqual(self.submit().json()['job_id'],first['job_id'])
+        self.assertEqual(self.submit().json()['status'],'failed')
+        self.assertEqual(self.finish(j).status_code,409)
+    def test_expired_claim_does_not_block_next_job(self):
+        self.reg();first=self.submit().json();self.claim()
+        second=self.submit(self.body|{'request_id':'request-002'}).json()
+        with sqlite3.connect(self.path) as db:
+            db.execute('UPDATE jobs SET updated=? WHERE job_id=?',(time.time()-1201,first['job_id']))
+        self.assertEqual(self.claim()['job_id'],second['job_id'])
+        old=self.c.get(PREFIX+'/jobs/'+first['job_id']).json()
+        self.assertEqual((old['status'],old['error']),('failed','CLAIM_TIMEOUT'))
+    def test_legacy_stalled_migrates_without_manual_cleanup(self):
+        self.reg();first=self.submit().json();self.claim()
+        with sqlite3.connect(self.path) as db:
+            db.execute("UPDATE jobs SET status='stalled',error='OLD_FAILURE' WHERE job_id=?",(first['job_id'],))
+        self.c.close();self.c=TestClient(create_app(self.path,allow_fixture=True))
+        self.assertEqual(self.submit().json()['status'],'failed')
+        self.assertEqual(self.submit().json()['error'],'OLD_FAILURE')
+        second=self.submit(self.body|{'request_id':'request-002'}).json()
+        self.assertEqual(self.claim()['job_id'],second['job_id'])
+    def test_failed_history_does_not_consume_queue_capacity(self):
+        self.reg()
+        with sqlite3.connect(self.path) as db:
+            db.executemany('INSERT INTO jobs(job_id,request_id,task_id,room_id,room_name,text,fingerprint,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                [('history-'+str(i),'history-req-'+str(i),self.task,'room-history','old','old','old','failed',0,0) for i in range(1000)])
+        self.assertEqual(self.submit().status_code,202)
+        self.assertIsNotNone(self.claim())
+    def test_recovery_preserves_queued_completed_and_other_task(self):
+        self.reg();self.submit();j=self.claim();self.finish(j)
+        pending=self.submit(self.body|{'request_id':'request-002'}).json()
+        other='other-task';self.c.put('/admin/tasks/'+other,json={'enabled':True})
+        other_job=self.c.post(PREFIX+'/isolated/tasks/'+other+'/chat',json=self.body|{'request_id':'request-003'}).json()
+        self.c.post('/worker/claim',json={'task_id':other})
+        self.assertEqual(self.c.post('/worker/recover',json={'task_id':self.task}).json()['failed_jobs'],[])
+        self.assertEqual(self.c.get(PREFIX+'/jobs/'+pending['job_id']).json()['status'],'queued')
+        self.assertEqual(self.c.get(PREFIX+'/jobs/'+other_job['job_id']).json()['status'],'running')
+        self.assertEqual(self.c.get(PREFIX+'/jobs/'+j['job_id']).json()['status'],'completed')

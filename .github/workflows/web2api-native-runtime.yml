@@ -7,6 +7,7 @@ on:
       - '.github/workflows/web2api-native-runtime.yml'
       - 'web2api/runtime/**'
       - 'web2api/server/**'
+      - 'web2api/client/**'
       - 'web2api/tests/**'
 permissions:
   contents: read
@@ -40,6 +41,12 @@ jobs:
         run: |
           PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_dom_reader.py -v
           PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_startup_dom.py -v
+      - name: Verify failed jobs release the queue without replay
+        run: |
+          python -m pip install httpx==0.28.1
+          PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_server.py -v
+          PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_worker.py -v
+          PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_client.py -v
       - name: Verify both DOM layouts in real Chromium fixtures
         run: |
           python -m pip install playwright==1.58.0

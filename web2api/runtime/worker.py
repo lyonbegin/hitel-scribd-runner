@@ -1,10 +1,19 @@
 """Single authorized local adapter worker. Never replays a model POST."""
 import json, logging, os, re, time, urllib.request, urllib.error
 from pathlib import Path
+from contextlib import contextmanager
 LOG=logging.getLogger('hitel.worker')
 LOCAL='http://127.0.0.1:8080'
 UPSTREAM='http://127.0.0.1:18080'
 class Uncertain(RuntimeError): pass
+@contextmanager
+def single_worker(root):
+    """The Linux supervisor runs one send/recovery loop for this journal."""
+    import fcntl
+    with (Path(root)/'worker.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try: yield
+        finally: fcntl.flock(lock,fcntl.LOCK_UN)
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kw): return None
 
@@ -55,6 +64,10 @@ class Worker:
     def path(self,j):
         if not re.fullmatch(r'job_[a-f0-9]{32}',j.get('job_id','')): raise Uncertain('INVALID_JOB_ID')
         return self.root/(j['job_id']+'.json')
+    def archive(self,path):
+        # Retain failed/corrupt journals for diagnosis, outside the active scan.
+        folder=self.root/'history'; folder.mkdir(mode=0o700,exist_ok=True)
+        if path.exists(): path.replace(folder/(path.stem+'-'+str(time.time_ns())+'.json'))
     def reconcile(self,path,rec):
         j=rec['job']; ident=self.identity(j); job=j['job_id']
         if rec['phase']=='result':
@@ -62,11 +75,33 @@ class Worker:
             self.local('/worker/jobs/'+job+'/complete',ident|rec['evidence'])
             path.unlink(); LOG.info('result delivered %s',job)
         else:
-            self.local('/worker/jobs/'+job+'/uncertain',ident|{'error_code':rec.get('error','WORKER_RESTART_UNCERTAIN')})
-            path.unlink(); LOG.warning('uncertain job preserved %s',job)
+            self.local('/worker/jobs/'+job+'/fail',ident|{'error_code':rec.get('error','WORKER_RESTART_FAILED')})
+            self.archive(path); LOG.warning('failed job retired %s',job)
     def recover(self):
         for p in sorted(self.root.glob('job_*.json')):
-            self.reconcile(p,json.loads(p.read_text(encoding='utf-8')))
+            try:
+                rec=json.loads(p.read_text(encoding='utf-8'))
+                if self.path(rec['job'])!=p: raise ValueError('Journal identity mismatch')
+                current=self.local('/integrations/v1/public/jobs/'+rec['job']['job_id'])
+                if current['status'] in ('failed','abandoned'):
+                    self.archive(p)
+                else:
+                    self.reconcile(p,rec)
+            except (ValueError,KeyError,TypeError,Uncertain) as exc:
+                LOG.warning('invalid journal archived %s type=%s',p.name,type(exc).__name__)
+                self.archive(p)
+            except urllib.error.HTTPError as exc:
+                LOG.warning('journal rejected %s status=%s',p.name,exc.code)
+                if exc.code in (400,404,409,422): self.archive(p)
+            except Exception as exc:
+                LOG.warning('journal delivery failed %s type=%s',p.name,type(exc).__name__)
+        # This worker is synchronous and owns the deployment's only send loop.
+        # No worker POST is in progress here; the adapter serializes browser sends.
+        # Retire leftover attempts without resending their prompts, then run
+        # the next queued job.
+        retired=self.local('/worker/recover',{'task_id':self.task})
+        for job in retired.get('failed_jobs',[]):
+            self.archive(self.path({'job_id':job}))
     def once(self):
         self.recover()
         if not ready(self.call): return 'upstream_not_ready'
@@ -86,15 +121,19 @@ class Worker:
             code='UPSTREAM_HTTP_'+str(exc.code) if isinstance(exc,urllib.error.HTTPError) else (str(exc) if isinstance(exc,Uncertain) else 'UPSTREAM_SEND_UNCERTAIN')
             if not re.fullmatch(r'[A-Z0-9_]{3,80}',code): code='UPSTREAM_SEND_UNCERTAIN'
             rec['error']=code; save(path,rec)
-            self.reconcile(path,rec); return 'stalled'
+            self.reconcile(path,rec); return 'failed'
         rec={'phase':'result','job':rec['job'],'evidence':proof};save(path,rec)
         self.reconcile(path,rec); return 'completed'
 
 def main():
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(name)s %(levelname)s %(message)s')
     worker=Worker(os.environ.get('HITEL_WORKER_STATE','/data/worker-journal'),os.environ['HITEL_TASK_ID'])
-    while True:
-        try: worker.once()
-        except Exception as e: LOG.warning('Worker blocked or waiting: %s',type(e).__name__)
-        time.sleep(10)
+    with single_worker(worker.root):
+        while True:
+            try:
+                outcome=worker.once()
+            except Exception as e:
+                LOG.warning('Worker attempt failed: %s',type(e).__name__)
+                outcome='error'
+            if outcome not in ('completed','failed'): time.sleep(10)
 if __name__=='__main__': main()
