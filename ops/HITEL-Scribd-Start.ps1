@@ -379,8 +379,11 @@ def existing_pdf_ids(folder, valid_ids):
         if not path.is_file() or path.suffix.lower() in (".part",".crdownload",".tmp"):continue
         candidates=[path.name]+list(reversed(path.relative_to(folder).parts[:-1]))
         for name in candidates:
-            match=re.match(r"^(\d+)(?:[_ .-]|$)",name)
-            if match and match.group(1) in valid_ids:
+            # Native PC prefix and older title_ID.pdf / title_ID (1).pdf.
+            suffix=re.search(r"[_-](\d+)(?:\s*\(\d+\))*\.pdf$",name,re.I)
+            prefix=re.match(r"^(\d+)(?:[_ .-]|$)",name)
+            match=next((m for m in (suffix,prefix) if m and m.group(1) in valid_ids),None)
+            if match:
                 if pdf(path):found.add(match.group(1))
                 break
     return found

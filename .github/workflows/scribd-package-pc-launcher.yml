@@ -55,7 +55,12 @@ jobs:
               (root/"107-title.pdf").write_bytes(b"%PDF-1.7")
               (root/"108").mkdir()
               (root/"108"/"bad.pdf").write_bytes(b"html")
-              assert env["existing_pdf_ids"](root,{"101","102","103","104","105","106","107","108"})=={"101","102","105","106","107"}
+              (root/"title_109.pdf").write_bytes(b"%PDF-1.7")
+              (root/"title_110 (1).pdf").write_bytes(b"%PDF-1.7")
+              (root/"title_110 (2).PDF").write_bytes(b"%PDF-1.7")
+              (root/"title_111.pdf").write_bytes(b"html")
+              (root/"title_112.pdf").write_bytes(b"%PDF-1.7")
+              assert env["existing_pdf_ids"](root,{"101","102","103","104","105","106","107","108","109","110","111"})=={"101","102","105","106","107","109","110"}
           import asyncio
           pool=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=="run_worker_pool")
           env={"asyncio":asyncio}
