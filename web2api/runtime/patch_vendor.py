@@ -303,3 +303,25 @@ b="""        except Exception:
 """
 s=replace_exact(s,a,b,1)
 compile(s,str(p),"exec");p.write_text(s,encoding="utf-8")
+
+# The guest transcript uses data-message-role, not data-message-author-role.
+# Select the observed guest UI before the legacy identity/ack/backend path.
+shutil.copyfile(Path(__file__).with_name('guest_dom.py'),root/'hitel_guest_dom.py')
+p=root/'cdp_driver.py';s=p.read_text(encoding='utf-8')
+a="""        # A1: count existing assistants BEFORE sending (fail-closed baseline).
+        initial_count = await self._read_assistant_count_baseline()
+"""
+b="""        guest_dom = await self._js_strict(
+            "!!document.querySelector('textarea#mobile-composer-prompt,textarea[data-mobile-composer-prompt]')"
+        )
+        if guest_dom is True:
+            from .hitel_guest_dom import send_and_read
+            result = await send_and_read(self, text, timeout)
+            yield StreamChunk(delta=result["text"])
+            yield StreamChunk(delta="", finish_reason="stop")
+            return
+        # A1: count existing assistants BEFORE sending (fail-closed baseline).
+        initial_count = await self._read_assistant_count_baseline()
+"""
+s=replace_exact(s,a,b,1)
+compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
