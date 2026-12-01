@@ -75,7 +75,7 @@ p.write_text(s, encoding='utf-8')
 # Fresh navigation can lose a composer that was ready during /health.
 p = root / 'cdp_driver.py'
 s = p.read_text(encoding='utf-8')
-s = replace_exact(s, "        logger.info(\"Navigate: %s\", url)\n        await self._cdp(\"Page.navigate\", {\"url\": url})\n        await asyncio.sleep(2)\n", "        # Do not destroy a ready, unused owned tab merely to create a new chat.\n        # Never reuse an existing conversation or a project-scoped page.\n        if not gizmo_id and self._current_conv_id is None:\n            try:\n                blank = await self._js_strict(\n                    \"location.origin === 'https://chatgpt.com' && \"\n                    \"location.pathname === '/' && \"\n                    \"!document.querySelector('[data-message-author-role]')\"\n                )\n                if blank is True and await self._has_composer():\n                    logger.info(\"HITEL: reusing ready fresh owned chat\")\n                    return\n            except Exception:\n                pass\n        logger.info(\"Navigate: %s\", url)\n        await self._cdp(\"Page.navigate\", {\"url\": url})\n        await asyncio.sleep(2)\n", 1)
+s = replace_exact(s, "        logger.info(\"Navigate: %s\", url)\n        await self._cdp(\"Page.navigate\", {\"url\": url})\n        await asyncio.sleep(2)\n", "        # Do not destroy a ready, unused owned tab merely to create a new chat.\n        # Never reuse an existing conversation or a project-scoped page.\n        if not gizmo_id and self._current_conv_id is None:\n            try:\n                blank = await self._js_strict(\n                    \"location.origin === 'https://chatgpt.com' && \"\n                    \"location.pathname === '/' && \"\n                    \"!document.querySelector('[data-message-author-role],[data-message-role]')\"\n                )\n                if blank is True and await self._has_composer():\n                    logger.info(\"HITEL: reusing ready fresh owned chat\")\n                    return\n            except Exception:\n                pass\n        logger.info(\"Navigate: %s\", url)\n        await self._cdp(\"Page.navigate\", {\"url\": url})\n        await asyncio.sleep(2)\n", 1)
 s = replace_exact(s, "        # Settle time for sentinel init\n        await asyncio.sleep(2)\n        self._current_conv_id = None\n", "        # Navigation is not a successful readiness check by itself.\n        # Wait for SPA hydration on the actual destination before sending.\n        if not await self._wait_for_composer(timeout=45):\n            await self._capture_selector_diagnostic(\"composer (after fresh navigation)\")\n            raise SendReadinessError(\"Composer not ready after fresh navigation; message not sent\")\n        logger.info(\"HITEL: composer ready after fresh navigation\")\n        self._current_conv_id = None\n", 1)
 s = replace_exact(s, "        # A1: count existing assistants BEFORE sending (fail-closed baseline).\n        initial_count = await self._read_assistant_count_baseline()\n", "        # Recheck readiness immediately before arming this turn.\n        if not await self._wait_for_composer(timeout=15):\n            await self._capture_selector_diagnostic(\"composer (pre-send)\")\n            raise SendReadinessError(\"Composer not ready before send; message not sent\")\n        # A1: count existing assistants BEFORE sending (fail-closed baseline).\n        initial_count = await self._read_assistant_count_baseline()\n", 1)
 compile(s, str(p), 'exec')
@@ -304,24 +304,20 @@ b="""        except Exception:
 s=replace_exact(s,a,b,1)
 compile(s,str(p),"exec");p.write_text(s,encoding="utf-8")
 
-# The guest transcript uses data-message-role, not data-message-author-role.
-# Select the observed guest UI before the legacy identity/ack/backend path.
+# Use the DOM collector for every ordinary text turn, independent of composer
+# type or authentication state. Keep profile and transport setup unchanged.
 shutil.copyfile(Path(__file__).with_name('guest_dom.py'),root/'hitel_guest_dom.py')
 p=root/'cdp_driver.py';s=p.read_text(encoding='utf-8')
-a="""        # A1: count existing assistants BEFORE sending (fail-closed baseline).
-        initial_count = await self._read_assistant_count_baseline()
-"""
-b="""        guest_dom = await self._js_strict(
-            "!!document.querySelector('textarea#mobile-composer-prompt,textarea[data-mobile-composer-prompt]')"
-        )
-        if guest_dom is True:
-            from .hitel_guest_dom import send_and_read
-            result = await send_and_read(self, text, timeout)
-            yield StreamChunk(delta=result["text"])
-            yield StreamChunk(delta="", finish_reason="stop")
-            return
-        # A1: count existing assistants BEFORE sending (fail-closed baseline).
-        initial_count = await self._read_assistant_count_baseline()
-"""
-s=replace_exact(s,a,b,1)
+method=s.index('    async def send_and_stream(')
+doc_start=s.index('        '+chr(34)*3,method)
+body_start=s.index('        # PR4 belt-and-suspenders:',doc_start)
+s=s[:doc_start]+'        '+chr(34)*3+'Send once and collect the completed, correlated DOM answer.'+chr(34)*3+'\n'+s[body_start:]
+start=s.index('        # A1: count existing assistants BEFORE sending (fail-closed baseline).',method)
+end=s.index('    async def _fetch_text_for_turn(',start)
+s=s[:start]+'''        from .hitel_guest_dom import send_and_read
+        result = await send_and_read(self, text, timeout)
+        yield StreamChunk(delta=result["text"])
+        yield StreamChunk(delta="", finish_reason="stop")
+
+'''+s[end:]
 compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')

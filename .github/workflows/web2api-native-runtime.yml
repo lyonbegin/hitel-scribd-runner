@@ -7,7 +7,7 @@ on:
       - '.github/workflows/web2api-native-runtime.yml'
       - 'web2api/runtime/**'
       - 'web2api/server/**'
-      - 'web2api/tests/native_runtime_probe.py'
+      - 'web2api/tests/**'
 permissions:
   contents: read
 concurrency:
@@ -38,6 +38,10 @@ jobs:
           python -m compileall -q web2api/runtime web2api/server
       - name: Verify DOM turn ownership and completion regressions
         run: PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_guest_dom.py -v
+      - name: Verify both DOM layouts in real Chromium fixtures
+        run: |
+          python -m pip install playwright==1.58.0
+          PYTHONPATH=web2api VENDOR_DIR="$RUNNER_TEMP/hitel-vendor" CHROME_PATH="$(command -v google-chrome)" python -m unittest discover -s web2api/tests -p test_dom_browser.py -v
       - name: Launch actual supervisor and exercise public task API
         shell: bash
         run: |
@@ -66,3 +70,4 @@ jobs:
           name: native-runtime-evidence
           path: native-evidence/
           retention-days: 3
+
