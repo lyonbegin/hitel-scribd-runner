@@ -16,9 +16,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p work
-          url='https://d.apkpure.net/b/XAPK/com.nhn.android.search?version=12.24.65'
+          url='https://d.apkpure.net/b/XAPK/com.nhn.android.search?version=latest'
           curl -fL --max-time 100 --max-filesize 600000000 --proto '=https' --proto-redir '=https' -o work/naver.xapk -w '\nHTTP=%{http_code} SIZE=%{size_download}\n' "$url"
-          sha256sum work/naver.xapk
+          echo '3fb66d8f8e6a68c41f920cab3823a2eddbb435fef15a7481bc154770f0325336  work/naver.xapk' | sha256sum -c -
           python3 - <<'PY'
           import zipfile,json,pathlib,shutil
           p=pathlib.Path('work/naver.xapk')
@@ -44,3 +44,11 @@ jobs:
             grep -E 'E: application|A: android:debuggable|A: package|A: split' "$apk.manifest.txt" || true
           done
           echo 'PUBLIC_CANDIDATE_INSPECTED; exact uploaded file identity NOT established.'
+      - name: Retain manifest inspection evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: naver-manifest-inspection
+          path: work/*.manifest.txt
+          if-no-files-found: warn
+          retention-days: 3
