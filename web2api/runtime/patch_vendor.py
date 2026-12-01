@@ -249,6 +249,11 @@ b="""        self._hitel_session_lock = asyncio.Lock()
                 if err := self._check_auth(request):
                     return err
                 state = getattr(self._driver, "_hitel_initialization_state", "ready")
+                if state == "transport_ready" and request.path in ("/v1/chat/completions", "/chat/completions"):
+                    # Ordinary text chat uses the current browser page, including
+                    # a public guest composer if offered. Preserve all upstream
+                    # request handling and error responses; never fake credentials.
+                    return await handler(request)
                 if state == "transport_ready":
                     # Perform the upstream session check only on a real request.
                     # Do not acquire or manufacture credentials for guest users.
