@@ -1,8 +1,8 @@
-name: Web2API native Ubuntu runtime acceptance
+name: Web2API DOM live acceptance
 on:
   workflow_dispatch:
   push:
-    branches: [fix/web2-native-runner-20261201]
+    branches: [fix/web2-dom-live-20261201]
     paths:
       - '.github/workflows/web2api-native-runtime.yml'
       - 'web2api/runtime/**'
@@ -11,7 +11,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: web2api-native-runtime
+  group: web2api-dom-live
   cancel-in-progress: false
 jobs:
   native:
