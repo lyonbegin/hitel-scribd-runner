@@ -82,7 +82,7 @@ jobs:
           for apk in work/*.apk; do
             name=$(basename "$apk")
             "$BT/zipalign" -P 16 -f 4 "$apk" "work/aligned-$name"
-            "$BT/apksigner" sign --ks work/test.p12 --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --out "work/output/$name" "work/aligned-$name"
+            "$BT/apksigner" sign --ks work/debug.keystore --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android --out "work/output/$name" "work/aligned-$name"
             "$BT/apksigner" verify --verbose --print-certs "work/output/$name" > "work/evidence/$name.sign.txt"
             "$BT/aapt" dump xmltree "work/output/$name" AndroidManifest.xml > "work/evidence/$name.manifest.txt"
           done
