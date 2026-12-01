@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from playwright.async_api import async_playwright
 from runtime.guest_dom import SNAPSHOT, select_turn, send_and_read
 
@@ -19,15 +21,35 @@ def answer(mid='new-answer-123',text='new answer',actions=True,busy=False):
     return f'<article data-testid="conversation-turn-1"{streaming}><div><div data-message-author-role="assistant" data-message-id="{mid}"><div class="markdown">{text}</div></div></div><div>{button}</div></article>'
 
 class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        class FixtureHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body=b'<!doctype html><html><body><main></main></body></html>'
+                self.send_response(200)
+                self.send_header('Content-Type','text/html; charset=utf-8')
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def log_message(self,*args):
+                pass
+        cls.server=ThreadingHTTPServer(('127.0.0.1',0),FixtureHandler)
+        cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True)
+        cls.thread.start()
+        cls.base_url=f'http://127.0.0.1:{cls.server.server_port}'
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
     async def asyncSetUp(self):
         self.pw=await async_playwright().start()
+        self.addAsyncCleanup(self.pw.stop)
         self.browser=await self.pw.chromium.launch(executable_path=os.environ.get('CHROME_PATH') or shutil.which('google-chrome') or shutil.which('chromium'),headless=True,args=['--no-sandbox'])
+        self.addAsyncCleanup(self.browser.close)
         self.page=await self.browser.new_page()
-        await self.page.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',body='<main></main>'))
-        await self.page.goto('https://fixture.invalid/c/'+CID)
-    async def asyncTearDown(self):
-        await self.browser.close()
-        await self.pw.stop()
+        # Use a real loopback origin: fixtures must never intercept live traffic.
+        await self.page.goto(self.base_url+'/c/'+CID)
     async def snapshot(self,html):
         await self.page.set_content('<main>'+html+'</main>')
         return json.loads(await self.page.evaluate(SNAPSHOT))
@@ -50,7 +72,7 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
         state=await self.snapshot((user()+answer()).replace('<button','<button style="visibility:hidden"'))
         self.assertIsNone(select_turn(state,set(),PROMPT))
     async def test_guest_transcript_still_supported(self):
-        await self.page.goto('https://fixture.invalid/uc/'+CID)
+        await self.page.goto(self.base_url+'/uc/'+CID)
         state=await self.snapshot(f'<section data-conversation-id="{CID}"><ol data-conversation-transcript><li><div data-message-role="user" id="new-user-123"><div data-user-message-copy>{PROMPT}</div></div></li><li><div data-message-role="assistant" id="new-answer-123" data-message-complete data-assistant-content-started><div data-assistant-markdown-root>42</div><div data-assistant-message-actions><button>Copy</button></div></div></li></ol></section>')
         self.assertEqual(select_turn(state,set(),PROMPT)['text'],'42')
     async def test_empty_markdown_never_returns_thinking_label(self):
@@ -88,10 +110,11 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_changed_conversation_rejected_after_send(self):
         await self.snapshot(user('old-user-123')+answer('old-answer-123'))
         page=self.page
+        other_url=self.base_url+'/c/other-conversation-123'
         class Driver:
             async def _js_strict(self,js):return await page.evaluate(js)
             async def type_message(self,text):pass
-            async def click_send(self):await page.goto('https://fixture.invalid/c/other-conversation-123')
+            async def click_send(self):await page.goto(other_url)
         with self.assertRaisesRegex(RuntimeError,'CONVERSATION_CHANGED'):
             await send_and_read(Driver(),PROMPT,2)
 
