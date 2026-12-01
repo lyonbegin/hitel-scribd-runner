@@ -105,9 +105,11 @@ jobs:
           import pathlib,re
           certs=[]
           for p in sorted(pathlib.Path('work/evidence').glob('*.sign.txt')):
-              m=re.search(r'Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F]+)',p.read_text())
+              report=p.read_text()
+              print('SIGNATURE_REPORT',p.name,report)
+              m=re.search(r'(?im)^\s*Signer\s+#?1\s+certificate\s+SHA[- ]?256\s+(?:digest|fingerprint)\s*:\s*([0-9a-fA-F:]+)',report)
               assert m, p
-              certs.append(m.group(1).lower())
+              certs.append(m.group(1).replace(':','').lower())
               print('TEST_SIGNER',p.name,certs[-1])
           assert len(certs)==3 and len(set(certs))==1
           print('ALL_THREE_SPLIT_SIGNATURES_MATCH')
