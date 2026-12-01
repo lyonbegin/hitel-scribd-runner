@@ -33,7 +33,45 @@ SNAPSHOT = r"""(() => {
        busy:stopping||all(e,'[aria-busy="true"]').length>0,
        actions:all(e,'[data-assistant-message-actions]').length>0};
    });
- }else{
+ }else if(all(mains[0],'[data-rail-chat-transcript]').length){
+   const rails=all(mains[0],'[data-rail-chat-transcript]');
+   if(rails.length!==1)return JSON.stringify({supported:false,layout:'rail',reason:'AMBIGUOUS_RAIL',messages,path,conversation_id:pathId});
+   root=rails[0];layout='rail';
+   const oneId=value=>{const ids=[...new Set((value||'').trim().split(/\s+/).filter(Boolean))];return ids.length===1?ids[0]:null;};
+   // Keys like assistant-message-0 repeat between turns. Use actual message UUIDs.
+   messages=all(root,'[data-user-message-bubble],[data-turn-response="answer"]').map(e=>{
+     const turn=e.closest('[data-turn-key]');
+     const turnId=turn?.getAttribute('data-turn-key');
+     const belongs=n=>!!turn&&n.closest('[data-turn-key]')===turn;
+     if(e.matches('[data-user-message-bubble]')){
+       const owner=e.closest('[data-chatgpt-search-message-ids]');
+       return {id:owner&&belongs(owner)?oneId(owner.getAttribute('data-chatgpt-search-message-ids')):null,
+         role:'user',text:e.innerText,turn_id:turnId};
+     }
+     const responses=all(e,'[data-chatgpt-assistant-response][data-final-response]').filter(belongs);
+     const response=responses.length===1?responses[0]:null;
+     const id=response?oneId(response.getAttribute('data-chatgpt-search-message-ids')):null;
+     const candidates=response?all(response,'[data-dil-source-message-id][data-markdown-copy="contents"]'):[];
+     const conflict=!!id&&candidates.some(p=>p.getAttribute('data-dil-source-message-id')!==id);
+     const blocks=candidates.filter(p=>p.getAttribute('data-dil-source-message-id')===id &&
+       !candidates.some(other=>other!==p&&other.contains(p)));
+     const text=blocks.map(p=>p.innerText).join('\n\n');
+     // This UI's assistant controls are siblings of data-turn-transcript.
+     // Scope them to the same turn UUID and exclude user/code-block controls.
+     const controls=turn?all(turn,'.turn-action-controls[data-markdown-copy="exclude"]').filter(c=>
+       belongs(c)&&!c.closest('[data-transcript-key]')&&
+       !c.closest('[data-chatgpt-search-message-ids]')):[];
+     const enabled=b=>!b.disabled&&b.getAttribute('aria-disabled')!=='true';
+     const actions=controls.some(c=>all(c,'button[aria-label="Copy"]').some(enabled)&&
+       all(c,'button[aria-label="Feedback"]').some(enabled));
+     const busy=stopping||(turn&&(turn.matches('[aria-busy="true"],.result-streaming')||
+       all(turn,'[aria-busy="true"],.result-streaming').length>0))||
+       all(mains[0],'form button[aria-label="Stop"],form button[aria-label="Stop generating"]').length>0;
+     return {id,role:'assistant',turn_id:turnId,text,identity_conflict:conflict,
+       complete:!!response&&e.getAttribute('data-local-conversation-final-assistant')==='true'&&actions&&!busy,
+       started:!!text.trim(),busy:!!busy,actions};
+   });
+ }else if(all(mains[0],'[data-message-author-role]').length){
    root=mains[0];layout='author-role';
    const selector='[data-message-author-role]';
    const rows=all(root,selector);
@@ -62,6 +100,11 @@ SNAPSHOT = r"""(() => {
      return {id:e.getAttribute('data-message-id')||e.id,role,text,
        complete:actions&&!busy,started:!!text.trim(),busy,actions};
    });
+ }else{
+   root=mains[0];
+   const blank=path==='/'&&!all(root,'[data-user-message-bubble],[data-turn-response],[data-transcript-key]').length;
+   return JSON.stringify({supported:blank,layout:blank?'empty-home':'unknown',
+     reason:blank?null:'NO_SUPPORTED_MESSAGE_STRUCTURE',messages,conversation_id:pathId,path});
  }
  const section=root.closest('[data-conversation-id]');
  return JSON.stringify({supported:true,layout,messages,
@@ -94,6 +137,11 @@ def select_turn(state, previous_ids, prompt):
     if not following:
         return None
     answer=following[0]
+    if state.get("layout")=="rail":
+        if not user.get("turn_id") or user.get("turn_id")!=answer.get("turn_id"):
+            raise RuntimeError("DOM_TURN_ID_MISMATCH")
+        if answer.get("identity_conflict"):
+            raise RuntimeError("DOM_MESSAGE_ID_MISMATCH")
     cid=state.get("conversation_id")
     if not all(isinstance(x,str) and ID.fullmatch(x) for x in (cid,user.get("id"),answer.get("id"))):
         return None
@@ -107,7 +155,7 @@ def select_turn(state, previous_ids, prompt):
 
 def diagnostic(state):
     """Structure only: do not print prompts, answer text, cookies or page HTML."""
-    return {"layout":state.get("layout"),"supported":state.get("supported"),
+    return {"layout":state.get("layout"),"supported":state.get("supported"),"reason":state.get("reason"),
             "conversation_present":bool(state.get("conversation_id")),
             "messages":[{k:m.get(k) for k in ("role","complete","started","busy","actions")} |
                         {"id_present":bool(m.get("id")),"chars":len(m.get("text",""))}
@@ -167,3 +215,4 @@ async def send_and_read(driver, text, timeout):
     except Exception:
         LOG.error("DOM_TURN failed %s",json.dumps(diagnostic(state)))
         raise
+

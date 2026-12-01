@@ -20,6 +20,23 @@ def answer(mid='new-answer-123',text='new answer',actions=True,busy=False):
     streaming=' class="result-streaming"' if busy else ''
     return f'<article data-testid="conversation-turn-1"{streaming}><div><div data-message-author-role="assistant" data-message-id="{mid}"><div class="markdown">{text}</div></div></div><div>{button}</div></article>'
 
+def rail(turns):
+    return '<div data-rail-chat-transcript>'+turns+'</div>'
+def rail_turn(uid='new-user-123',aid='new-answer-123',text='42',actions=True):
+    controls='<div class="turn-action-controls" data-markdown-copy="exclude"><div><button aria-label="Copy">Copy</button><button aria-label="Feedback">Feedback</button></div></div>' if actions else ''
+    return f'''<div data-turn-key="{uid}"><div><div><div class="group">
+      <div data-turn-transcript="live">
+        <div><div data-transcript-key="user-message-1ycyc3s-0"><div style="display:contents"><div data-chatgpt-search-message-ids="{uid}"><div data-user-message-bubble>{PROMPT}</div>USER_CONTROLS</div></div></div></div>
+        <div><div data-transcript-key="assistant-message-0" data-turn-response="answer" data-local-conversation-final-assistant="true"><div style="display:contents">
+          <div data-chatgpt-assistant-response data-final-response data-chatgpt-search-message-ids="{aid} {aid}">Outer action label
+            <div data-chatgpt-selection-conversation-id="local-chatgpt:other-id" data-chatgpt-selection-message-id="{aid}">
+              <div data-dil-source-message-id="{aid}" data-markdown-copy="contents"><div><div data-dil-response data-dil-message-id="{aid}">{text}</div></div></div>
+            </div>
+          </div>
+        </div></div></div>
+      </div>{controls}
+    </div></div></div></div>'''
+
 class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -118,6 +135,78 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError,'CONVERSATION_CHANGED'):
             await send_and_read(Driver(),PROMPT,2)
 
+    async def test_unrecognized_conversation_is_not_author_role(self):
+        state=await self.snapshot('<div>Unrecognized conversation content</div>')
+        self.assertFalse(state['supported'])
+        self.assertEqual(state['layout'],'unknown')
+    async def test_hidden_old_main_does_not_confuse_visible_turn(self):
+        await self.page.set_content('<div style="display:none"><main>'+user('hidden-user-123')+answer('hidden-answer-123',text='stale')+'</main></div><main>'+user()+answer()+'</main>')
+        state=json.loads(await self.page.evaluate(SNAPSHOT))
+        self.assertEqual(select_turn(state,set(),PROMPT)['text'],'new answer')
+    async def test_empty_home_does_not_claim_a_message_layout(self):
+        await self.page.goto(self.base_url+'/')
+        state=await self.snapshot('<textarea id="prompt-textarea"></textarea>')
+        self.assertTrue(state['supported'])
+        self.assertEqual(state['layout'],'empty-home')
+    async def test_observed_rail_reads_only_answer_body_and_uuid(self):
+        state=await self.snapshot(rail(rail_turn()))
+        result=select_turn(state,set(),PROMPT)
+        self.assertEqual(state['layout'],'rail')
+        self.assertEqual(result['text'],'42')
+        self.assertEqual(result['message_id'],'new-answer-123')
+        self.assertEqual(result['conversation_id'],CID)
+    async def test_rail_repeated_transcript_keys_do_not_reuse_old_answer(self):
+        state=await self.snapshot(rail(rail_turn('old-user-123','old-answer-123','stale')+rail_turn()))
+        result=select_turn(state,{'old-user-123','old-answer-123'},PROMPT)
+        self.assertEqual(result['text'],'42')
+    async def test_rail_hidden_previous_page_is_excluded(self):
+        await self.page.set_content('<div style="display:none"><main>'+rail(rail_turn('old-user-123','old-answer-123','stale'))+'</main></div><main>'+rail(rail_turn())+'</main>')
+        state=json.loads(await self.page.evaluate(SNAPSHOT))
+        self.assertEqual(len(state['messages']),2)
+        self.assertEqual(select_turn(state,set(),PROMPT)['text'],'42')
+    async def test_rail_no_assistant_controls_does_not_finish(self):
+        # User Copy/Feedback and code controls cannot finish the assistant turn.
+        html=rail_turn(actions=False).replace('USER_CONTROLS','<div class="turn-action-controls" data-markdown-copy="exclude"><button aria-label="Copy">Copy</button><button aria-label="Feedback">Feedback</button></div>')
+        state=await self.snapshot(rail(html))
+        self.assertIsNone(select_turn(state,set(),PROMPT))
+    async def test_rail_older_turn_controls_cannot_complete_current(self):
+        state=await self.snapshot(rail(rail_turn('old-user-123','old-answer-123','stale')+rail_turn(actions=False)))
+        self.assertIsNone(select_turn(state,{'old-user-123','old-answer-123'},PROMPT))
+    async def test_rail_stop_button_or_busy_or_not_final_blocks_completion(self):
+        for html in (rail_turn()+'<form><button aria-label="Stop generating">Stop</button></form>',rail_turn().replace('data-turn-key=','aria-busy="true" data-turn-key=',1),rail_turn().replace('data-local-conversation-final-assistant="true"','data-local-conversation-final-assistant="false"')):
+            with self.subTest(html=html[:80]):
+                state=await self.snapshot(rail(html))
+                self.assertIsNone(select_turn(state,set(),PROMPT))
+    async def test_rail_body_message_id_conflict_is_rejected(self):
+        state=await self.snapshot(rail(rail_turn().replace('data-dil-source-message-id="new-answer-123"','data-dil-source-message-id="other-answer-123"')))
+        with self.assertRaisesRegex(RuntimeError,'MESSAGE_ID_MISMATCH'):
+            select_turn(state,set(),PROMPT)
+    async def test_rail_multiple_assistant_ids_not_guessed(self):
+        state=await self.snapshot(rail(rail_turn().replace('new-answer-123 new-answer-123','new-answer-123 other-answer-123')))
+        self.assertIsNone(select_turn(state,set(),PROMPT))
+    async def test_rail_duplicate_roots_are_not_supported(self):
+        state=await self.snapshot(rail(rail_turn())+rail(rail_turn()))
+        self.assertFalse(state['supported'])
+    async def test_rail_hidden_feedback_does_not_complete(self):
+        state=await self.snapshot(rail(rail_turn().replace('aria-label="Feedback"','style="display:none" aria-label="Feedback"')))
+        self.assertIsNone(select_turn(state,set(),PROMPT))
+    async def test_rail_read_after_send_uses_new_turn_only(self):
+        await self.snapshot(rail(rail_turn('old-user-123','old-answer-123','stale')))
+        page=self.page
+        class Driver:
+            sends=0
+            _current_conv_id=None
+            async def _js_strict(self,js):return await page.evaluate(js)
+            async def type_message(self,text):self.text=text
+            async def click_send(self):
+                self.sends+=1
+                await page.evaluate('(html)=>document.querySelector("[data-rail-chat-transcript]").insertAdjacentHTML("beforeend",html)',rail_turn())
+        driver=Driver()
+        result=await send_and_read(driver,PROMPT,5)
+        self.assertEqual(result['text'],'42')
+        self.assertEqual(driver.sends,1)
+
+
 class PatchedRouteTests(unittest.TestCase):
     def test_connection_has_no_browser_account_state_gate(self):
         vendor=os.environ.get('VENDOR_DIR')
@@ -147,3 +236,4 @@ class PatchedRouteTests(unittest.TestCase):
             self.assertNotIn(forbidden,code)
 
 if __name__=='__main__':unittest.main()
+
