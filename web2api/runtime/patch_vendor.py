@@ -321,3 +321,49 @@ if s.count(a)!=1: raise SystemExit("Pinned CDP initialization layout changed")
 s=s.replace(a,b)
 compile(s,str(p),"exec")
 p.write_text(s,encoding="utf-8")
+
+# Diagnostic-only instrumentation. No selector, event, retry, or success
+# predicate changes. Record booleans/counts, never input or response contents.
+p=root/"cdp_driver.py"
+s=p.read_text(encoding="utf-8")
+a="""        observer.attach()
+        try:
+            # Type and send.
+            await self.type_message(text)
+"""
+b="""        observer.attach()
+        trace_start = asyncio.get_running_loop().time()
+        trace_stage = "input"
+        logger.info("TURN_TRACE stage=input begin chars=%d", len(text))
+        try:
+            # Type and send.
+            await self.type_message(text)
+            logger.info("TURN_TRACE stage=input returned elapsed_ms=%d", int((asyncio.get_running_loop().time()-trace_start)*1000))
+            trace_stage = "dispatch"
+"""
+s=replace_exact(s,a,b,1)
+a="""            await self.click_send()
+"""
+b="""            await self.click_send()
+            logger.info("TURN_TRACE stage=dispatch returned elapsed_ms=%d", int((asyncio.get_running_loop().time()-trace_start)*1000))
+            trace_stage = "acknowledgment"
+"""
+# Limit instrumentation to the already patched send method, not other callers.
+i=s.index("        trace_start = asyncio.get_running_loop().time()")
+j=s.index("            observer.close()",i)
+prefix, part, suffix=s[:i],s[i:j],s[j:]
+part=replace_exact(part,a,b,1)
+part=replace_exact(part,"            if not captured_uuid:\n                try:","            logger.info(\"TURN_TRACE stage=identity matched=%s\", bool(captured_uuid))\n            if not captured_uuid:\n                try:",1)
+part=replace_exact(part,"                    acknowledged = await self._verify_send_acknowledged()","                    acknowledged = await self._verify_send_acknowledged()\n                    logger.info(\"TURN_TRACE stage=acknowledgment result=%s\", acknowledged)",1)
+part=replace_exact(part,"            result = await observer.wait(timeout)","            trace_stage = \"response\"\n            logger.info(\"TURN_TRACE stage=response begin\")\n            result = await observer.wait(timeout)\n            logger.info(\"TURN_TRACE stage=response complete chars=%d\", len(result[\"text\"]))",1)
+part=replace_exact(part,"        finally:\n","        except Exception as exc:\n            frames=__import__('traceback').extract_tb(exc.__traceback__)\n            last=frames[-1] if frames else None\n            logger.warning(\"TURN_TRACE stage=%s outcome=error exception=%s file=%s line=%s function=%s elapsed_ms=%d\", trace_stage, type(exc).__name__, __import__('os').path.basename(last.filename) if last else None, last.lineno if last else None, last.name if last else None, int((asyncio.get_running_loop().time()-trace_start)*1000))\n            raise\n        finally:\n",1)
+s=prefix+part+suffix
+i=s.index("    async def _verify_send_acknowledged(")
+j=s.index("    async def _capture_pre_send_fallback_anchor(",i)
+prefix, part, suffix=s[:i],s[i:j],s[j:]
+part=replace_exact(part,"                state = json.loads(result)","                state = json.loads(result)\n                if isinstance(state, dict):\n                    logger.info(\"TURN_TRACE stage=ack_probe baseline=%s current=%s composer_present=%s composer_empty=%s\", pre_send_count, state.get(\"userCount\"), state.get(\"composerPresent\"), state.get(\"composerEmpty\"))",1)
+part=replace_exact(part,"            except Exception:\n                pass","            except Exception as exc:\n                logger.warning(\"TURN_TRACE stage=ack_probe exception=%s\", type(exc).__name__)",1)
+part=replace_exact(part,"        return False if valid_probe_seen else None","        logger.info(\"TURN_TRACE stage=ack_probe exhausted valid_probe=%s\", valid_probe_seen)\n        return False if valid_probe_seen else None",1)
+s=prefix+part+suffix
+compile(s,str(p),"exec")
+p.write_text(s,encoding="utf-8")
