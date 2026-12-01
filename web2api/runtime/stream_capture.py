@@ -216,6 +216,7 @@ class NetworkTurn:
         self.ndjson=None;self.request_id=None;self.response=None;self.finished=False;self.failure=None;self.raw_error=None;self.event_error=None
         self.enable_task=None;self.pending=[];self.pending_size=0;self.raw_enabled=False;self.closed=False
         self.candidates=set(); self.early=[]; self.early_bytes=0
+        self.diagnostic_counts={key:0 for key in self.EVENTS}
     def attach(self):
         for key in self.EVENTS:
             old=self.d._cdp_event_handlers.get(key);self.old[key]=old
@@ -232,6 +233,7 @@ class NetworkTurn:
         return self.request_id
     def on(self,key,p):
         if self.closed: return
+        if key in self.diagnostic_counts: self.diagnostic_counts[key]+=1
         rid=p.get('requestId')
         if key=='Network.requestWillBeSent':
             req=p.get('request') or {};url=urlsplit(req.get('url',''))
@@ -325,6 +327,7 @@ class NetworkTurn:
             await asyncio.sleep(.1)
         raise StreamError('STREAM_TIMEOUT_NO_VERIFIED_FINAL')
     def close(self):
+        LOG.info('TURN_TRACE stage=observer_summary observed_events=%s candidate_count=%d matched=%s http_status=%s finished=%s failure_present=%s decoder_error_present=%s',self.diagnostic_counts,len(self.candidates),bool(self.request_id),self.response[0] if self.response else None,self.finished,bool(self.failure),bool(self.raw_error or self.event_error))
         self.closed=True
         if self.enable_task and not self.enable_task.done(): self.enable_task.cancel()
         for k,v in self.old.items():
