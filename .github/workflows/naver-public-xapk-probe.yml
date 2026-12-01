@@ -1,0 +1,45 @@
+name: Naver public XAPK input probe
+on:
+  push:
+    branches: ['test/naver-land-cloud-smoke-20261201']
+    paths: ['.github/workflows/naver-public-xapk-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  input-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Fetch public distribution candidate and inspect only
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          url='https://d.apkpure.net/b/XAPK/com.nhn.android.search?version=latest'
+          curl -fL --max-time 100 --max-filesize 600000000 --proto '=https' --proto-redir '=https' -o work/naver.xapk -w '\nHTTP=%{http_code} SIZE=%{size_download}\n' "$url"
+          sha256sum work/naver.xapk
+          python3 - <<'PY'
+          import zipfile,json,pathlib,shutil
+          p=pathlib.Path('work/naver.xapk')
+          print('CANDIDATE_BYTES',p.stat().st_size)
+          print('USER_UPLOAD_BYTES',319048649)
+          print('SIZE_MATCH',p.stat().st_size==319048649)
+          with zipfile.ZipFile(p) as z:
+              if 'manifest.json' in z.namelist():
+                  m=json.loads(z.read('manifest.json'))
+                  print('XAPK_METADATA',json.dumps({k:m.get(k) for k in ['package_name','version_name','version_code','total_size']},ensure_ascii=False))
+              for i in z.infolist():
+                  if i.filename.endswith('.apk'):
+                      name=pathlib.PurePosixPath(i.filename).name
+                      print('APK',name,i.file_size)
+                      with z.open(i) as src,open('work/'+name,'wb') as dst:
+                          shutil.copyfileobj(src,dst)
+          PY
+          BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          for apk in work/*.apk; do
+            echo "=== $apk ==="
+            "$BT/aapt" dump badging "$apk" | sed -n '1,3p'
+            "$BT/aapt" dump xmltree "$apk" AndroidManifest.xml | grep -E 'E: application|A: android:debuggable|A: package|A: split' || true
+          done
+          echo 'PUBLIC_CANDIDATE_INSPECTED; exact uploaded file identity NOT established.'
