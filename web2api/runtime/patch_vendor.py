@@ -321,38 +321,3 @@ s=s[:start]+'''        from .hitel_guest_dom import send_and_read
 
 '''+s[end:]
 compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
-
-# Read-only diagnostics for startup readiness failures; never alter readiness,
-# navigate, retry a send, record page contents or collect credentials.
-p=root/"api_server.py"
-s=p.read_text(encoding="utf-8")
-a="""                composer_ready = await asyncio.wait_for(self._driver._has_composer(), timeout=3)
-            except Exception:
-                pass
-"""
-b="""                composer_ready = await asyncio.wait_for(self._driver._has_composer(), timeout=3)
-            except Exception as exc:
-                if __import__('os').environ.get('HITEL_STARTUP_DIAGNOSTICS') == '1':
-                    logger.warning("STARTUP_COMPOSER_CHECK_ERROR type=%s", type(exc).__name__)
-            if not composer_ready and __import__('os').environ.get('HITEL_STARTUP_DIAGNOSTICS') == '1':
-                now=__import__('time').monotonic()
-                if now-getattr(self, '_hitel_last_composer_diag', -1000)>=10:
-                    self._hitel_last_composer_diag=now
-                    try:
-                        diagnostic=await asyncio.wait_for(self._driver._js_strict(
-                            "(()=>{const visible=e=>e.isConnected&&e.getClientRects().length>0&&getComputedStyle(e).visibility==='visible'&&!e.closest('[hidden],[inert],[aria-hidden=true]');"
-                            "const stats=s=>{const a=Array.from(document.querySelectorAll(s));return {total:a.length,visible:a.filter(visible).length};};"
-                            "return JSON.stringify({ready:document.readyState,expected_origin:location.origin==='https://chatgpt.com',"
-                            "home:location.pathname==='/',main:stats('main'),forms:stats('form'),"
-                            "editable:stats('[contenteditable=true]'),textarea:stats('textarea'),"
-                            "textbox:stats('[role=textbox]'),dialog:stats('[role=dialog]'),"
-                            "iframe_count:document.querySelectorAll('iframe').length,"
-                            "body_present:!!document.body,body_chars:document.body?.innerText?.length||0});})()"
-                        ),timeout=2)
-                        logger.info("STARTUP_COMPOSER_DIAGNOSTIC %s", diagnostic)
-                    except Exception as exc:
-                        logger.warning("STARTUP_COMPOSER_DIAGNOSTIC_ERROR type=%s",type(exc).__name__)
-"""
-s=replace_exact(s,a,b,1)
-compile(s,str(p),"exec")
-p.write_text(s,encoding="utf-8")
