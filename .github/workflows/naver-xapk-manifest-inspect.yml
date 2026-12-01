@@ -1,0 +1,64 @@
+name: Naver XAPK manifest inspection
+on:
+  push:
+    branches: ['test/naver-land-cloud-smoke-20261201']
+    paths: ['.github/workflows/naver-xapk-manifest-inspect.yml']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing GitHub release containing naver.xapk (optional for toolchain-only check)'
+        required: false
+        type: string
+permissions:
+  contents: read
+jobs:
+  manifest-inspection:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify Android SDK and archive tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 --version
+          unzip -v | head -n 3
+          java -version
+          test -n "${ANDROID_HOME:-}"
+          BT=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          test -x "$BT/aapt"
+          test -x "$BT/apksigner"
+          "$BT/aapt" version
+          "$BT/apksigner" version
+          echo "ANDROID_BUILD_TOOLS=$BT" >> "$GITHUB_ENV"
+          echo TOOLCHAIN_READY
+      - name: Check source release and inspect manifest without modifying APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo 'INPUT_MISSING: naver.xapk release tag not supplied; toolchain only.'
+            exit 0
+          fi
+          mkdir -p work
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" -p naver.xapk -D work
+          sha256sum work/naver.xapk
+          python3 - <<'PY'
+          import zipfile, pathlib
+          with zipfile.ZipFile('work/naver.xapk') as z:
+              for i in z.infolist():
+                  if i.filename.endswith('.apk'):
+                      name=pathlib.PurePosixPath(i.filename).name
+                      print('APK',name,i.file_size)
+                      with z.open(i) as src, open('work/'+name,'wb') as dst:
+                          import shutil
+                          shutil.copyfileobj(src,dst)
+          PY
+          for apk in work/*.apk; do
+            echo "=== $apk ==="
+            "$ANDROID_BUILD_TOOLS/aapt" dump badging "$apk" | sed -n '1,4p'
+            "$ANDROID_BUILD_TOOLS/aapt" dump xmltree "$apk" AndroidManifest.xml | grep -E 'E: application|A: android:debuggable|A: package|A: split' || true
+          done
+          echo MANIFEST_INSPECTION_COMPLETE
