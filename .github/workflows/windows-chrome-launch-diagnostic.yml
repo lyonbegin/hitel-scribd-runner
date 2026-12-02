@@ -1,0 +1,89 @@
+name: Windows Chrome independent launch diagnostic
+on:
+  push:
+    branches: ['feature/naver-land-chrome-cdp']
+    paths: ['.github/workflows/windows-chrome-launch-diagnostic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-chrome:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Prepare diagnostic
+        shell: pwsh
+        run: |
+          python -m pip install websocket-client
+          if ($LASTEXITCODE -ne 0) { throw "Dependency install failed" }
+          New-Item -ItemType Directory -Force evidence | Out-Null
+      - name: Launch Chrome first then attach CDP on 7777
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+          if (!(Test-Path $chrome)) {
+            $chrome = Join-Path ${env:ProgramFiles(x86)} 'Google\Chrome\Application\chrome.exe'
+          }
+          if (!(Test-Path $chrome)) { throw 'CHROME_NOT_FOUND' }
+          $profile = Join-Path $env:RUNNER_TEMP 'chrome-7777-diagnostic'
+          $argline = '--remote-debugging-address=127.0.0.1 --remote-debugging-port=7777 --user-data-dir="' + $profile + '" --no-first-run --no-default-browser-check https://www.google.com/ https://www.naver.com/ https://new.land.naver.com/complexes'
+          $proc = Start-Process -FilePath $chrome -ArgumentList $argline -PassThru
+          Write-Host "CHROME_STARTED PID=$($proc.Id)"
+          Write-Host "CHROME_VERSION $((Get-Item $chrome).VersionInfo.ProductVersion)"
+          # Allow ordinary startup navigation to finish before attaching a CDP client.
+          Start-Sleep -Seconds 50
+          @'
+          import json, time, urllib.request, websocket
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          base = "http://127.0.0.1:7777"
+          def get(path):
+              with urllib.request.urlopen(base + path, timeout=5) as r:
+                  return json.load(r)
+          version = get("/json/version")
+          print("CDP_PORT_READY", version.get("Browser"), flush=True)
+          pages = [p for p in get("/json/list") if p.get("type") == "page"]
+          snapshots = []
+          for page in pages:
+              url = page.get("url","")
+              host = urlsplit(url).hostname
+              if host not in {"www.google.com","www.naver.com","new.land.naver.com","fin.land.naver.com","financial.pstatic.net"}:
+                  continue
+              row = {"host":host,"url":url.split("?")[0],"title_before_attach":page.get("title")}
+              print("BEFORE_ATTACH",json.dumps(row,ensure_ascii=False),flush=True)
+              ws = None
+              try:
+                  ws = websocket.create_connection(page["webSocketDebuggerUrl"],suppress_origin=True,timeout=8)
+                  ws.send(json.dumps({"id":1,"method":"Runtime.evaluate","params":{"expression":"JSON.stringify({title:document.title,ready:document.readyState,href:location.origin+location.pathname,body:!!document.body,error:document.querySelector('#error-code')?.textContent||document.querySelector('.error-code')?.textContent||null})","returnByValue":True}}))
+                  deadline = time.monotonic()+10
+                  while time.monotonic()<deadline:
+                      result = json.loads(ws.recv())
+                      if result.get("id")==1:
+                          value = result.get("result",{}).get("result",{}).get("value")
+                          row["after_attach"]=json.loads(value) if value else {"error":result.get("error") or "no value"}
+                          break
+              except Exception as exc:
+                  row["cdp_error"]=str(exc)
+              finally:
+                  if ws is not None:
+                      ws.close()
+              snapshots.append(row)
+              print("AFTER_ATTACH",json.dumps(row,ensure_ascii=False),flush=True)
+          Path("evidence/diagnostic.json").write_text(json.dumps(snapshots,ensure_ascii=False,indent=2),encoding="utf-8")
+          print("DIAGNOSTIC_COMPLETE",len(snapshots),flush=True)
+          if not snapshots:
+              raise SystemExit("NO_RECOGNIZED_TARGETS")
+          '@ | Set-Content -Encoding utf8 evidence/inspect.py
+          try {
+            python evidence/inspect.py
+            if ($LASTEXITCODE -ne 0) { throw "Diagnostic failed: $LASTEXITCODE" }
+          } finally {
+            Stop-Process -Id $proc.Id -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-chrome-7777-diagnostic
+          path: evidence/
+          retention-days: 3
