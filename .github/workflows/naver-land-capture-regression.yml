@@ -1,0 +1,40 @@
+name: Naver Land capture regression
+on:
+  push:
+    branches: ['feature/naver-land-chrome-cdp']
+    paths: ['naver-land/**', '.github/workflows/naver-land-capture-regression.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  offline-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate capture storage
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          python -m py_compile naver-land/capture_store.py
+          python naver-land/capture_store.py --selftest
+          python naver-land/capture_store.py --input naver-land/fixtures/capture_sample.jsonl --db evidence/articles.sqlite --csv evidence/articles.csv | tee evidence/summary.json
+          python naver-land/capture_store.py --input naver-land/fixtures/capture_sample.jsonl --db evidence/articles.sqlite --csv evidence/articles.csv
+          python - <<'PY'
+          import sqlite3, json
+          db=sqlite3.connect("evidence/articles.sqlite")
+          def count(q):
+              return db.execute(q).fetchone()[0]
+          assert count("SELECT count(*) FROM articles")==44
+          assert count("SELECT count(*) FROM details")==6
+          assert count("SELECT count(*) FROM detail_queue WHERE state='pending'")==38
+          assert count("SELECT count(*) FROM list_pages")==6
+          assert count("SELECT count(*) FROM list_pages WHERE has_more=1")==1
+          print("CAPTURE_REPLAY_PASS articles=44 details=6 pending=38 pages=6 has_more=1")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: naver-land-offline-regression
+          path: evidence/
+          retention-days: 3
