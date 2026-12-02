@@ -1,0 +1,105 @@
+name: Chrome connectivity diagnostic
+on:
+  push:
+    branches: ['feature/naver-land-chrome-cdp']
+    paths: ['.github/workflows/chrome-connectivity-diagnostic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install diagnostic dependency
+        run: python -m pip install websocket-client
+      - name: Test Chrome CDP local rendering and external navigation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          Xvfb :99 -screen 0 1920x1080x24 > evidence/xvfb.log 2>&1 &
+          export DISPLAY=:99
+          google-chrome --remote-debugging-address=127.0.0.1 --remote-debugging-port=9555 --user-data-dir="$RUNNER_TEMP/chrome-diagnostic" --no-first-run --no-default-browser-check about:blank > evidence/chrome.log 2>&1 &
+          CHROME_PID=$!
+          trap 'kill "$CHROME_PID" 2>/dev/null || true' EXIT
+          python - <<'PY'
+          import json, time, urllib.request, websocket
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          def get(path):
+              with urllib.request.urlopen("http://127.0.0.1:9555"+path,timeout=2) as r:
+                  return json.load(r)
+          for _ in range(30):
+              try:
+                  v=get("/json/version")
+                  pages=[p for p in get("/json/list") if p.get("type")=="page"]
+                  if pages:
+                      break
+              except Exception:
+                  pass
+              time.sleep(1)
+          else:
+              raise SystemExit("CDP_START_FAILED")
+          print("CDP_READY",v.get("Browser"),flush=True)
+          ws=websocket.create_connection(pages[0]["webSocketDebuggerUrl"],suppress_origin=True,timeout=1)
+          seq=0
+          events=[]
+          def call(method,params=None,timeout=55):
+              global seq
+              seq+=1
+              ident=seq
+              ws.send(json.dumps({"id":ident,"method":method,"params":params or {}}))
+              deadline=time.monotonic()+timeout
+              while time.monotonic()<deadline:
+                  try:
+                      msg=json.loads(ws.recv())
+                  except websocket.WebSocketTimeoutException:
+                      continue
+                  if msg.get("id")==ident:
+                      if "error" in msg:
+                          raise RuntimeError(str(msg["error"]))
+                      return msg.get("result",{})
+                  if "method" in msg:
+                      events.append(msg)
+              raise TimeoutError(method)
+          def state():
+              return call("Runtime.evaluate",{"expression":"JSON.stringify({title:document.title,href:location.href,ready:document.readyState,body:!!document.body})","returnByValue":True},timeout=5).get("result",{}).get("value")
+          call("Network.enable")
+          call("Page.enable")
+          results=[]
+          for label,url in [
+              ("local","data:text/html,<title>CDP_LOCAL_OK</title><h1>Local test</h1>"),
+              ("example","https://example.com/"),
+              ("naver_home","https://www.naver.com/")
+          ]:
+              events.clear()
+              row={"test":label}
+              try:
+                  nav=call("Page.navigate",{"url":url})
+                  row["navigation_error"]=nav.get("errorText")
+                  if not row["navigation_error"]:
+                      end=time.monotonic()+10
+                      while time.monotonic()<end:
+                          row["page"]=json.loads(state() or "{}")
+                          if row["page"].get("ready")=="complete" and row["page"].get("href")==url:
+                              break
+                          time.sleep(.5)
+                  row["document_responses"]=[{"host":urlsplit(e["params"]["response"].get("url","")).hostname,"status":e["params"]["response"].get("status")} for e in events if e.get("method")=="Network.responseReceived" and e.get("params",{}).get("type")=="Document"]
+                  row["failures"]=[e["params"].get("errorText") for e in events if e.get("method")=="Network.loadingFailed" and e.get("params",{}).get("type")=="Document"]
+              except Exception as exc:
+                  row["error"]=str(exc)
+              results.append(row)
+              print("DIAGNOSTIC",json.dumps(row,ensure_ascii=False),flush=True)
+          Path("evidence/diagnostic.json").write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding="utf-8")
+          ws.close()
+          if results[0].get("page",{}).get("title")!="CDP_LOCAL_OK":
+              raise SystemExit("LOCAL_RENDER_NOT_VERIFIED")
+          print("LOCAL_RENDER_VERIFIED",flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chrome-connectivity-diagnostic
+          path: evidence/
+          retention-days: 3
