@@ -39,7 +39,9 @@ SNAPSHOT = r"""(() => {
    root=rails[0];layout='rail';
    const oneId=value=>{const ids=[...new Set((value||'').trim().split(/\s+/).filter(Boolean))];return ids.length===1?ids[0]:null;};
    // Keys like assistant-message-0 repeat between turns. Use actual message UUIDs.
-   messages=all(root,'[data-user-message-bubble],[data-turn-response="answer"]').map(e=>{
+   // The live rail uses a visible final-response node inside wrappers that
+   // may have display:contents (no layout box). Do not require a visible wrapper.
+   messages=all(root,'[data-user-message-bubble],[data-chatgpt-assistant-response][data-final-response]').map(e=>{
      const turn=e.closest('[data-turn-key]');
      const turnId=turn?.getAttribute('data-turn-key');
      const belongs=n=>!!turn&&n.closest('[data-turn-key]')===turn;
@@ -48,8 +50,13 @@ SNAPSHOT = r"""(() => {
        return {id:owner&&belongs(owner)?oneId(owner.getAttribute('data-chatgpt-search-message-ids')):null,
          role:'user',text:e.innerText,turn_id:turnId};
      }
-     const responses=all(e,'[data-chatgpt-assistant-response][data-final-response]').filter(belongs);
-     const response=responses.length===1?responses[0]:null;
+     const response=belongs(e)?e:null;
+     const wrapper=e.closest('[data-turn-response="answer"]');
+     // Preserve an explicit non-final legacy flag, but do not require a wrapper
+     // absent from the observed visible rail. Final marker + scoped controls +
+     // no busy state + the stable snapshot check remain mandatory.
+     const wrapperFinal=!wrapper||!wrapper.hasAttribute('data-local-conversation-final-assistant')||
+       wrapper.getAttribute('data-local-conversation-final-assistant')==='true';
      const id=response?oneId(response.getAttribute('data-chatgpt-search-message-ids')):null;
      const candidates=response?all(response,'[data-dil-source-message-id][data-markdown-copy="contents"]'):[];
      const conflict=!!id&&candidates.some(p=>p.getAttribute('data-dil-source-message-id')!==id);
@@ -68,7 +75,7 @@ SNAPSHOT = r"""(() => {
        all(turn,'[aria-busy="true"],.result-streaming').length>0))||
        all(mains[0],'form button[aria-label="Stop"],form button[aria-label="Stop generating"]').length>0;
      return {id,role:'assistant',turn_id:turnId,text,identity_conflict:conflict,
-       complete:!!response&&e.getAttribute('data-local-conversation-final-assistant')==='true'&&actions&&!busy,
+       complete:!!response&&wrapperFinal&&actions&&!busy,
        started:!!text.trim(),busy:!!busy,actions};
    });
  }else if(all(mains[0],'[data-message-author-role]').length){

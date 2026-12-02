@@ -37,6 +37,14 @@ def rail_turn(uid='new-user-123',aid='new-answer-123',text='42',actions=True):
       </div>{controls}
     </div></div></div></div>'''
 
+def rail_direct_turn(uid='new-user-123',aid='new-answer-123',text='42',actions=True):
+    # Observed production rail: final response has its own layout box;
+    # neither turn-response nor transcript-key needs a visible layout box.
+    html=rail_turn(uid,aid,text,actions)
+    html=html.replace('data-turn-transcript="live"','style="display:contents"')
+    html=html.replace('data-transcript-key="user-message-1ycyc3s-0"','style="display:contents"')
+    return html.replace('data-transcript-key="assistant-message-0" data-turn-response="answer" data-local-conversation-final-assistant="true"','style="display:contents"')
+
 class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -155,6 +163,27 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['text'],'42')
         self.assertEqual(result['message_id'],'new-answer-123')
         self.assertEqual(result['conversation_id'],CID)
+    async def test_rail_direct_final_response_without_visible_wrappers(self):
+        state=await self.snapshot(rail(rail_direct_turn()))
+        result=select_turn(state,set(),PROMPT)
+        self.assertEqual(len(state['messages']),2)
+        self.assertEqual(result['text'],'42')
+        self.assertEqual(result['message_id'],'new-answer-123')
+    async def test_rail_non_box_legacy_wrapper(self):
+        html=rail_turn().replace('data-turn-response="answer"','style="display:contents" data-turn-response="answer"')
+        state=await self.snapshot(rail(html))
+        self.assertEqual(select_turn(state,set(),PROMPT)['text'],'42')
+    async def test_rail_direct_incomplete_or_busy_never_returns(self):
+        for html in (rail_direct_turn(actions=False),
+                     rail_direct_turn().replace(' data-final-response',''),
+                     rail_direct_turn()+'<form><button aria-label="Stop generating">Stop</button></form>',
+                     rail_direct_turn().replace('data-turn-key=','aria-busy="true" data-turn-key=',1)):
+            with self.subTest(html=html[:80]):
+                state=await self.snapshot(rail(html))
+                self.assertIsNone(select_turn(state,set(),PROMPT))
+    async def test_rail_direct_previous_turn_controls_not_borrowed(self):
+        state=await self.snapshot(rail(rail_direct_turn('old-user-123','old-answer-123','stale')+rail_direct_turn(actions=False)))
+        self.assertIsNone(select_turn(state,{'old-user-123','old-answer-123'},PROMPT))
     async def test_rail_repeated_transcript_keys_do_not_reuse_old_answer(self):
         state=await self.snapshot(rail(rail_turn('old-user-123','old-answer-123','stale')+rail_turn()))
         result=select_turn(state,{'old-user-123','old-answer-123'},PROMPT)
