@@ -5,19 +5,21 @@ on:
     paths: [.github/workflows/kyobo-imac-catalog-once.yml]
 permissions: {}
 concurrency:
-  group: hitel-naverland-mac
+  group: hitel-kyobo-mac
   cancel-in-progress: false
 jobs:
   kyobo:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
-    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
     timeout-minutes: 5
     steps:
       - name: Capture one pending Kyobo sales-ranked category in isolated Mac Chrome
         shell: bash
         run: |
           set -euo pipefail
-          PY="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          echo "[KYOBO_RUNNER] $RUNNER_NAME"
+          PY="$HOME/HITEL-Kyobo-mac/.venv/bin/python"
           test -x "$PY"
           "$PY" - <<'PYTHON'
           import json,os,re,socket,subprocess,time,hashlib
