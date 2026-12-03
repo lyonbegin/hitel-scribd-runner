@@ -1,4 +1,4 @@
-name: Naver Land 9777 - test search UI
+name: Naver Land 9777 - client live log test
 on:
   push:
     branches: [probe/naver-land-9777-20261203]
@@ -7,65 +7,64 @@ jobs:
   probe:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.ref == 'refs/heads/probe/naver-land-9777-20261203'
     runs-on: [self-hosted, Windows]
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
-      - name: Read-only CDP and Playwright probe
+      - name: Write client live log and observe Naver AJAX for 60 seconds
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_NAME -ne 'DESKTOP-3239E35') { throw 'UNEXPECTED_RUNNER' }
-          if ((Get-Process -Id $PID).SessionId -eq 0) { throw 'INTERACTIVE_SESSION_REQUIRED' }
-          $v = Invoke-RestMethod 'http://127.0.0.1:9777/json/version' -UseBasicParsing -TimeoutSec 5
-          if ($v.Browser -notmatch '^Chrome/' -or -not $v.webSocketDebuggerUrl) { throw 'CDP_INVALID' }
-          $tabs = @(foreach ($t in (Invoke-RestMethod 'http://127.0.0.1:9777/json/list' -UseBasicParsing -TimeoutSec 5)) { if ($t.type -eq 'page' -and $t.url -match '^https://(new|fin)\.land\.naver\.com(?:/|$)') { $t } })
-          Write-Host "[CDP_READY] $($v.Browser) port=9777 naver_tabs=$($tabs.Count)"
-          if ($tabs.Count -lt 1) { throw 'NAVER_TAB_REQUIRED' }
+          $env:PYTHONUTF8 = '1'
           $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notmatch '\\WindowsApps\\' }) | Select-Object -First 1
           if (!$py) { throw 'EXISTING_PYTHON_NOT_FOUND' }
-          & $py.Source -c "import sys; import playwright.sync_api; print('[PYTHON_PLAYWRIGHT_OK]',sys.version.split()[0])"
-          if ($LASTEXITCODE -ne 0) { throw 'PLAYWRIGHT_IMPORT_FAILED' }
           @'
-          from playwright.sync_api import sync_playwright
+          import json, os, re, time
+          from datetime import datetime
+          from pathlib import Path
           from urllib.parse import urlsplit
-          with sync_playwright() as p:
-              browser = p.chromium.connect_over_cdp("http://127.0.0.1:9777", timeout=8000)
-              pages = [t for c in browser.contexts for t in c.pages if urlsplit(t.url).hostname in ("new.land.naver.com", "fin.land.naver.com")]
-              assert pages, "NAVER_TAB_REQUIRED"
-              for t in pages:
-                  state = t.evaluate("document.readyState")
-                  print("[JS_OK] document.readyState=" + state)
-                  info = t.evaluate("""() => {
-                    const text = document.body?.innerText || '';
-                    const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
-                    const words = ['\uc11c\uc6b8','\uac15\uc11c\uad6c','\ub4f1\ucd0c\ub3d9','\uc544\ud30c\ud2b8','\uc624\ud53c\uc2a4\ud154','\ub9e4\ub9e4','\uc804\uc138','\uc6d4\uc138','\ub9e4\ubb3c','\uac80\uc0c9'];
-                    const inputs = [...document.querySelectorAll('input, [role=searchbox]')].filter(visible);
-                    return {body_chars: text.length, terms: words.filter(w => text.includes(w)),
-                      visible_inputs: inputs.length, searchable_inputs: inputs.filter(e => /\uac80\uc0c9|\uc9c0\uc5ed|\ub2e8\uc9c0|\uc8fc\uc18c/i.test([e.placeholder,e.getAttribute('aria-label'),e.title].join(' '))).length,
-                      buttons: [...document.querySelectorAll('button,[role=button]')].filter(visible).length,
-                      error_page: /ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|\uc0ac\uc774\ud2b8\uc5d0 \uc5f0\uacb0\ud560 \uc218 \uc5c6\uc74c/.test(text)};
-                  }""")
-                  import json
-                  print("[UI_INSPECT] " + json.dumps(info, ensure_ascii=True))
-                  search = "\uac80\uc0c9"
-                  button = t.locator("button:visible, [role=button]:visible, a:visible").filter(has_text=search)
-                  candidates = [button.nth(i) for i in range(button.count()) if button.nth(i).is_visible()]
-                  print("[SEARCH_MATCH_COUNT]", len(candidates))
-                  responses = []
-                  def record(r):
-                      if r.request.resource_type in ("xhr", "fetch") and urlsplit(r.url).hostname in ("new.land.naver.com", "fin.land.naver.com"):
-                          responses.append(r.status)
-                  t.on("response", record)
-                  if len(candidates) == 1:
-                      tag = candidates[0].evaluate("(e) => ({tag:e.tagName, clickable:!!e.closest(\'button,a,[role=button], [tabindex]\')})")
-                      print("[SEARCH_ELEMENT]", json.dumps(tag))
-                      candidates[0].click(timeout=5000)
-                      t.wait_for_timeout(1200)
-                      inputs = t.locator("input:visible, [role=searchbox]:visible")
-                      print("[SEARCH_UI_OPEN] visible_inputs=" + str(inputs.count()))
-                  else:
-                      print("[SEARCH_UI_UNRESOLVED]")
-                  print("[NAVER_AJAX] count=" + str(len(responses)) + " status=" + str(responses))
-              print("[PLAYWRIGHT_CDP_OK] naver_tabs=" + str(len(pages)))
+          from playwright.sync_api import sync_playwright
+          root = Path.home() / "HITEL-NaverLand"
+          root.mkdir(parents=True, exist_ok=True)
+          log = root / "live.log"
+          events = root / "live_events.jsonl"
+          stats = {"responses":0,"list":0,"detail":0,"errors":0}
+          def emit(event, **data):
+              stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+              row = {"time":stamp,"event":event,"run":os.environ.get("GITHUB_RUN_ID"),**data}
+              line = stamp + " [" + event + "] " + " ".join(str(k)+"="+str(v) for k,v in data.items())
+              for file, value in ((log,line),(events,json.dumps(row,ensure_ascii=False))):
+                  with file.open("a",encoding="utf-8") as f:
+                      f.write(value+"\n")
+                      f.flush()
+              print(event, json.dumps(data,ensure_ascii=True),flush=True)
+          def response(r):
+              u = urlsplit(r.url)
+              if u.hostname not in ("new.land.naver.com","fin.land.naver.com") or r.request.resource_type not in ("xhr","fetch"):
+                  return
+              stats["responses"] += 1
+              kind = "list" if re.fullmatch(r"/api/articles(?:/complex/\d+)?",u.path) else "detail" if re.fullmatch(r"/api/articles/\d+",u.path) else "other"
+              if r.status >= 400:
+                  stats["errors"] += 1
+              emit("AJAX_RESPONSE",kind=kind,status=r.status,method=r.request.method,total=stats["responses"])
+              if kind != "other" and r.status == 200:
+                  stats[kind] += 1
+          emit("RUN_BEGIN",mode="live_test",port=9777)
+          try:
+              with sync_playwright() as p:
+                  browser = p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
+                  pages = [t for c in browser.contexts for t in c.pages if urlsplit(t.url).hostname in ("new.land.naver.com","fin.land.naver.com")]
+                  assert len(pages)==1,"NAVER_TAB_REQUIRED"
+                  page = pages[0]
+                  emit("CDP_READY",tabs=len(pages),document_state=page.evaluate("document.readyState"))
+                  page.on("response",response)
+                  for elapsed in range(0,60,5):
+                      if page.is_closed():
+                          raise RuntimeError("NAVER_TAB_CLOSED")
+                      emit("HEARTBEAT",elapsed=elapsed,**stats)
+                      page.wait_for_timeout(5000)
+                  emit("RUN_END",elapsed=60,**stats)
+          except Exception as e:
+              emit("RUN_ERROR",error=type(e).__name__)
+              raise
           '@ | & $py.Source -u -
-          if ($LASTEXITCODE -ne 0) { throw 'PLAYWRIGHT_PROBE_FAILED' }
-          Write-Host '[REMOTE_OK] mode=probe'
+          if ($LASTEXITCODE -ne 0) { throw 'LIVE_TEST_FAILED' }
