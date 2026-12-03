@@ -194,6 +194,23 @@ def load():
         seen.add(d)
     if len(rows)!=7210:raise ValueError("목록 건수 불일치")
     return rows
+async def wait_for_download_start(prepare, download_future, timeout=145):
+    # Deadline applies only before Chrome reports the download event.
+    task = asyncio.create_task(prepare)
+    try:
+        await asyncio.wait((task, download_future), timeout=timeout,
+                           return_when=asyncio.FIRST_COMPLETED)
+        if download_future.done():
+            return
+        if task.done():
+            await task
+            return
+        raise asyncio.TimeoutError("DOWNLOAD_START_TIMEOUT")
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
 async def one_permitted_download_test(context, item, destination: Path, results_dir: Path):
     """Test one user's authorized PDF download with the actual Scribd modal DOM.
 
@@ -227,112 +244,131 @@ async def one_permitted_download_test(context, item, destination: Path, results_
     def on_download(download):
         if not download_future.done():
             download_future.set_result(download)
+            result["steps"].append("browser_download_started")
+            print(f"DOWNLOAD_STARTED doc={item['document_id']} | Chrome 다운로드 시작, 완료까지 대기", flush=True)
 
     page.on("download", on_download)
     try:
-        try:
-            await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-            result["steps"].append("full_user_url_opened")
-        except Exception as exc:
-            # A download may cause page navigation to abort.
-            result["navigation_note"] = (type(exc).__name__ + ": " + str(exc))[:180]
-        result["final_url"] = page.url
-
-        modal_anchor = page.locator(
-            '[role="dialog"][data-e2e="modal"] a[data-e2e="modal-download-button"]'
-        )
-        payment_button = page.get_by_role("button", name=re.compile(r"^Continue anyway$", re.I))
-
-        async def is_visible(locator):
+        modal_anchor = payment_button = is_visible = None
+        async def prepare():
+            nonlocal modal_anchor, payment_button, is_visible
             try:
-                return bool(await locator.count() and await locator.first.is_visible(timeout=600))
-            except Exception:
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+                result["steps"].append("full_user_url_opened")
+            except Exception as exc:
+                # A download may cause page navigation to abort.
+                result["navigation_note"] = (type(exc).__name__ + ": " + str(exc))[:180]
+            result["final_url"] = page.url
+
+            modal_anchor = page.locator(
+                '[role="dialog"][data-e2e="modal"] a[data-e2e="modal-download-button"]'
+            )
+            payment_button = page.get_by_role("button", name=re.compile(r"^Continue anyway$", re.I))
+
+            async def is_visible(locator):
+                try:
+                    return bool(await locator.count() and await locator.first.is_visible(timeout=600))
+                except Exception:
+                    return False
+
+            async def click_continue():
+                if await is_visible(payment_button):
+                    await payment_button.first.click(timeout=20_000)
+                    result["continue_anyway_clicked"] = True
+                    result["steps"].append("payment_continue_anyway_clicked")
+                    return True
                 return False
 
-        async def click_continue():
-            if await is_visible(payment_button):
-                await payment_button.first.click(timeout=20_000)
-                result["continue_anyway_clicked"] = True
-                result["steps"].append("payment_continue_anyway_clicked")
+            async def click_pdf_modal_anchor():
+                if not await is_visible(modal_anchor):
+                    return False
+                # User-provided HTML shows role=combobox "PDF (4.96 MB)" and
+                # a final clickable <a> rather than a <button>.
+                modal = page.locator('[role="dialog"][data-e2e="modal"]').filter(
+                    has=page.locator('a[data-e2e="modal-download-button"]')
+                ).first
+                selector = modal.get_by_role("combobox")
+                selected_format = ""
+                if await selector.count():
+                    selected_format = (await selector.first.inner_text(timeout=2500)).strip()
+                result["selected_format"] = selected_format
+                if not re.search(r"^PDF\b", selected_format, re.I):
+                    result["status"] = "modal_format_not_pdf"
+                    result["steps"].append("download_modal_format_not_pdf")
+                    return False
+                result["pdf_format_verified"] = True
+                result["steps"].append("download_modal_pdf_verified")
+                await modal_anchor.first.click(timeout=20_000)
+                result["final_download_anchor_clicked"] = True
+                result["steps"].append("modal_download_anchor_clicked")
                 return True
-            return False
 
-        async def click_pdf_modal_anchor():
-            if not await is_visible(modal_anchor):
-                return False
-            # User-provided HTML shows role=combobox "PDF (4.96 MB)" and
-            # a final clickable <a> rather than a <button>.
-            modal = page.locator('[role="dialog"][data-e2e="modal"]').filter(
-                has=page.locator('a[data-e2e="modal-download-button"]')
-            ).first
-            selector = modal.get_by_role("combobox")
-            selected_format = ""
-            if await selector.count():
-                selected_format = (await selector.first.inner_text(timeout=2500)).strip()
-            result["selected_format"] = selected_format
-            if not re.search(r"^PDF\b", selected_format, re.I):
-                result["status"] = "modal_format_not_pdf"
-                result["steps"].append("download_modal_format_not_pdf")
-                return False
-            result["pdf_format_verified"] = True
-            result["steps"].append("download_modal_pdf_verified")
-            await modal_anchor.first.click(timeout=20_000)
-            result["final_download_anchor_clicked"] = True
-            result["steps"].append("modal_download_anchor_clicked")
-            return True
-
-        # Direct URL is used first, as requested; only the actual site UI
-        # can start the browser download if navigation did not.
-        initial_download_attempted = False
-        modal_clicks = 0
-        for _ in range(48):
-            if download_future.done():
-                break
-            # Membership hold may appear before OR after the download dialog.
-            if await click_continue():
-                await page.wait_for_timeout(300)
-                continue
-            if await is_visible(modal_anchor):
-                if result.get("status") == "modal_format_not_pdf":
+            # Direct URL is used first, as requested; only the actual site UI
+            # can start the browser download if navigation did not.
+            initial_download_attempted = False
+            modal_clicks = 0
+            for _ in range(48):
+                if download_future.done():
                     break
-                if modal_clicks < 2:
-                    did_click = await click_pdf_modal_anchor()
-                    if did_click:
-                        modal_clicks += 1
-                else:
-                    result["steps"].append("download_modal_reappeared_twice_no_retry")
-                    break
-                await page.wait_for_timeout(450)
-                continue
-            if not initial_download_attempted:
-                # When the supplied /document/ID/slug URL only loads a detail
-                # page, the site's actual Download control is necessary to
-                # open the modal. Avoid treating the URL as a direct file link.
-                detail_button = page.get_by_role(
-                    "button", name=re.compile(r"^Download$", re.I)
-                )
-                detail_link = page.get_by_role(
-                    "link", name=re.compile(r"^Download$", re.I)
-                )
-                control = detail_button if await is_visible(detail_button) else detail_link
-                if await is_visible(control):
-                    await control.first.click(timeout=20_000)
-                    initial_download_attempted = True
-                    result["initial_download_clicked"] = True
-                    result["steps"].append("detail_download_opens_modal")
-                    await page.wait_for_timeout(350)
+                # Membership hold may appear before OR after the download dialog.
+                if await click_continue():
+                    await page.wait_for_timeout(300)
                     continue
-            await page.wait_for_timeout(400)
+                if await is_visible(modal_anchor):
+                    if result.get("status") == "modal_format_not_pdf":
+                        break
+                    if modal_clicks < 2:
+                        did_click = await click_pdf_modal_anchor()
+                        if did_click:
+                            modal_clicks += 1
+                    else:
+                        result["steps"].append("download_modal_reappeared_twice_no_retry")
+                        break
+                    await page.wait_for_timeout(450)
+                    continue
+                if not initial_download_attempted:
+                    # When the supplied /document/ID/slug URL only loads a detail
+                    # page, the site's actual Download control is necessary to
+                    # open the modal. Avoid treating the URL as a direct file link.
+                    detail_button = page.get_by_role(
+                        "button", name=re.compile(r"^Download$", re.I)
+                    )
+                    detail_link = page.get_by_role(
+                        "link", name=re.compile(r"^Download$", re.I)
+                    )
+                    control = detail_button if await is_visible(detail_button) else detail_link
+                    if await is_visible(control):
+                        await control.first.click(timeout=20_000)
+                        initial_download_attempted = True
+                        result["initial_download_clicked"] = True
+                        result["steps"].append("detail_download_opens_modal")
+                        await page.wait_for_timeout(350)
+                        continue
+                await page.wait_for_timeout(400)
 
-        if not download_future.done() and result.get("status") != "modal_format_not_pdf":
-            try:
-                await asyncio.wait_for(asyncio.shield(download_future), timeout=10)
-            except asyncio.TimeoutError:
-                pass
+            if not download_future.done() and result.get("status") != "modal_format_not_pdf":
+                try:
+                    await asyncio.wait_for(asyncio.shield(download_future), timeout=10)
+                except asyncio.TimeoutError:
+                    pass
+
+        await wait_for_download_start(prepare(), download_future)
 
         if download_future.done():
             download = download_future.result()
-            failure = await download.failure()
+            # failure() waits for Chrome to finish or report a terminal error.
+            # Neither this wait nor save_as has a fixed elapsed-time deadline.
+            failure_task = asyncio.create_task(download.failure())
+            try:
+                while not failure_task.done():
+                    await asyncio.wait((failure_task,), timeout=30)
+                    if not failure_task.done():
+                        print(f"DOWNLOAD_WAITING doc={item['document_id']} | Chrome 완료 신호 대기 중", flush=True)
+                failure = await failure_task
+            finally:
+                if not failure_task.done():
+                    failure_task.cancel()
+                    await asyncio.gather(failure_task, return_exceptions=True)
             if failure:
                 result["status"] = "browser_download_failed"
                 result["download_failure"] = str(failure)[:250]
@@ -364,6 +400,9 @@ async def one_permitted_download_test(context, item, destination: Path, results_
                 )
             except Exception:
                 pass
+    except asyncio.TimeoutError as exc:
+        result["status"] = "download_start_timeout" if not download_future.done() else "download_test_exception"
+        result["error"] = str(exc)[:300]
     except Exception as exc:
         result["status"] = "download_test_exception"
         result["error"] = (type(exc).__name__ + ": " + str(exc))[:300]
@@ -375,7 +414,7 @@ async def one_permitted_download_test(context, item, destination: Path, results_
 async def one(ctx,r):
     diagnostics=work/"diagnostics"/r["document_id"]
     diagnostics.mkdir(parents=True,exist_ok=True)
-    return await asyncio.wait_for(one_permitted_download_test(ctx,r,dest,diagnostics),timeout=145)
+    return await one_permitted_download_test(ctx,r,dest,diagnostics)
 def existing_pdf_ids(folder, valid_ids):
     # Accept the original PC filename or the nearest document-ID folder.
     # Only count actual PDF content, not temporary files or result logs.
