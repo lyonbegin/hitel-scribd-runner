@@ -41,10 +41,6 @@ jobs:
           profile.mkdir(mode=0o700,exist_ok=True)
           chrome=Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
           assert chrome.is_file()
-          with socket.socket() as s:
-              s.settimeout(1)
-              if s.connect_ex(("127.0.0.1",port))==0:
-                  raise RuntimeError("KYObO_PORT_ALREADY_IN_USE")
           ua="CatalogStructureResearch/1.0"
           policy=RobotFileParser()
           with urlopen(Request(origin+"/robots.txt",headers={"User-Agent":ua}),timeout=15) as rr:
@@ -52,7 +48,16 @@ jobs:
               policy.parse(rr.read().decode("utf-8",errors="replace").splitlines())
           url=seed+"?"+urlencode({"page":n,"sort":"sel"})
           if not policy.can_fetch(ua,url):raise RuntimeError("CATEGORY_POLICY_DENIED")
-          child=subprocess.Popen([str(chrome),"--remote-debugging-address=127.0.0.1","--remote-debugging-port="+str(port),"--user-data-dir="+str(profile),"--no-first-run","--no-default-browser-check","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          def cdp_ready():
+              try:
+                  with urlopen("http://127.0.0.1:9888/json/version",timeout=2) as r:
+                      return bool(json.load(r).get("webSocketDebuggerUrl"))
+              except (OSError,ValueError): return False
+          if not cdp_ready():
+              subprocess.run(["/usr/bin/open","-na","Google Chrome","--args","--remote-debugging-address=127.0.0.1","--remote-debugging-port="+str(port),"--user-data-dir="+str(profile),"--no-first-run","--no-default-browser-check","about:blank"],check=True)
+              print("[KYOBO_CHROME_LAUNCHED]",flush=True)
+          else:
+              print("[KYOBO_CHROME_REUSE]",flush=True)
           try:
               for _ in range(30):
                   try:
@@ -60,10 +65,15 @@ jobs:
                           if r.status==200:break
                   except OSError:time.sleep(0.5)
               else:raise RuntimeError("CDP_NOT_READY")
+              pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
+              if not any("--user-data-dir="+str(profile) in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids):
+                  raise RuntimeError("KYOBO_PORT_PROFILE_MISMATCH")
               print("KYObO_MAC_CDP_READY",flush=True)
               with sync_playwright() as pw:
                   browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
-                  page=browser.contexts[0].new_page()
+                  ctx=browser.contexts[0]
+                  page=next((p for p in ctx.pages if urlsplit(p.url).hostname==host or p.url=="about:blank"),None) or ctx.new_page()
+                  page.bring_to_front()
                   matches=[];denied=[]
                   def watch(resp):
                       p=urlsplit(resp.url)
@@ -113,10 +123,14 @@ jobs:
                   tmp.write_text(text,encoding="utf-8");tmp.replace(file)
                   print("KYObO_RESULT "+text,flush=True)
                   print("KYObO_SAVED_ROWS",len(rows),flush=True)
-                  page.close()
+                  page.bring_to_front()
+                  session=ctx.new_cdp_session(page)
+                  window=session.send("Browser.getWindowForTarget")
+                  bounds=window.get("bounds",{})
+                  if bounds.get("windowState")=="minimized":
+                      session.send("Browser.setWindowBounds",{"windowId":window["windowId"],"bounds":{"windowState":"normal"}})
+                  print("[KYOBO_WINDOW] state="+str(session.send("Browser.getWindowBounds",{"windowId":window["windowId"]})["bounds"].get("windowState"))+" document_visibility="+page.evaluate("document.visibilityState"),flush=True)
+                  print("[KYOBO_CHROME_KEEP_OPEN]",flush=True)
           finally:
-              if child.poll() is None:
-                  child.terminate()
-                  try:child.wait(timeout=15)
-                  except subprocess.TimeoutExpired:print("KYObO_CHROME_EXIT_PENDING",flush=True)
+              print("[KYOBO_CDP_AFTER_JOB]",cdp_ready(),flush=True)
           PYTHON
