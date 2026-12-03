@@ -10,7 +10,7 @@ from pypdf import PdfReader
 class LocalTests(unittest.TestCase):
     def test_filename_and_removed_paths(self):
         self.assertEqual(v.output_filename({'document_id':'1063051895','original_url':'https://www.scribd.com/document/1063051895/answer-2015-m1-mat-01-01-v03'}),'1063051895_1063051895-answer-2015-m1-mat-01-01-v03.pdf')
-        source=Path(v.__file__).read_text()
+        source=Path(v.__file__).read_text(encoding='utf-8')
         for removed in ['scrollIntoView','requestAnimationFrame','expose_binding','__hitelImages','response.body()','page.images','to_thread']:
             self.assertNotIn(removed,source)
         ps=(ROOT/'ops/HITEL-Scribd-Start.ps1').read_text(encoding='utf-8-sig')
@@ -112,7 +112,7 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
             pdf=PdfReader(str(self.dest/f'{doc}_{doc}-sample.pdf'))
             self.assertEqual(len(pdf.pages),3)
             self.assertEqual([p.images[0].image.convert('RGB').getpixel((0,0)) for p in pdf.pages],[(255,0,0),(0,128,0),(0,0,255)])
-        events=[json.loads(l) for l in (self.root/'work/viewer-events.jsonl').read_text().splitlines()]
+        events=[json.loads(l) for l in (self.root/'work/viewer-events.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertTrue(all({'utc','pid','run_id','stage','source_sha256'}<=set(e) for e in events))
         self.assertTrue(any(e['stage']=='IMAGE_RETRY' for e in events))
     async def test_missing_page_resume_without_rerequesting_saved_images(self):

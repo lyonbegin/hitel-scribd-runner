@@ -236,7 +236,7 @@ class TabPool:
         # has not navigated them to another document/site.
         old=[]
         if self.registry.exists():
-            try:old=json.loads(self.registry.read_text()).get('tabs',[])
+            try:old=json.loads(self.registry.read_text(encoding='utf-8')).get('tabs',[])
             except (ValueError,OSError):pass
         old_by_id={r['target_id']:r.get('document_id','') for r in old}
         for page in list(self.context.pages):
