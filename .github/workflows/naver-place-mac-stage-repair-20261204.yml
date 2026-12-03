@@ -1,0 +1,70 @@
+name: HITEL Naver Place Mac isolated follow-up
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-stage-repair-20261204.yml]
+permissions: {}
+jobs:
+  stage:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 6
+    steps:
+      - name: Prepare official runner separately
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUNNER="$HOME/actions-runner-naverplace"
+          if [[ -f "$RUNNER/config.sh" && -x "$RUNNER/bin/Runner.Listener" ]]; then echo '[PLACE_RUNNER_FILES_ALREADY_PRESENT]'; exit 0; fi
+          if [[ -f "$RUNNER/.runner" ]]; then echo '[EXISTING_REGISTRATION_PRESERVED]'; exit 2; fi
+          case "$(uname -m)" in x86_64) ARCH=x64;; arm64) ARCH=arm64;; *) exit 2;; esac
+          VERSION=2.338.2
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          curl -fsSL --retry 2 --max-time 120 "https://github.com/actions/runner/releases/download/v$VERSION/actions-runner-osx-$ARCH-$VERSION.tar.gz" -o "$TMP/runner.tar.gz"
+          mkdir "$TMP/extract"
+          tar -xzf "$TMP/runner.tar.gz" -C "$TMP/extract"
+          test -f "$TMP/extract/config.sh"
+          test -x "$TMP/extract/bin/Runner.Listener"
+          cp -Rn "$TMP/extract/." "$RUNNER/"
+          test -f "$RUNNER/config.sh"
+          test -x "$RUNNER/bin/Runner.Listener"
+          echo '[PLACE_RUNNER_FILES_READY] registration_pending=true'
+      - name: Initialize only dedicated 9555 browser and verify navigation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$HOME/HITEL-NaverPlace-mac"
+          if ! lsof -nP -iTCP:9555 -sTCP:LISTEN >/dev/null 2>&1; then
+            open -na "Google Chrome" --args --remote-debugging-port=9555 --remote-debugging-address=127.0.0.1 --user-data-dir="$BASE/chrome-profile" --no-first-run --no-default-browser-check "https://map.naver.com/p/"
+            sleep 5
+          fi
+          "$BASE/.venv/bin/python" - <<'PY'
+          import os,subprocess,json,time
+          from urllib.request import Request,build_opener,ProxyHandler
+          from urllib.parse import quote,urlsplit
+          base=os.path.expanduser('~/HITEL-NaverPlace-mac/chrome-profile')
+          procs=subprocess.check_output(['ps','-axo','command='],text=True)
+          if not any('--remote-debugging-port=9555' in x and '--user-data-dir='+base in x for x in procs.splitlines()):
+              raise SystemExit('DEDICATED_PROFILE_NOT_CONFIRMED')
+          print('[DEDICATED_PROFILE_CONFIRMED]',flush=True)
+          op=build_opener(ProxyHandler({}))
+          def get(path,method='GET'):
+              with op.open(Request('http://127.0.0.1:9555'+path,method=method),timeout=10) as r: return json.load(r)
+          pages=[x for x in get('/json/list') if x.get('type')=='page']
+          print('[BEFORE_TARGETS]',len(pages),flush=True)
+          if not pages:
+              get('/json/new?'+quote('https://map.naver.com/p/',safe=''), 'PUT')
+              print('[PLACE_TAB_CREATED]',flush=True)
+          for _ in range(20):
+              pages=[x for x in get('/json/list') if x.get('type')=='page']
+              if len(pages)==1 and urlsplit(pages[0].get('url','')).hostname=='map.naver.com':
+                  print('[PLACE_MAP_TARGET_READY]',flush=True);break
+              time.sleep(1)
+          else: raise SystemExit('MAP_TARGET_NOT_READY')
+          PY
+          "$BASE/.venv/bin/python" "$BASE/probe_9555.py"
+          for port in 9666 9777; do
+            if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then echo "[UNCHANGED_PORT] $port listening"; else echo "[UNCHANGED_PORT] $port not-listening"; fi
+          done
