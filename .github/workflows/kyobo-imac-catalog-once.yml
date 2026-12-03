@@ -30,8 +30,8 @@ jobs:
           from playwright.sync_api import sync_playwright
           host="store.kyobobook.co.kr"
           origin="https://"+host
-          # Next pending job from coordinator artifact 15748583873, run 47150391321.
-          task=json.loads('{"kind":"kyobo","task_id":"kyobo-cf3224f4cf9bd13d08f4022654630230f258ec0c0ceb969a5f506feca40f297d","category_url":"https://store.kyobobook.co.kr/category/domestic/2611/all","page":1,"sort":"sel"}')
+          # Next pending job from coordinator artifact 15752528424, run 47161083127.
+          task=json.loads('{"kind":"kyobo","task_id":"kyobo-7b038c768bcbf1a675a51b1ddfe79dd2697634ef188b22b57a773efda4041f63","category_url":"https://store.kyobobook.co.kr/category/domestic/2613/all","page":1,"sort":"sel"}')
           seed=task["category_url"]
           n=task["page"]
           assert task["sort"]=="sel" and task["task_id"]=="kyobo-"+hashlib.sha256((seed+"|"+str(n)).encode()).hexdigest()
