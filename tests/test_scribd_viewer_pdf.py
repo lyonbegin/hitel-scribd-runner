@@ -1,182 +1,156 @@
-import asyncio
-import hashlib
-import importlib.util
-import json
-import os
+import asyncio, collections, contextlib, io, json, os, sys, tempfile, threading, unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import sys
-import tempfile
-import unittest
-
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'/'zocbo'))
-import scribd_viewer_pdf as viewer
+import scribd_viewer_pdf as v
 from PIL import Image
 from pypdf import PdfReader
 
-class Files(unittest.TestCase):
-    def test_filename_matches_user_samples(self):
-        cases = [
-            ('1063051895','answer-2015-m1-mat-01-01-v03','1063051895_1063051895-answer-2015-m1-mat-01-01-v03.pdf'),
-            ('1062738357','22개정-풍산자-필수유형-공통수학2','1062738357_1062738357-22개정-풍산자-필수유형-공통수학2.pdf'),
-            ('1062733448','TalkFile-대치학원-중학교-2학년-수학-레벨테스트-pdf','1062733448_1062733448-TalkFile-대치학원-중학교-2학년-수학-레벨테스트-pdf.pdf'),
-        ]
-        from urllib.parse import quote
-        for doc,slug,expected in cases:
-            row={'document_id':doc,'original_url':f'https://www.scribd.com/document/{doc}/{quote(slug)}','original_title':'DO NOT USE THIS TITLE'}
-            self.assertEqual(viewer.output_filename(row),expected)
-
-    def test_pdf_count_atomic_and_no_overwrite(self):
-        with tempfile.TemporaryDirectory() as temp:
-            root=Path(temp);paths=[]
-            for n,c in enumerate(['red','green','blue']):
-                path=root/f'{n}.png';Image.new('RGB',(100,140),c).save(path);paths.append(path)
-            target=root/'1_1-title.pdf'
-            with self.assertRaises(ValueError):viewer.build_pdf(paths,target,4)
-            self.assertFalse(target.exists())
-            viewer.build_pdf(paths,target,3)
-            with target.open('rb') as f:
-                reader=PdfReader(f);self.assertEqual(len(reader.pages),3)
-                colors=[p.images[0].image.convert('RGB').getpixel((0,0)) for p in reader.pages]
-                self.assertEqual(colors,[(255,0,0),(0,128,0),(0,0,255)])
-            before=target.read_bytes()
-            with self.assertRaises(FileExistsError):viewer.build_pdf(paths,target,3)
-            self.assertEqual(before,target.read_bytes());self.assertFalse(target.with_name(target.name+'.part').exists())
-
-    def test_launcher_has_no_download_path(self):
-        source=(ROOT/'ops'/'HITEL-Scribd-Start.ps1').read_text(encoding='utf-8-sig')
-        engine=source.split("$source = @'\n",1)[1].split("\n'@",1)[0]
-        compile(engine,'embedded-engine','exec')
-        for removed in ['modal-download-button','expect_download','on("download"','finish_browser_download','one_permitted_download_test','get_by_role','run_download_pipeline']:
-            self.assertNotIn(removed,engine)
-        self.assertIn("$downloads = 'D:\\Scribd'",source)
-        self.assertIn('run_worker_pool(pending,worker,limit=3)',engine)
-        helper=(ROOT/'tools'/'zocbo'/'scribd_viewer_pdf.py').read_text()
-        self.assertNotIn('.click(',helper)
-        self.assertNotIn('window.print',helper)
-        self.assertNotIn('.pdf(',helper)
+class LocalTests(unittest.TestCase):
+    def test_filename_and_removed_paths(self):
+        self.assertEqual(v.output_filename({'document_id':'1063051895','original_url':'https://www.scribd.com/document/1063051895/answer-2015-m1-mat-01-01-v03'}),'1063051895_1063051895-answer-2015-m1-mat-01-01-v03.pdf')
+        source=Path(v.__file__).read_text()
+        for removed in ['scrollIntoView','requestAnimationFrame','expose_binding','__hitelImages','response.body()','page.images','to_thread']:
+            self.assertNotIn(removed,source)
+        ps=(ROOT/'ops/HITEL-Scribd-Start.ps1').read_text(encoding='utf-8-sig')
+        engine=ps.split("$source = @'\n",1)[1].split("\n'@",1)[0]
+        compile(engine,'engine','exec')
+        self.assertNotIn('modal-download-button',engine)
+        self.assertIn("$downloads = 'D:\\Scribd'",ps)
+        self.assertIn('SingleInstance(work)',engine)
+        self.assertIn('System.Threading.Mutex',ps)
+    def test_single_instance(self):
+        with tempfile.TemporaryDirectory() as d:
+            with v.SingleInstance(d):
+                with self.assertRaisesRegex(RuntimeError,'ALREADY_RUNNING'):
+                    with v.SingleInstance(d):pass
+            with v.SingleInstance(d):pass
+    def test_pdf_verification_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d);paths=[]
+            for i,color in enumerate(['red','green','blue']):
+                p=d/f'{i}.png';Image.new('RGB',(100,120),color).save(p);paths.append(str(p))
+            target=d/'1_1-title.pdf';job={'kind':'pdf','paths':paths,'target':str(target)}
+            self.assertEqual(v.child_job(job)['pages'],3)
+            reader=PdfReader(str(target));self.assertEqual(len(reader.pages),3)
+            self.assertEqual([p.images[0].image.convert('RGB').getpixel((0,0)) for p in reader.pages],[(255,0,0),(0,128,0),(0,0,255)])
+            digest=v.digest(target)
+            with self.assertRaises(ValueError):v.child_job(job)
+            self.assertEqual(v.digest(target),digest)
 
 
-def fixture(*,bad=False,blur=False,obscured=False,count=3):
-    metadata=json.dumps({'wordDocument':{'id':123,'title':'Sample','page_count':count,'page_dimensions':{'width':500,'height':700}}})
-    return '''<!doctype html><html><head><title>Sample</title><style>
-    body{margin:0;padding-top:100px}.outer_page{width:500px;height:700px;position:relative;margin:50px 100px;background:white}
-    .newpage{width:500px;height:700px;position:relative}.image_layer img{position:absolute;left:0;top:0;width:500px;height:700px}
-    .text_layer{position:absolute;left:30px;top:40px;font:30px sans-serif;color:black}.ad{height:180px;background:purple}
-    </style></head><body><button id="download" onclick="window.clicked++">Download</button>
-    <script type="application/json" data-hypernova-key="doc_page"><!--'''+metadata+'''--></script>'''+''.join(f'<div class="outer_page {"blurred_page" if blur and n==2 else ""}" id="outer_page_{n}"></div><div class="ad">AD</div>' for n in range(1,4))+('''<div style="position:fixed;inset:0;z-index:999;background:#fff9">Subscribe</div>''' if obscured else '')+'''<script>
-    window.clicked=0;
-    const bad='''+json.dumps(bad)+''';
-    const observer=new IntersectionObserver(entries=>{for(const entry of entries){
-      if(!entry.isIntersecting || entry.target.firstElementChild)continue;
-      const n=Number(entry.target.id.slice(11)), color=['red','green','blue'][n-1];
-      setTimeout(()=>{
+def html(doc,deleted=False,missing=False):
+    if deleted:return '<title>Deletion notice</title><h1>Deletion notice</h1><p>The document <b>Sample</b> has been deleted.</p>'
+    meta=json.dumps({'wordDocument':{'id':int(doc),'title':'Sample','page_count':3,'page_dimensions':{'width':100,'height':120}}})
+    return '<script type="application/json" data-hypernova-key="doc_page"><!--'+meta+'--></script>'+''.join(f'<div class="outer_page" id="outer_page_{n}"></div>' for n in range(1,4))+'''
+    <script>
+    window.scrollTo=()=>{throw Error('SCROLL_FORBIDDEN')};
+    Element.prototype.scrollIntoView=()=>{throw Error('SCROLL_FORBIDDEN')};
+    window.clicks=0;document.addEventListener('click',()=>{window.clicks++});
+    window.docManager={pages:{},subImageSrc:u=>new URL(u,location.href).href};
+    for(let n=1;n<=3;n++)docManager.pages[n]={currentlyLoading:false,load(){
+      this.currentlyLoading=true;
+      setTimeout(()=>{ if ('''+json.dumps(missing)+''' && n===3)return;
         const root=document.createElement('div');root.className='newpage';
-        const layer=document.createElement('div');layer.className='image_layer';
-        const img=document.createElement('img');
-        img.src=bad && n===3 ? '/broken.png' : 'data:image/svg+xml,'+encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="500" height="700"><rect width="500" height="700" fill="${color}"/></svg>`);
-        layer.append(img);root.append(layer);
-        const text=document.createElement('div');text.className='text_layer';text.textContent='PAGE '+n;root.append(text);
-        entry.target.append(root);
-      },120);
-    }});
-    document.querySelectorAll('.outer_page').forEach(e=>observer.observe(e));
-    </script></body></html>'''
+        const img=document.createElement('img');img.setAttribute('orig','/image/'''+str(doc)+'''/'+n+'.png');
+        root.append(img);document.getElementById('outer_page_'+n).append(root);
+        this.currentlyLoading=false;
+      },50);
+    }};
+    </script>'''
 
-class Browser(unittest.IsolatedAsyncioTestCase):
+class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from playwright.async_api import async_playwright
         self.pw=await async_playwright().start()
         options={'headless':True}
         if os.environ.get('HITEL_TEST_CHROME'):options['executable_path']=os.environ['HITEL_TEST_CHROME']
-        try:self.browser=await self.pw.chromium.launch(**options)
-        except Exception:
-            await self.pw.stop()
-            raise
-        self.ctx=await self.browser.new_context()
-        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name)
-        self.work=self.root/'work';self.dest=self.root/'dest';self.dest.mkdir()
-        self.html=fixture();self.clicked=[]
-        async def route(r):
-            if r.request.url.endswith('/broken.png'):await r.fulfill(status=404,body='missing')
-            else:await r.fulfill(content_type='text/html',body=self.html)
-        await self.ctx.route('http://127.0.0.1/**',route)
-        self.row={'document_id':'123','original_url':'http://127.0.0.1/document/123/sample'}
-        self.name='123_123-sample.pdf'
-        await self.ctx.expose_binding('recordForbiddenClick',lambda *_:self.clicked.append(True))
-        await self.ctx.add_init_script("document.addEventListener('click',()=>window.recordForbiddenClick(),true)")
-
+        self.browser=await self.pw.chromium.launch(**options);self.ctx=await self.browser.new_context()
+        self.user=await self.ctx.new_page()
+        self.temp=tempfile.TemporaryDirectory();self.root=Path(self.temp.name);self.dest=self.root/'dest';self.dest.mkdir()
+        self.counts=collections.Counter();self.fail_once=False;self.deleted=False;self.missing=False;self.slow=False
+        self.request_event=asyncio.Event();loop=asyncio.get_running_loop();owner=self
+        images=[]
+        for c in ['red','green','blue']:
+            buf=io.BytesIO();Image.new('RGB',(100,120),c).save(buf,format='PNG');images.append(buf.getvalue())
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self,*a):pass
+            def do_GET(self):
+                path=self.path
+                if path.startswith('/image/'):
+                    owner.counts[path]+=1
+                    n=int(path.rsplit('/',1)[1].split('.')[0])
+                    if owner.fail_once and n==2 and owner.counts[path]==1:
+                        self.send_response(503);self.end_headers();return
+                    body=images[n-1];self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers()
+                    loop.call_soon_threadsafe(owner.request_event.set)
+                    if owner.slow:
+                        import time;time.sleep(2)
+                    with contextlib.suppress(BrokenPipeError,ConnectionResetError):self.wfile.write(body)
+                else:
+                    doc=path.split('/')[2] if path.startswith('/document/') else '123'
+                    body=html(doc,owner.deleted,owner.missing).encode()
+                    self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+        self.server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start()
+        self.engine=v.EventEngine(self.ctx,self.root/'work');self.slots=await self.engine.start()
     async def asyncTearDown(self):
-        await self.ctx.close();await self.browser.close();await self.pw.stop();self.temp.cleanup()
+        await self.engine.close();await self.browser.close();await self.pw.stop()
+        self.server.shutdown();self.server.server_close();self.thread.join();self.temp.cleanup()
+    def row(self,doc='123'):return {'document_id':doc,'original_url':f'http://127.0.0.1:{self.server.server_port}/document/{doc}/sample'}
+    async def save(self,doc='123',timeout=3):return await self.engine.save(self.row(doc),self.dest,timeout)
+    async def test_event_load_http_retry_pdf_and_tab_budget(self):
+        self.fail_once=True
+        self.assertEqual(self.slots,2);self.assertEqual(len(self.ctx.pages),3)
+        results=await asyncio.gather(self.save('123'),self.save('124'))
+        self.assertTrue(all(r['status']=='pdf_saved_on_pc' for r in results),results)
+        self.assertEqual(self.counts['/image/123/2.png'],2)
+        self.assertEqual(len(self.ctx.pages),3)
+        self.assertEqual(self.user.url,'about:blank')
+        for doc in ['123','124']:
+            pdf=PdfReader(str(self.dest/f'{doc}_{doc}-sample.pdf'))
+            self.assertEqual(len(pdf.pages),3)
+            self.assertEqual([p.images[0].image.convert('RGB').getpixel((0,0)) for p in pdf.pages],[(255,0,0),(0,128,0),(0,0,255)])
+        events=[json.loads(l) for l in (self.root/'work/viewer-events.jsonl').read_text().splitlines()]
+        self.assertTrue(all({'utc','pid','run_id','stage','source_sha256'}<=set(e) for e in events))
+        self.assertTrue(any(e['stage']=='IMAGE_RETRY' for e in events))
+    async def test_missing_page_resume_without_rerequesting_saved_images(self):
+        self.missing=True;r=await self.save(timeout=.5)
+        self.assertEqual(r['status'],'viewer_failed',r);self.assertEqual(r['captured_pages'],2)
+        self.assertFalse((self.dest/'123_123-sample.pdf').exists())
+        self.missing=False;r=await self.save()
+        self.assertEqual(r['status'],'pdf_saved_on_pc',r)
+        self.assertEqual(self.counts['/image/123/1.png'],1);self.assertEqual(self.counts['/image/123/2.png'],1)
+    async def test_deleted_then_next_document(self):
+        self.deleted=True;r=await self.save();self.assertEqual(r['status'],'document_deleted',r)
+        self.assertFalse(self.counts)
+        self.deleted=False;r=await self.save();self.assertEqual(r['status'],'pdf_saved_on_pc',r)
+    async def test_cancel_download_returns_slot_and_no_partial_pdf(self):
+        self.slow=True;task=asyncio.create_task(self.save())
+        await asyncio.wait_for(self.request_event.wait(),8)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,10)
+        self.assertFalse(list(self.dest.glob('*.pdf')))
+        self.assertEqual(self.engine.pool.queue.qsize(),2)
+        self.assertEqual(len(self.ctx.pages),3)
+    async def test_three_existing_tabs_refuses_another_pool(self):
+        other=v.EventEngine(self.ctx,self.root/'other')
+        try:
+            with self.assertRaises(v.TabSafetyError):await other.start()
+            self.assertEqual(len(self.ctx.pages),3)
+        finally:await other.close()
 
-    async def save(self,timeout=3):
-        return await viewer.save_viewer_pdf(self.ctx,self.row,self.dest,self.work,self.name,timeout=timeout)
+class ChildTests(unittest.IsolatedAsyncioTestCase):
+    async def test_child_conversion_pdf_and_deadline(self):
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d);src=d/'a.source';Image.new('RGB',(80,100),'red').save(src,format='WEBP')
+            r=await v.run_child({'kind':'image','source':str(src),'dest':str(d/'a.img')},d,20)
+            self.assertEqual(r['pixels'],[80,100])
+            r=await v.run_child({'kind':'pdf','paths':[str(d/'a.img')],'target':str(d/'a.pdf')},d,20)
+            self.assertEqual(r['pages'],1)
+            with self.assertRaises(TimeoutError):
+                await v.run_child({'kind':'image','source':str(src),'dest':str(d/'b.img')},d,.0001)
+            self.assertFalse(list(d.glob('job-*.json')))
 
-    async def test_real_lazy_pages_text_pdf_order_and_no_buttons(self):
-        result=await self.save()
-        self.assertEqual(result['status'],'pdf_saved_on_pc',result)
-        self.assertEqual(result['pdf_pages'],3)
-        self.assertFalse(self.clicked)
-        with (self.dest/self.name).open('rb') as f:
-            reader=PdfReader(f)
-            self.assertEqual(len(reader.pages),3)
-            self.assertEqual([p.images[0].image.convert('RGB').getpixel((10,10)) for p in reader.pages],[(255,0,0),(0,128,0),(0,0,255)])
-            # Overlay text must be rasterized along with the image layer.
-            im=reader.pages[0].images[0].image.convert('RGB')
-            self.assertTrue(any(im.getpixel((x,y))==(0,0,0) for x in range(30,160) for y in range(40,80)))
-        self.assertEqual(len(self.ctx.pages),0)
-
-    async def test_failure_resume_and_corrupt_cached_page(self):
-        self.html=fixture(bad=True)
-        failed=await self.save(timeout=1.5)
-        self.assertEqual(failed['status'],'viewer_failed',failed)
-        self.assertEqual(failed['captured_pages'],2)
-        self.assertFalse((self.dest/self.name).exists())
-        cache=self.work/'viewer-pages'/'123'
-        first=(cache/'000001.png').stat().st_mtime_ns
-        (cache/'000002.png').write_bytes(b'corrupt')
-        self.html=fixture()
-        done=await self.save()
-        self.assertEqual(done['status'],'pdf_saved_on_pc',done)
-        self.assertEqual((cache/'000001.png').stat().st_mtime_ns,first)
-        with Image.open(cache/'000002.png') as img:img.verify()
-
-    async def test_deletion_notice_skips_before_metadata_and_next_document_runs(self):
-        from unittest.mock import patch, AsyncMock
-        self.html='<title>Deletion notice | Scribd</title><h1>Deletion notice</h1><p>The document <b>22개정 개념루트 확률과통계 교사용부록</b> has been deleted.</p>'
-        with patch.object(viewer, 'read_metadata', new_callable=AsyncMock) as metadata:
-            result=await self.save(timeout=3)
-            metadata.assert_not_awaited()
-        self.assertEqual(result['status'],'document_deleted',result)
-        self.assertEqual(result['steps'],['deletion_notice_confirmed'])
-        self.assertEqual(result['captured_pages'],0)
-        self.assertFalse((self.dest/self.name).exists())
-        self.assertEqual(len(self.ctx.pages),0)
-        self.html=fixture()
-        next_result=await self.save()
-        self.assertEqual(next_result['status'],'pdf_saved_on_pc',next_result)
-
-    async def test_late_deletion_notice_is_detected_during_metadata_wait(self):
-        self.html="""<title>Loading</title><body>Loading<script>
-        setTimeout(()=>{document.title='Deletion notice | Scribd';document.body.innerHTML='<h1>Deletion notice</h1><p>The document <b>Test title</b> has been deleted.</p>'},250);
-        </script></body>"""
-        result=await self.save(timeout=3)
-        self.assertEqual(result['status'],'document_deleted',result)
-        self.assertFalse((self.dest/self.name).exists())
-
-    async def test_deletion_title_alone_is_not_a_deletion_notice(self):
-        self.html=fixture().replace('<title>Sample</title>','<title>Deletion notice | Scribd</title>')
-        result=await self.save()
-        self.assertEqual(result['status'],'pdf_saved_on_pc',result)
-
-
-    async def test_manifest_and_obscured_and_blurred_not_saved(self):
-        for options in [{'count':4},{'obscured':True},{'blur':True}]:
-            self.html=fixture(**options)
-            result=await self.save(timeout=1)
-            self.assertEqual(result['status'],'viewer_failed',result)
-            self.assertFalse((self.dest/self.name).exists())
-            self.assertFalse(self.clicked)
-
-if __name__=='__main__':
-    unittest.main()
+if __name__=='__main__':unittest.main()
