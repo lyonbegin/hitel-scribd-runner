@@ -88,14 +88,14 @@ jobs:
               assert sorted(started)==sorted(finished)==list(range(1,24))
               assert active==0 and peak==10
           asyncio.run(test_pool())
-          assert "await run_download_pipeline(pending,start,report,limit=10,max_inflight=20" in engine
+          assert "await run_download_pipeline(pending,start,report,limit=3,max_inflight=6" in engine
           print("WORKER_POOL_TEST_OK IMMEDIATE_REFILL MAX_10 NO_DUPLICATE")
           original=pathlib.Path("tools/zocbo/scribd_pc_cdp_attach.py").read_text(encoding="utf-8")
           original=original[original.index("async def one_permitted_download_test("):original.index("async def main_async(")].rstrip()
-          # Site navigation and download-control logic must remain unchanged.
+          # Page navigation, selectors, and click functions remain unchanged.
           import textwrap
           start=original.index("        try:\n            await page.goto(target_url")
-          end=original.index("\n        if download_future.done():\n            download = download_future.result()",start)
+          end=original.index("        for _ in range(48):",start)
           assert textwrap.indent(original[start:end],"    ") in engine
           names={"wait_for_download_start","one_permitted_download_test","finish_browser_download","one","run_worker_pool","run_download_pipeline"}
           funcs=[n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name in names]
@@ -145,6 +145,32 @@ jobs:
                   result=await completion
                   assert result["status"]=="pdf_saved_on_pc" and ctx.page.closed
                   assert (root/"123_sample.pdf").read_bytes()==b"%PDF-1.7"
+                  class Locator:
+                      def __init__(self,page,detail=False): self.page=page;self.detail=detail;self.first=self
+                      async def count(self): return int(self.detail and self.page.ticks>=55)
+                      async def is_visible(self,**kwargs): return bool(await self.count())
+                      async def click(self,**kwargs): self.page.listener(Download())
+                  class LatePage(Page):
+                      ticks=0
+                      async def goto(self,*a,**kw): pass
+                      def locator(self,*a,**kw): return Locator(self)
+                      def get_by_role(self,*a,**kw): return Locator(self,kw.get("name").pattern=="^Download$")
+                      async def wait_for_timeout(self,ms):
+                          self.ticks+=1
+                          await asyncio.sleep(0)
+                  class LateContext:
+                      async def new_page(self):
+                          self.page=LatePage()
+                          return self.page
+                  async def longer_start(prepare,future):
+                      await start_wait(prepare,future,timeout=.5)
+                  env["wait_for_download_start"]=longer_start
+                  ctx=LateContext()
+                  completion=await env["one"](ctx,{"document_id":"124","original_url":"https://example.test/file"},defer_completion=True)
+                  assert isinstance(completion,asyncio.Task) and ctx.page.ticks>=55
+                  result=await completion
+                  assert result["status"]=="pdf_saved_on_pc" and ctx.page.closed
+                  print("LATE_DOWNLOAD_CONTROL_AFTER_48_POLLS_OK")
           asyncio.run(test_download_lifecycle())
           print("DOWNLOAD_LIFECYCLE_TEST_OK TAB_CLOSED_BEFORE_SLOW_COMPLETION")
           async def test_pipeline():
@@ -158,13 +184,13 @@ jobs:
                   return asyncio.create_task(transfer())
               async def report(row,index,detail,started):
                   reported.append(index)
-              job=asyncio.create_task(env["run_download_pipeline"](list(range(25)),start,report,limit=10,max_inflight=20,on_state=lambda t,d: states.append((t,d))))
+              job=asyncio.create_task(env["run_download_pipeline"](list(range(25)),start,report,limit=3,max_inflight=6,on_state=lambda t,d: states.append((t,d))))
               try:
                   for _ in range(100):
-                      if len(admitted)==20:break
+                      if len(admitted)==6:break
                       await asyncio.sleep(.01)
-                  assert len(admitted)==20 and not reported
-                  assert all(t<=10 and t+d<=20 for t,d in states)
+                  assert len(admitted)==6 and not reported
+                  assert all(t<=3 and t+d<=6 for t,d in states)
               finally:
                   release.set()
                   await job
@@ -172,7 +198,7 @@ jobs:
               assert states[-1]==(0,0)
           asyncio.run(test_pipeline())
           print("PIPELINE_TEST_OK TAB_REFILL_BACKGROUND_COMPLETION_BOUNDED_NO_DUPLICATE")
-          print("DEDUP_TEST_OK CONCURRENCY_10 ORIGINAL_UI_LOGIC_UNCHANGED")
+          print("DEDUP_TEST_OK TAB_LIMIT_3 ORIGINAL_UI_CONTROLS_UNCHANGED")
           probe=ps.split("$probeSource = @'\n",1)[1].split("\n'@",1)[0]
           compile(probe,"embedded-cdp-probe.py","exec")
           (out/"2_Download_Start.ps1").write_bytes(ps.encode("utf-8-sig"))
