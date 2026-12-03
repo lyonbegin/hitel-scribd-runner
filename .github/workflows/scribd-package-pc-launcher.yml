@@ -97,7 +97,7 @@ jobs:
           start=original.index("        try:\n            await page.goto(target_url")
           end=original.index("        for _ in range(48):",start)
           assert textwrap.indent(original[start:end],"    ") in engine
-          names={"wait_for_download_start","one_permitted_download_test","finish_browser_download","one","run_worker_pool","run_download_pipeline"}
+          names={"wait_for_download_start","deletion_notice_visible","one_permitted_download_test","finish_browser_download","one","run_worker_pool","run_download_pipeline"}
           funcs=[n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name in names]
           import time
           env={"asyncio":asyncio,"Path":pathlib.Path,"re":re,"time":time}
@@ -171,6 +171,27 @@ jobs:
                   result=await completion
                   assert result["status"]=="pdf_saved_on_pc" and ctx.page.closed
                   print("LATE_DOWNLOAD_CONTROL_AFTER_48_POLLS_OK")
+                  class NoticeLocator:
+                      first=None
+                      def __init__(self,visible=True):self.visible=visible;self.first=self
+                      async def count(self):return int(self.visible)
+                      async def is_visible(self,**kwargs):return self.visible
+                  class DeletedPage(LatePage):
+                      async def title(self):return "Deletion notice | Scribd"
+                      def get_by_text(self,*a,**kw):return NoticeLocator()
+                      async def wait_for_timeout(self,*a):raise AssertionError("deleted page must not wait")
+                  class DeletedContext:
+                      async def new_page(self):
+                          self.page=DeletedPage()
+                          return self.page
+                  ctx=DeletedContext()
+                  result=await env["one"](ctx,{"document_id":"125","original_url":"https://example.test/deleted"},defer_completion=True)
+                  assert result["status"]=="document_deleted" and ctx.page.closed
+                  assert result["initial_download_clicked"] is False and ctx.page.ticks==0
+                  class TitleOnly(DeletedPage):
+                      def get_by_text(self,*a,**kw):return NoticeLocator(False)
+                  assert not await env["deletion_notice_visible"](TitleOnly())
+                  print("DELETION_NOTICE_IMMEDIATE_SKIP_OK")
           asyncio.run(test_download_lifecycle())
           print("DOWNLOAD_LIFECYCLE_TEST_OK TAB_CLOSED_BEFORE_SLOW_COMPLETION")
           async def test_pipeline():
