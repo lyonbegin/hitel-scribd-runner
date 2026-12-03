@@ -1,0 +1,32 @@
+name: Mac - Land and Place parallel verification
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/mac-land-place-parallel-verify-20261204.yml]
+permissions: {}
+jobs:
+  land:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Verify land runner and port 9777
+        shell: bash
+        run: |
+          echo "[LAND_BEGIN] $(date -u +%FT%TZ) runner=$RUNNER_NAME"
+          curl --noproxy '*' --fail --silent --show-error --max-time 5 http://127.0.0.1:9777/json/version | python3 -c 'import json,sys;print("[LAND_CDP]",json.load(sys.stdin)["Browser"])'
+          for i in $(seq 1 12); do echo "[LAND_HEARTBEAT] $(date -u +%FT%TZ)"; sleep 10; done
+          echo "[LAND_END] $(date -u +%FT%TZ)"
+  place:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Verify place runner and port 9555
+        shell: bash
+        run: |
+          echo "[PLACE_BEGIN] $(date -u +%FT%TZ) runner=$RUNNER_NAME"
+          curl --noproxy '*' --fail --silent --show-error --max-time 5 http://127.0.0.1:9555/json/version | python3 -c 'import json,sys;print("[PLACE_CDP]",json.load(sys.stdin)["Browser"])'
+          for i in $(seq 1 12); do echo "[PLACE_HEARTBEAT] $(date -u +%FT%TZ)"; sleep 10; done
+          echo "[PLACE_END] $(date -u +%FT%TZ)"
