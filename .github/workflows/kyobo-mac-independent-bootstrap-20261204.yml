@@ -1,0 +1,44 @@
+name: Kyobo dedicated Mac runner bootstrap
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-mac-independent-bootstrap-20261204.yml]
+permissions: {}
+jobs:
+  bootstrap:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 10
+    steps:
+      - name: Install only the independent Kyobo runner and environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$HOME/HITEL-Kyobo-mac"
+          runner="$HOME/actions-runner-kyobo"
+          mkdir -p "$app" "$runner"
+          echo "[KYOBO_BOOTSTRAP_BEGIN] arch=$(uname -m)"
+          if [ ! -x "$runner/config.sh" ]; then
+            if [ "$(uname -m)" != x86_64 ]; then echo "[UNSUPPORTED_ARCH] expected verified x64 package"; exit 2; fi
+            tmp=$(mktemp -d)
+            trap 'rm -rf "$tmp"' EXIT
+            archive=actions-runner-osx-x64-2.338.2.tar.gz
+            curl -fSL --retry 2 -o "$tmp/$archive" "https://github.com/actions/runner/releases/download/v2.338.2/$archive"
+            (cd "$tmp" && echo '109fff505a34014a7e8d1acb850c33d404811102f572b8fb9788e2fff013cc49  actions-runner-osx-x64-2.338.2.tar.gz' | shasum -a 256 -c)
+            tar xzf "$tmp/$archive" -C "$runner"
+          fi
+          if [ ! -x "$app/.venv/bin/python" ]; then python3 -m venv "$app/.venv"; fi
+          py="$app/.venv/bin/python"
+          version=$("$HOME/HITEL-NaverLand-mac/.venv/bin/python" -c 'from importlib.metadata import version; print(version("playwright"))')
+          if ! "$py" -c 'import playwright.sync_api' >/dev/null 2>&1; then "$py" -m pip install "playwright==$version"; fi
+          "$py" -c 'from importlib.metadata import version; print("[KYOBO_PLAYWRIGHT]",version("playwright"))'
+          curl -fSL --retry 2 'https://raw.githubusercontent.com/lyonbegin/hitel-scribd-runner/eb9f4ae28bcabfb0a9366560f076320c25d92a7a/kyobo/mac/runner_watchdog.py' -o "$runner/runner_watchdog.py.new"
+          "$py" "$runner/runner_watchdog.py.new" --self-test
+          mv "$runner/runner_watchdog.py.new" "$runner/runner_watchdog.py"
+          test -x "$runner/run.sh"
+          echo "[KYOBO_RUNNER_INSTALLED]"
+          if [ -f "$runner/.runner" ]; then echo "[KYOBO_REGISTRATION_EXISTS]"; else echo "[KYOBO_REGISTRATION_PENDING]"; fi
+          for port in 9555 9666 9777 9888; do
+            if curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$port/json/version" >/dev/null; then echo "[CDP_PORT] $port ready"; else echo "[CDP_PORT] $port not listening"; fi
+          done
+          echo "[KYOBO_BOOTSTRAP_OK]"
