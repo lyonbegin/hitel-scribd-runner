@@ -248,9 +248,9 @@ async def main():
         browser=await p.chromium.connect_over_cdp(cdp,timeout=15000)
         if not browser.contexts:raise RuntimeError("Chrome 로그인 창을 확인하십시오.")
         ctx=browser.contexts[0]
-        ok=0;fail=0
+        ok=0;fail=0;deleted=0
         async def worker(r,index):
-            nonlocal ok,fail
+            nonlocal ok,fail,deleted
             started=time.monotonic()
             print(f"시작 {index}/{len(pending)} | 문서 {r['document_id']}",flush=True)
             try:
@@ -261,12 +261,13 @@ async def main():
                    and detail.get("pdf_signature_valid") is True
                    and detail.get("expected_pages",0)>0
                    and detail.get("pdf_pages")==detail.get("expected_pages"))
-            if saved:ok+=1
+            if detail.get("status")=="document_deleted":deleted+=1
+            elif saved:ok+=1
             else:fail+=1
-            emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
-            print(f"진행 {ok+fail}/{len(pending)} | 저장 {ok} | 미완료 {fail}",flush=True)
+            emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"skipped_deleted_count":deleted,"duration_seconds":round(time.monotonic()-started,2)})
+            print(f"진행 {ok+fail+deleted}/{len(pending)} | 저장 {ok} | 삭제 제외 {deleted} | 미완료 {fail}",flush=True)
         await run_worker_pool(pending,worker,limit=3)
-        print(f"이번 실행 완료: 저장 {ok}건, 미완료 {fail}건.",flush=True)
+        print(f"이번 실행 완료: 저장 {ok}건, 삭제 제외 {deleted}건, 미완료 {fail}건.",flush=True)
 if __name__=="__main__":
     asyncio.run(main())
 '@

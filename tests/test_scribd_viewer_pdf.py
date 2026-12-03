@@ -141,6 +141,35 @@ class Browser(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((cache/'000001.png').stat().st_mtime_ns,first)
         with Image.open(cache/'000002.png') as img:img.verify()
 
+    async def test_deletion_notice_skips_before_metadata_and_next_document_runs(self):
+        from unittest.mock import patch, AsyncMock
+        self.html='<title>Deletion notice | Scribd</title><h1>Deletion notice</h1><p>The document <b>22개정 개념루트 확률과통계 교사용부록</b> has been deleted.</p>'
+        with patch.object(viewer, 'read_metadata', new_callable=AsyncMock) as metadata:
+            result=await self.save(timeout=3)
+            metadata.assert_not_awaited()
+        self.assertEqual(result['status'],'document_deleted',result)
+        self.assertEqual(result['steps'],['deletion_notice_confirmed'])
+        self.assertEqual(result['captured_pages'],0)
+        self.assertFalse((self.dest/self.name).exists())
+        self.assertEqual(len(self.ctx.pages),0)
+        self.html=fixture()
+        next_result=await self.save()
+        self.assertEqual(next_result['status'],'pdf_saved_on_pc',next_result)
+
+    async def test_late_deletion_notice_is_detected_during_metadata_wait(self):
+        self.html="""<title>Loading</title><body>Loading<script>
+        setTimeout(()=>{document.title='Deletion notice | Scribd';document.body.innerHTML='<h1>Deletion notice</h1><p>The document <b>Test title</b> has been deleted.</p>'},250);
+        </script></body>"""
+        result=await self.save(timeout=3)
+        self.assertEqual(result['status'],'document_deleted',result)
+        self.assertFalse((self.dest/self.name).exists())
+
+    async def test_deletion_title_alone_is_not_a_deletion_notice(self):
+        self.html=fixture().replace('<title>Sample</title>','<title>Deletion notice | Scribd</title>')
+        result=await self.save()
+        self.assertEqual(result['status'],'pdf_saved_on_pc',result)
+
+
     async def test_manifest_and_obscured_and_blurred_not_saved(self):
         for options in [{'count':4},{'obscured':True},{'blur':True}]:
             self.html=fixture(**options)

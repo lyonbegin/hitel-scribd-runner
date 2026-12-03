@@ -147,10 +147,36 @@ def build_pdf(paths: list[Path], target: Path, expected: int):
         temp.unlink(missing_ok=True)
 
 
+class DocumentDeleted(Exception):
+    """Terminal page; excluded from rendering failures and success counts."""
+
+
+async def deletion_notice_visible(page):
+    # Restored from the user-specified baseline launcher, unchanged.
+    # Match the actual terminal page, not a document whose title merely
+    # contains the word "deleted". Check again as late content arrives.
+    try:
+        title = (await page.title()).strip()
+        heading = page.get_by_text("Deletion notice", exact=True)
+        message = page.get_by_text(re.compile(r"^The document\s+.+\s+has been deleted\.?$", re.I))
+        heading_visible = bool(await heading.count() and await heading.first.is_visible(timeout=600))
+        message_visible = bool(await message.count() and await message.first.is_visible(timeout=600))
+        title_matches = bool(re.fullmatch(r"Deletion notice(?:\s*\|\s*Scribd)?", title, re.I))
+        return (heading_visible and message_visible) or (title_matches and (heading_visible or message_visible))
+    except Exception:
+        return False
+
+
+async def check_deleted(page):
+    if await deletion_notice_visible(page):
+        raise DocumentDeleted('삭제된 문서입니다.')
+
+
 async def read_metadata(page, document_id, timeout):
     deadline = time.monotonic() + timeout
     last = {}
     while time.monotonic() < deadline:
+        await check_deleted(page)
         last = await page.evaluate(METADATA_JS)
         if last['id'] and last['id'] != document_id:
             raise ValueError('DOCUMENT_ID_MISMATCH')
@@ -163,12 +189,14 @@ async def read_metadata(page, document_id, timeout):
 
 
 async def capture_page(page, number: int, destination: Path, timeout: float):
+    await check_deleted(page)
     outer = page.locator(f'#outer_page_{number}')
     await outer.scroll_into_view_if_needed(timeout=timeout*1000)
     await outer.evaluate("e => e.scrollIntoView({block:'center', inline:'center', behavior:'instant'})")
     deadline = time.monotonic() + timeout
     last, previous, stable = {}, None, 0
     while time.monotonic() < deadline:
+        await check_deleted(page)
         last = await outer.evaluate(PAGE_STATE_JS)
         if last.get('reason') == 'blurred':
             raise ValueError(f'PAGE_BLURRED: {number}')
@@ -214,8 +242,10 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
             await page.goto(item['original_url'], wait_until='domcontentloaded', timeout=30000)
         except Exception:
             # A slow ad/navigation may time out while the document is already present.
+            await check_deleted(page)
             if not await page.locator(PAGE_SELECTOR).count():
                 raise
+        await check_deleted(page)
         parsed = urlparse(page.url)
         if not re.match(r'^/(?:document|read)/' + re.escape(document_id) + r'(?:/|$)', parsed.path):
             raise ValueError('UNEXPECTED_DOCUMENT_REDIRECT')
@@ -248,6 +278,7 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
         atomic_json(checkpoint, state)
         paths = []
         for number in range(1, total+1):
+            await check_deleted(page)
             result['current_page'] = number
             path = cache / f'{number:06d}.png'
             record = state['pages'].get(str(number), {})
@@ -265,6 +296,7 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
                 print(f'PAGE_SAVED doc={document_id} page={number}/{total} bytes={record["bytes"]}', flush=True)
             paths.append(path)
             result['captured_pages'] = number
+        await check_deleted(page)
         if (await page.evaluate(METADATA_JS))['expected'] != total:
             raise ValueError('PAGE_COUNT_CHANGED')
         # All pixels are durable now; PDF assembly does not require the tab.
@@ -279,6 +311,9 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
         state['pdf'] = {'name':output_name, 'pages':total, 'bytes':size}
         atomic_json(checkpoint, state)
         print(f'PDF_SAVED doc={document_id} pages={total} bytes={size} file={output_name}', flush=True)
+    except DocumentDeleted:
+        result.update(status='document_deleted', final_url=page.url, steps=['deletion_notice_confirmed'])
+        print(f'SKIP_DELETED doc={document_id} | 삭제된 문서 - 다음 문서로 이동', flush=True)
     except Exception as exc:
         result.update(status='viewer_failed', error=f'{type(exc).__name__}: {exc}'[:500])
         print(f'VIEWER_FAILED doc={document_id} page={result.get("current_page",0)} error={result["error"]}', flush=True)
