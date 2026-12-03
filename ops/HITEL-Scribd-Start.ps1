@@ -495,7 +495,7 @@ async def run_worker_pool(pending, worker, limit=3):
             await worker(row,index)
     await asyncio.gather(*(slot() for _ in range(min(limit,len(pending)))))
 
-async def run_download_pipeline(pending, start, report, limit=3, max_inflight=6, on_state=None):
+async def run_download_pipeline(pending, start, report, limit=3, max_inflight=20, on_state=None):
     # Bound all admitted jobs (starting or downloading). Transfer completion
     # does not occupy a navigation worker. Never close the browser context.
     budget=asyncio.Semaphore(max_inflight)
@@ -548,7 +548,7 @@ async def main():
     existing=existing_pdf_ids(dest,{r["document_id"] for r in rows})
     pending=[r for r in rows if r["document_id"] not in existing]
     skipped=len(rows)-len(pending)
-    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 탭 Worker 최대 3개 / 시작·전송 합계 최대 6개",flush=True)
+    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 탭 Worker 최대 3개 / 다운로드 최대 20개 (시작 예약 포함)",flush=True)
     print("기존 파일은 삭제하거나 다시 다운로드하지 않습니다.",flush=True)
     print("다운로드 권한이 확인된 문서만 진행합니다. Ctrl+C로 중지 후 다시 실행할 수 있습니다.",flush=True)
     if not pending:return
@@ -578,7 +578,7 @@ async def main():
                 else:no_start+=1
             emit({**detail,"skipped_deleted_count":deleted,"no_start_count":no_start,"started_failed_count":started_failed,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
             print(f"진행 {ok+fail+deleted}/{len(pending)} | 성공 {ok} | 삭제 제외 {deleted} | 미완료 {fail}",flush=True)
-        await run_download_pipeline(pending,start,report,limit=3,max_inflight=6,on_state=show_state)
+        await run_download_pipeline(pending,start,report,limit=3,max_inflight=20,on_state=show_state)
         print(f"이번 실행 완료: 저장 {ok}건, 삭제 제외 {deleted}건, 미완료 {fail}건.",flush=True)
 if __name__=="__main__":
     asyncio.run(main())
