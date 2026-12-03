@@ -239,8 +239,17 @@ class TabPool:
             try:old=json.loads(self.registry.read_text(encoding='utf-8')).get('tabs',[])
             except (ValueError,OSError):pass
         old_by_id={r['target_id']:r.get('document_id','') for r in old}
-        for page in list(self.context.pages):
-            tid=await self.target_id(page)
+        for page in (list(self.context.pages) if old_by_id else []):
+            # Existing CDP pages can disappear while Chrome finishes attaching.
+            # Inspect only when there are owned tabs to recover; never fail the
+            # whole run merely because an unrelated existing page disappeared.
+            if page.is_closed():continue
+            try:tid=await self.target_id(page)
+            except Exception as exc:
+                if page.is_closed() or 'no object with guid page@' in str(exc):
+                    self.log.emit('EXISTING_TAB_UNAVAILABLE')
+                    continue
+                raise
             if tid in old_by_id:
                 doc=old_by_id[tid];path=urlparse(page.url).path
                 if page.url=='about:blank' or (doc and re.match(r'^/(?:document|read)/'+re.escape(doc)+r'(?:/|$)',path) and urlparse(page.url).hostname in ('scribd.com','www.scribd.com')):
