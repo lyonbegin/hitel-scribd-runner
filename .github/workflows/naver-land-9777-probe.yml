@@ -1,0 +1,37 @@
+name: Naver Land 9777 - one-time PC connection test
+on:
+  push:
+    branches: [probe/naver-land-9777-20261203]
+permissions: {}
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.ref == 'refs/heads/probe/naver-land-9777-20261203'
+    runs-on: [self-hosted, Windows]
+    timeout-minutes: 3
+    steps:
+      - name: Read-only CDP and Playwright probe
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_NAME -ne 'DESKTOP-3239E35') { throw 'UNEXPECTED_RUNNER' }
+          if ((Get-Process -Id $PID).SessionId -eq 0) { throw 'INTERACTIVE_SESSION_REQUIRED' }
+          $v = Invoke-RestMethod 'http://127.0.0.1:9777/json/version' -UseBasicParsing -TimeoutSec 5
+          if ($v.Browser -notmatch '^Chrome/' -or -not $v.webSocketDebuggerUrl) { throw 'CDP_INVALID' }
+          $tabs = @(foreach ($t in (Invoke-RestMethod 'http://127.0.0.1:9777/json/list' -UseBasicParsing -TimeoutSec 5)) { if ($t.type -eq 'page' -and $t.url -match '^https://(new|fin)\.land\.naver\.com(?:/|$)') { $t } })
+          Write-Host "[CDP_READY] $($v.Browser) port=9777 naver_tabs=$($tabs.Count)"
+          if ($tabs.Count -lt 1) { throw 'NAVER_TAB_REQUIRED' }
+          $py = Get-Command python.exe -CommandType Application -ErrorAction Stop
+          @'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              browser = p.chromium.connect_over_cdp("http://127.0.0.1:9777", timeout=8000)
+              pages = [t for c in browser.contexts for t in c.pages if urlsplit(t.url).hostname in ("new.land.naver.com", "fin.land.naver.com")]
+              assert pages, "NAVER_TAB_REQUIRED"
+              for t in pages:
+                  state = t.evaluate("document.readyState")
+                  print("[JS_OK] document.readyState=" + state)
+              print("[PLAYWRIGHT_CDP_OK] naver_tabs=" + str(len(pages)))
+          '@ | & $py.Source -u -
+          if ($LASTEXITCODE -ne 0) { throw 'PLAYWRIGHT_PROBE_FAILED' }
+          Write-Host '[REMOTE_OK] mode=probe'
