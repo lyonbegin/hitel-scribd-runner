@@ -1,4 +1,4 @@
-name: Naver Land 9777 - no-click internal fetch proof
+name: Naver Land 9777 - inspect provider link types
 on:
   push:
     branches: [probe/naver-land-9777-20261203]
@@ -9,7 +9,7 @@ jobs:
     runs-on: [self-hosted, Windows]
     timeout-minutes: 3
     steps:
-      - name: Execute one observed same-origin detail request with page JavaScript
+      - name: Inspect listing header and Naver view links without clicking
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -18,109 +18,62 @@ jobs:
           $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notlike '*WindowsApps*' }) | Select-Object -First 1
           if (!$py) { throw 'EXISTING_PYTHON_NOT_FOUND' }
           @'
-          import json, os, re, time, uuid
-          from datetime import datetime
+          import json,os
           from pathlib import Path
-          from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
+          from datetime import datetime
+          from collections import Counter
+          from urllib.parse import urlsplit
           from playwright.sync_api import sync_playwright
           root=Path.home()/"HITEL-NaverLand"
           root.mkdir(parents=True,exist_ok=True)
-          hosts={"new.land.naver.com","fin.land.naver.com"}
-          secret=re.compile(r"token|cookie|authorization|password|session|secret|signature|credential|api.?key",re.I)
-          def append(file,data):
-              with (root/file).open("a",encoding="utf-8") as f:
-                  f.write(data+"\n")
-                  f.flush()
-                  os.fsync(f.fileno())
           def emit(event,**data):
               stamp=datetime.now().astimezone().isoformat(timespec="seconds")
-              append("live.log",stamp+" ["+event+"] "+" ".join(str(k)+"="+str(v) for k,v in data.items()))
-              append("live_events.jsonl",json.dumps({"time":stamp,"event":event,"run":os.environ.get("GITHUB_RUN_ID"),**data},ensure_ascii=False))
+              for name,line in (("live.log",stamp+" ["+event+"] "+" ".join(str(k)+"="+str(v) for k,v in data.items())),("live_events.jsonl",json.dumps({"time":stamp,"event":event,"run":os.environ.get("GITHUB_RUN_ID"),**data},ensure_ascii=False))):
+                  with (root/name).open("a",encoding="utf-8") as f:
+                      f.write(line+"\n")
+                      f.flush()
               print(event,json.dumps(data,ensure_ascii=True),flush=True)
-          def clean(v):
-              if isinstance(v,dict):
-                  return {k:"[REDACTED]" if secret.search(k) else clean(x) for k,x in v.items()}
-              if isinstance(v,list):
-                  return [clean(x) for x in v]
-              return v
-          emit("RUN_BEGIN",mode="same_origin_fetch",port=9777,clicks=0)
-          try:
-              with sync_playwright() as p:
-                  browser=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
-                  pages=[t for c in browser.contexts for t in c.pages if urlsplit(t.url).hostname in hosts]
-                  if len(pages)!=1:
-                      raise RuntimeError("NAVER_TAB_REQUIRED")
-                  page=pages[0]
-                  origin=page.evaluate("location.origin")
-                  if urlsplit(origin).scheme!="https" or urlsplit(origin).hostname not in hosts:
-                      raise RuntimeError("UNEXPECTED_ORIGIN")
-                  if re.search(r"captcha|\uc790\ub3d9\uc785\ub825 \ubc29\uc9c0|\ube44\uc815\uc0c1\uc801\uc778 \uc811\uadfc|\uc811\uadfc\uc774 \uc81c\ud55c",page.locator("body").inner_text(timeout=5000),re.I):
-                      raise RuntimeError("CHALLENGE_STOP")
-                  known={}
-                  done=set()
-                  templates=[]
-                  for line in (root/"ajax.jsonl").read_text(encoding="utf-8").splitlines():
+          emit("RUN_BEGIN",mode="inspect_link_types",clicks=0)
+          with sync_playwright() as p:
+              browser=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
+              pages=[t for c in browser.contexts for t in c.pages if urlsplit(t.url).hostname in ("new.land.naver.com","fin.land.naver.com")]
+              if len(pages)!=1:
+                  raise RuntimeError("NAVER_TAB_REQUIRED")
+              page=pages[0]
+              before=page.url
+              info=page.evaluate("""() => {
+                  const navText='\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30';
+                  const type=e=>{
+                      const href=e.getAttribute('href');
+                      if(!href||href.startsWith('#')||href.startsWith('javascript:'))return 'event_or_fragment';
+                      try {let u=new URL(href,location.href);return u.origin===location.origin?'same_origin':(['new.land.naver.com','fin.land.naver.com'].includes(u.hostname)?'naver_land':'external');}catch{return 'other';}
+                  };
+                  const rows=[...document.querySelectorAll('a.item_link')].filter(e=>e.getClientRects().length);
+                  const tally={};
+                  for(const e of rows){
+                      const r=e.closest('.item')||e.parentElement;
+                      const candidates=[...r.querySelectorAll('a,button,[role=button]')].filter(n=>n!==e&&n.getClientRects().length&&(n.innerText||'').replace(/\s+/g,' ').trim().includes(navText));
+                      const key=type(e)+'|'+(candidates.length?'naver_view_present':'naver_view_absent');
+                      tally[key]=(tally[key]||0)+1;
+                      for(const n of candidates){
+                          const k='supplement:'+n.tagName+'|'+String(n.className)+'|'+type(n);
+                          tally[k]=(tally[k]||0)+1;
+                      }
+                  }
+                  return {rows:rows.length,types:tally};
+              }""")
+              emit("DOM_LINK_TYPES",**info)
+              rows={}
+              journal=root/"ajax.jsonl"
+              if journal.is_file():
+                  for line in journal.read_text(encoding="utf-8").splitlines():
                       try:
-                          ev=json.loads(line)
-                          body=ev.get("body",{})
-                          for row in body.get("articleList",[]):
-                              no=str(row.get("articleNo",""))
-                              if no.isdigit():
-                                  known[no]=row
-                          no=str(body.get("articleDetail",{}).get("articleNo",""))
-                          if no.isdigit():
-                              done.add(no)
-                              u=urlsplit(ev.get("url",""))
-                              if ev.get("status")==200 and ev.get("method")=="GET" and u.scheme+"://"+u.netloc==origin and u.path=="/api/articles/"+no and not ev.get("postData"):
-                                  q=parse_qsl(u.query,keep_blank_values=True)
-                                  if not any(secret.search(k) or "[REDACTED]" in v for k,v in q):
-                                      templates.append((no,u,q))
-                      except (ValueError,TypeError,AttributeError):
-                          continue
-                  pending=[no for no in known if no not in done]
-                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(done & set(known)),pending=len(pending))
-                  if not pending:
-                      emit("NO_PENDING")
-                  else:
-                      if not templates:
-                          raise RuntimeError("OBSERVED_SAME_ORIGIN_GET_TEMPLATE_REQUIRED")
-                      old,u,q=templates[-1]
-                      no=pending[0]
-                      for key,val in q:
-                          if val==old and key.lower() not in ("articleno","articleid"):
-                              raise RuntimeError("AMBIGUOUS_TEMPLATE_PARAMETER")
-                      q=[(key,no if key.lower() in ("articleno","articleid") and val==old else val) for key,val in q]
-                      url=urlunsplit((u.scheme,u.netloc,"/api/articles/"+no,urlencode(q),""))
-                      original_url=page.url
-                      emit("FETCH_BEGIN",endpoint="/api/articles/{articleNo}",query_keys=[k for k,v in q],clicks=0,external_redirects="blocked")
-                      t=time.perf_counter()
-                      with page.expect_response(lambda r:r.url==url and r.request.method=="GET" and r.request.resource_type=="fetch",timeout=20000) as waiter:
-                          result=page.evaluate("""async (url)=>{
-                              const u=new URL(url,location.origin);
-                              if(u.origin!==location.origin||!/^\\/api\\/articles\\/\\d+$/.test(u.pathname))throw Error('INVALID_TARGET');
-                              const controller=new AbortController();
-                              const timer=setTimeout(()=>controller.abort(),15000);
-                              try {
-                                  const r=await fetch(u.href,{method:'GET',credentials:'same-origin',redirect:'error',signal:controller.signal,headers:{'Accept':'application/json'}});
-                                  await r.arrayBuffer();
-                                  return {status:r.status,redirected:r.redirected};
-                              } finally {clearTimeout(timer);}
-                          }""",url)
-                      response=waiter.value
-                      emit("FETCH_RESPONSE",status=response.status,resource_type=response.request.resource_type,elapsed_ms=round((time.perf_counter()-t)*1000),redirected=result["redirected"],page_unchanged=page.url==original_url)
-                      if response.status!=200 or result["redirected"] or page.url!=original_url:
-                          raise RuntimeError("NON_SUCCESS_OR_NAVIGATION_STOP")
-                      body=response.json()
-                      if not isinstance(body,dict) or str(body.get("articleDetail",{}).get("articleNo",""))!=no:
-                          emit("DETAIL_UNAVAILABLE",reason="unmatched_or_external_only")
-                          raise RuntimeError("INTERNAL_DETAIL_NOT_CONFIRMED")
-                      event={"event":"AJAX_BODY","time":datetime.now().astimezone().isoformat(),"requestId":str(uuid.uuid4()),"status":200,"url":url,"method":"GET","postData":None,"body":clean(body),"task":"no_click_fetch"}
-                      append("ajax.jsonl",json.dumps(event,ensure_ascii=False))
-                      done.add(no)
-                      emit("DETAIL_SAVED",list_unique=len(known),detail_unique=len(done & set(known)),pending=len(set(known)-done),clicks=0)
-                  emit("RUN_END",mode="same_origin_fetch")
-          except Exception as e:
-              emit("RUN_ERROR",error=type(e).__name__)
-              raise
+                          for row in json.loads(line).get("body",{}).get("articleList",[]):
+                              if row.get("articleNo"):
+                                  rows[str(row["articleNo"])]=row
+                      except (ValueError,AttributeError,TypeError):
+                          pass
+              emit("PROVIDER_FLAGS",list_unique=len(rows),title_external=dict(Counter(str(r.get("cpPcArticleLinkUseAtArticleTitleYn")) for r in rows.values())),bridge_present=sum(bool(r.get("cpPcArticleBridgeUrl")) for r in rows.values()))
+              emit("RUN_END",clicks=0,page_unchanged=page.url==before)
           '@ | & $py.Source -u -
           if ($LASTEXITCODE -ne 0) { throw 'FETCH_PROOF_FAILED' }
