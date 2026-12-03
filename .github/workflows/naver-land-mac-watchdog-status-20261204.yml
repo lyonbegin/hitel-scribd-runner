@@ -1,0 +1,28 @@
+name: HITEL Mac watchdog status verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-watchdog-status-20261204.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check watchdog process and CDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "$HOME/actions-runner-naverland/runner_watchdog.py"
+          echo '[WATCHDOG_FILE_PRESENT]'
+          if pgrep -f '[r]unner_watchdog.py' >/dev/null; then
+            echo '[WATCHDOG_PROCESS_FOUND]'
+          else
+            echo '[WATCHDOG_PROCESS_NOT_RUNNING]'
+          fi
+          pmset -g assertions | grep -E 'PreventUserIdleSystemSleep|PreventSystemSleep|PreventUserIdleDisplaySleep' || true
+          if test -f "$HOME/HITEL-NaverLand/runner_watchdog.log"; then
+            grep -E '\[(RUNNER_START|TOKEN_EXPIRED_RESTART|RUNNER_RESTART_WAIT|RECOVERY_DEFERRED|WATCHDOG_STOP|REGISTRATION_LOST|EXISTING_LISTENER)\]' "$HOME/HITEL-NaverLand/runner_watchdog.log" | tail -10 || true
+          fi
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" probe --limit 1 --seconds 20
