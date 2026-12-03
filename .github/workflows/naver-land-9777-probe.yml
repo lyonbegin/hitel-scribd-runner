@@ -97,7 +97,7 @@ jobs:
                   raise RuntimeError("CHALLENGE_STOP")
           def visible(loc):
               return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
-          emit("RUN_BEGIN",mode="identity_mapping_resume",port=9777)
+          emit("RUN_BEGIN",mode="continue_verified_visible_rows",port=9777)
           try:
               with sync_playwright() as p:
                   b=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
@@ -138,71 +138,67 @@ jobs:
                       return page.locator("a.item_link:visible").filter(has_text=trades)
                   ordered,saved,more=status("LOCAL_TOTALS")
                   rows={}
-                  details=[]
                   for line in journal.read_text(encoding="utf-8").splitlines():
                       try:
                           body=json.loads(line).get("body",{})
                           for row in body.get("articleList",[]):
                               rows[str(row.get("articleNo"))]=row
-                          d=body.get("articleDetail",{})
-                          if d.get("articleNo"):
-                              details.append(str(d["articleNo"]))
                       except (ValueError,TypeError,AttributeError):
                           pass
-                  raw=links().evaluate_all("""els=>els.map(e=>{let nodes=[e,e.parentElement,e.parentElement?.parentElement].filter(Boolean);return {text:(e.innerText||'').trim(), tree:nodes.map(n=>({tag:n.tagName,cls:n.className,attrs:[...n.attributes].map(a=>[a.name,a.value])}))}})""")
-                  known_set=set(ordered)
-                  matched={}
-                  for i,r in enumerate(raw):
-                      ids={v for n in r["tree"] for k,val in n["attrs"] for v in re.findall(r"\d{7,}",val) if v in known_set}
-                      if len(ids)==1:
-                          matched[i]=next(iter(ids))
-                  emit("DOM_ID_MAPPING",visible=len(raw),matched=len(matched),saved_mapped=sum(v in saved for v in matched.values()),pending_mapped=sum(v not in saved for v in matched.values()))
-                  if raw:
-                      emit("DOM_STRUCTURE",tree=[{"tag":n["tag"],"cls":n["cls"],"attrs":[k for k,v in n["attrs"]]} for n in raw[min(30,len(raw)-1)]["tree"]])
-                  if rows:
-                      emit("LIST_ROW_FIELDS",keys=list(next(iter(rows.values())).keys())[:70])
-                  emit("LAST_DETAIL_CHECK",in_list=bool(details and details[-1] in known_set),already_seen=bool(details and details[-1] in details[:-1]),position=(ordered.index(details[-1])+1 if details and details[-1] in known_set else None))
-                  if matched:
-                      for index,no in matched.items():
-                          if no in saved:
-                              continue
-                          guard(page)
-                          emit("DETAIL_BEGIN",index=index+1,total=len(raw))
-                          links().nth(index).click(timeout=8000)
-                          page.wait_for_timeout(2500)
-                          ordered,saved,more=status("DETAIL_PROGRESS")
-                          if no not in saved:
-                              emit("DETAIL_ID_NOT_CONFIRMED",index=index+1)
-                              break
+                  def norm(s):
+                      return re.sub(r"[\s,]+","",str(s or ""))
+                  fields=["articleName","buildingName","dealOrWarrantPrc","rentPrc","areaName","floorInfo","articleFeatureDesc"]
+                  def identify(text):
+                      text=norm(text)
+                      ranked=[]
+                      for no,row in rows.items():
+                          score=sum(1 for key in fields if len(norm(row.get(key)))>=2 and norm(row.get(key)) in text)
+                          if score:
+                              ranked.append((score,no))
+                      ranked.sort(reverse=True)
+                      if ranked and ranked[0][0]>=3 and (len(ranked)==1 or ranked[0][0]>ranked[1][0]):
+                          return ranked[0][1]
+                      return None
+                  seen=set()
+                  started=time.monotonic()
+                  while time.monotonic()-started<150:
+                      guard(page)
+                      ordered,saved,more=checkpoint()
+                      for line in journal.read_text(encoding="utf-8").splitlines():
+                          try:
+                              for row in json.loads(line).get("body",{}).get("articleList",[]):
+                                  rows[str(row.get("articleNo"))]=row
+                          except (ValueError,TypeError,AttributeError):
+                              pass
+                      current=links()
+                      raw=current.evaluate_all("""els=>els.map(e=>({text:(e.innerText||'').trim(),expanded:e.getAttribute('aria-expanded')}))""")
+                      candidates=[(i,identify(a["text"])) for i,a in enumerate(raw)]
+                      pending=[(i,no) for i,no in candidates if no and no not in saved and no not in seen]
+                      if not pending:
+                          emit("VISIBLE_PENDING_EXHAUSTED",visible=len(raw),unmatched=sum(no is None for i,no in candidates),pending=len(set(ordered)-saved),has_more=more)
+                          if more is True and raw:
+                              current.last.scroll_into_view_if_needed(timeout=5000)
+                              page.wait_for_timeout(2500)
+                              new,_,newmore=checkpoint()
+                              if len(new)>len(ordered):
+                                  emit("PAGE_APPENDED",before=len(ordered),after=len(new))
+                                  continue
+                          break
+                      index,no=pending[0]
+                      seen.add(no)
+                      emit("DETAIL_BEGIN",index=index+1,total=len(raw),expanded=raw[index]["expanded"])
+                      current.nth(index).click(timeout=8000)
+                      page.wait_for_timeout(2500)
+                      guard(page)
+                      ordered,saved,more=status("DETAIL_PROGRESS")
+                      if no not in saved:
+                          scoped=current.nth(index).evaluate("""e=>{const r=e.closest('.item')||e.parentElement;return [...r.querySelectorAll('a,button,[role=button]')].map(x=>({tag:x.tagName,cls:x.className,expanded:x.getAttribute('aria-expanded'),length:(x.innerText||'').trim().length}))}""")
+                          emit("DETAIL_UNRESOLVED_CONTINUE",index=index+1,controls=scoped)
+                      if not (set(ordered)-saved) and more is False:
+                          emit("COMPLEX_COMPLETE")
+                          break
                   else:
-                      # Match displayed listing text to public fields from locally saved list.
-                      def norm(s):
-                          return re.sub(r"[\s,]+","",str(s or ""))
-                      fields=["articleName","buildingName","dealOrWarrantPrc","rentPrc","areaName","floorInfo","articleFeatureDesc"]
-                      for i,r in enumerate(raw):
-                          if i not in range(27,36):
-                              continue
-                          text=norm(r["text"])
-                          rank=[]
-                          for no,row in rows.items():
-                              score=sum(1 for key in fields if len(norm(row.get(key)))>=2 and norm(row.get(key)) in text)
-                              if score:
-                                  rank.append((score,no))
-                          rank.sort(reverse=True)
-                          best=rank[0][0] if rank else 0
-                          top=[no for score,no in rank if score==best]
-                          emit("ROW_TEXT_MATCH",index=i+1,score=best,candidates=len(top),pending_candidates=sum(no not in saved for no in top))
-                          if best>=3 and len(top)==1 and top[0] not in saved:
-                              matched[i]=top[0]
-                      for index,no in matched.items():
-                          guard(page)
-                          emit("DETAIL_BEGIN",index=index+1,total=len(raw))
-                          links().nth(index).click(timeout=8000)
-                          page.wait_for_timeout(2500)
-                          ordered,saved,more=status("DETAIL_PROGRESS")
-                          if no not in saved:
-                              emit("DETAIL_ID_NOT_CONFIRMED",index=index+1)
-                              break
+                      emit("CHECKPOINT_TIME_LIMIT")
                   status("LOCAL_TOTALS")
                   emit("RUN_END",**stats)
           except Exception as e:
