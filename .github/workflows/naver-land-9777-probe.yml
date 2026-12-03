@@ -7,7 +7,7 @@ jobs:
   probe:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.ref == 'refs/heads/probe/naver-land-9777-20261203'
     runs-on: [self-hosted, Windows]
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - name: Trigger visible search and persist matching AJAX responses
         shell: powershell
@@ -97,7 +97,7 @@ jobs:
                   raise RuntimeError("CHALLENGE_STOP")
           def visible(loc):
               return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
-          emit("RUN_BEGIN",mode="detail_batch",port=9777)
+          emit("RUN_BEGIN",mode="dynamic_detail_resume",port=9777)
           try:
               with sync_playwright() as p:
                   b=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
@@ -108,51 +108,83 @@ jobs:
                   page.on("requestfinished",finish)
                   emit("CDP_READY",tabs=1,document_state=page.evaluate("document.readyState"))
                   journal=root/"ajax.jsonl"
-                  def totals():
-                      known=set()
+                  def checkpoint():
+                      ordered={}
                       saved=set()
+                      more=None
                       if journal.is_file():
                           for line in journal.read_text(encoding="utf-8").splitlines():
                               try:
                                   item=json.loads(line)
                                   body=item.get("body",{})
-                                  known.update(str(a.get("articleNo")) for a in body.get("articleList",[]) if a.get("articleNo"))
-                                  no=body.get("articleDetail",{}).get("articleNo")
-                                  if no:
-                                      saved.add(str(no))
+                                  for a in body.get("articleList",[]):
+                                      no=str(a.get("articleNo",""))
+                                      if no.isdigit():
+                                          ordered.setdefault(no,None)
+                                  if isinstance(body.get("isMoreData"),bool):
+                                      more=body["isMoreData"]
+                                  no=str(body.get("articleDetail",{}).get("articleNo",""))
+                                  if no.isdigit():
+                                      saved.add(no)
                               except (ValueError,TypeError,AttributeError):
                                   pass
-                      return known,saved & known
-                  known,saved=totals()
-                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(saved),pending=len(known-saved))
+                      return list(ordered),saved & set(ordered),more
+                  def status(event):
+                      ordered,saved,more=checkpoint()
+                      emit(event,list_unique=len(ordered),detail_unique=len(saved),pending=len(set(ordered)-saved),has_more=more)
+                      return ordered,saved,more
                   trades=re.compile(r"\ub9e4\ub9e4|\uc804\uc138|\uc6d4\uc138")
                   def links():
-                      return visible(page.locator("a.item_link:visible").filter(has_text=trades))
-                  all_links=links()
-                  emit("DETAIL_CANDIDATES",count=len(all_links))
-                  if len(known)==20 and len(all_links)==20 and len(saved)==1:
-                      for index in range(1,20):
-                          guard(page)
+                      return page.locator("a.item_link:visible").filter(has_text=trades)
+                  ordered,saved,more=status("LOCAL_TOTALS")
+                  started=time.monotonic()
+                  attempts=0
+                  while time.monotonic()-started<210:
+                      guard(page)
+                      ordered,saved,more=checkpoint()
+                      current=links()
+                      count=current.count()
+                      pending=[(i,no) for i,no in enumerate(ordered) if no not in saved]
+                      if not pending:
+                          if more is False:
+                              emit("COMPLEX_COMPLETE")
+                              break
+                          if count==len(ordered) and count:
+                              emit("UI_ACTION",action="scroll_visible_list_end")
+                              current.last.scroll_into_view_if_needed(timeout=5000)
+                              page.wait_for_timeout(3000)
+                              new_ordered,_,new_more=checkpoint()
+                              if len(new_ordered)==len(ordered) and new_more==more:
+                                  emit("PAGINATION_UNRESOLVED",has_more=more)
+                                  break
+                              continue
+                          emit("PAGINATION_UNRESOLVED",has_more=more)
+                          break
+                      if count!=len(ordered):
+                          page.wait_for_timeout(1000)
+                          ordered,saved,more=checkpoint()
                           current=links()
-                          if len(current)!=20:
-                              emit("DETAIL_UI_CHANGED",count=len(current))
+                          count=current.count()
+                          if count!=len(ordered):
+                              emit("LIST_MAPPING_UNVERIFIED",visible=count,known=len(ordered))
                               break
-                          emit("DETAIL_BEGIN",index=index+1,total=20)
-                          before=stats["detail"]
-                          current[index].click(timeout=8000)
-                          page.wait_for_timeout(2500)
-                          guard(page)
-                          known,saved=totals()
-                          emit("DETAIL_PROGRESS",list_unique=len(known),detail_unique=len(saved),pending=len(known-saved))
-                          if stats["detail"]==before:
-                              emit("DETAIL_NO_NEW_RESPONSE",index=index+1)
-                              break
-                          if len(saved)==len(known):
-                              break
+                          continue
+                      index,no=pending[0]
+                      emit("DETAIL_BEGIN",index=index+1,total=len(ordered),pending=len(pending))
+                      current.nth(index).click(timeout=8000)
+                      page.wait_for_timeout(2500)
+                      guard(page)
+                      new_ordered,new_saved,new_more=checkpoint()
+                      attempts+=1
+                      status("DETAIL_PROGRESS")
+                      if no not in new_saved:
+                          emit("DETAIL_ID_NOT_CONFIRMED",index=index+1)
+                          break
+                      if len(new_ordered)>len(ordered):
+                          emit("PAGE_APPENDED",before=len(ordered),after=len(new_ordered))
                   else:
-                      emit("DETAIL_RUN_NOT_READY")
-                  known,saved=totals()
-                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(saved),pending=len(known-saved))
+                      emit("CHECKPOINT_TIME_LIMIT",attempts=attempts)
+                  status("LOCAL_TOTALS")
                   emit("RUN_END",**stats)
           except Exception as e:
               emit("RUN_ERROR",error=type(e).__name__)
