@@ -211,7 +211,7 @@ async def wait_for_download_start(prepare, download_future, timeout=145):
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-async def one_permitted_download_test(context, item, destination: Path, results_dir: Path):
+async def one_permitted_download_test(context, item, destination: Path, results_dir: Path, defer_completion=False):
     """Test one user's authorized PDF download with the actual Scribd modal DOM.
 
     Exact workflow: open supplied full URL; dismiss Continue anyway if shown;
@@ -248,6 +248,7 @@ async def one_permitted_download_test(context, item, destination: Path, results_
             print(f"DOWNLOAD_STARTED doc={item['document_id']} | Chrome 다운로드 시작, 완료까지 대기", flush=True)
 
     page.on("download", on_download)
+    listener_removed = page_closed = False
     try:
         modal_anchor = payment_button = is_visible = None
         async def prepare():
@@ -356,37 +357,16 @@ async def one_permitted_download_test(context, item, destination: Path, results_
 
         if download_future.done():
             download = download_future.result()
-            # failure() waits for Chrome to finish or report a terminal error.
-            # Neither this wait nor save_as has a fixed elapsed-time deadline.
-            failure_task = asyncio.create_task(download.failure())
-            try:
-                while not failure_task.done():
-                    await asyncio.wait((failure_task,), timeout=30)
-                    if not failure_task.done():
-                        print(f"DOWNLOAD_WAITING doc={item['document_id']} | Chrome 완료 신호 대기 중", flush=True)
-                failure = await failure_task
-            finally:
-                if not failure_task.done():
-                    failure_task.cancel()
-                    await asyncio.gather(failure_task, return_exceptions=True)
-            if failure:
-                result["status"] = "browser_download_failed"
-                result["download_failure"] = str(failure)[:250]
-            else:
-                destination.mkdir(parents=True, exist_ok=True)
-                safe = re.sub(r"[^\w.\-가-힣]+", "_", download.suggested_filename)[:110]
-                path = destination / (item["document_id"] + "_" + (safe or "document.pdf"))
-                await download.save_as(path)
-                size = path.stat().st_size
-                with path.open("rb") as fp:
-                    signature = fp.read(5)
-                result["local_file_name"] = path.name
-                result["file_size_bytes"] = size
-                result["pdf_signature_valid"] = signature == b"%PDF-"
-                result["download_saved_on_pc"] = size > 0 and signature == b"%PDF-"
-                result["status"] = ("pdf_saved_on_pc" if result["download_saved_on_pc"]
-                                    else "file_saved_but_pdf_not_verified")
-                result["steps"].append("download_event_and_file_checked")
+            # The context stays alive; only the triggering tab is released.
+            page.remove_listener("download", on_download)
+            listener_removed = True
+            await page.close()
+            page_closed = True
+            print(f"TAB_CLOSED doc={item['document_id']} | 다운로드 완료는 별도 추적", flush=True)
+            completion = finish_browser_download(download, item, destination, result)
+            if defer_completion:
+                return asyncio.create_task(completion)
+            return await completion
         elif result.get("status") != "modal_format_not_pdf":
             result["status"] = "no_download_event"
             result["steps"].append("no_browser_download_event")
@@ -407,14 +387,55 @@ async def one_permitted_download_test(context, item, destination: Path, results_
         result["status"] = "download_test_exception"
         result["error"] = (type(exc).__name__ + ": " + str(exc))[:300]
     finally:
-        page.remove_listener("download", on_download)
-        await page.close()
+        if not listener_removed:
+            page.remove_listener("download", on_download)
+        if not page_closed:
+            await page.close()
     return result
 
-async def one(ctx,r):
+async def finish_browser_download(download, item, destination, result):
+    try:
+        # failure() waits for Chrome to finish or report a terminal error.
+        # Neither this wait nor save_as has a fixed elapsed-time deadline.
+        failure_task = asyncio.create_task(download.failure())
+        try:
+            while not failure_task.done():
+                await asyncio.wait((failure_task,), timeout=30)
+                if not failure_task.done():
+                    print(f"DOWNLOAD_WAITING doc={item['document_id']} | Chrome 완료 신호 미수신 (전송량 미확인)", flush=True)
+            failure = await failure_task
+        finally:
+            if not failure_task.done():
+                failure_task.cancel()
+                await asyncio.gather(failure_task, return_exceptions=True)
+        print(f"BROWSER_TRANSFER_TERMINAL doc={item['document_id']} | Chrome 종료 신호 수신", flush=True)
+        if failure:
+            result["status"] = "browser_download_failed"
+            result["download_failure"] = str(failure)[:250]
+        else:
+            destination.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^\w.\-가-힣]+", "_", download.suggested_filename)[:110]
+            path = destination / (item["document_id"] + "_" + (safe or "document.pdf"))
+            await download.save_as(path)
+            size = path.stat().st_size
+            with path.open("rb") as fp:
+                signature = fp.read(5)
+            result["local_file_name"] = path.name
+            result["file_size_bytes"] = size
+            result["pdf_signature_valid"] = signature == b"%PDF-"
+            result["download_saved_on_pc"] = size > 0 and signature == b"%PDF-"
+            result["status"] = ("pdf_saved_on_pc" if result["download_saved_on_pc"]
+                                else "file_saved_but_pdf_not_verified")
+            result["steps"].append("download_event_and_file_checked")
+    except Exception as exc:
+        result["status"] = "download_test_exception"
+        result["error"] = (type(exc).__name__ + ": " + str(exc))[:300]
+    return result
+
+async def one(ctx,r,defer_completion=False):
     diagnostics=work/"diagnostics"/r["document_id"]
     diagnostics.mkdir(parents=True,exist_ok=True)
-    return await one_permitted_download_test(ctx,r,dest,diagnostics)
+    return await one_permitted_download_test(ctx,r,dest,diagnostics,defer_completion)
 def existing_pdf_ids(folder, valid_ids):
     # Accept the original PC filename or the nearest document-ID folder.
     # Only count actual PDF content, not temporary files or result logs.
@@ -441,13 +462,60 @@ async def run_worker_pool(pending, worker, limit=10):
             await worker(row,index)
     await asyncio.gather(*(slot() for _ in range(min(limit,len(pending)))))
 
+async def run_download_pipeline(pending, start, report, limit=10, max_inflight=20, on_state=None):
+    # Bound all admitted jobs (starting or downloading). Transfer completion
+    # does not occupy a navigation worker. Never close the browser context.
+    budget=asyncio.Semaphore(max_inflight)
+    completions=[]
+    tab_active=transfer_active=0
+    def state():
+        if on_state is not None:on_state(tab_active,transfer_active)
+    async def finish(task,row,index,started):
+        nonlocal transfer_active
+        try:
+            detail=await task
+            await report(row,index,detail,started)
+        finally:
+            transfer_active-=1
+            budget.release()
+            state()
+    async def slot(row,index):
+        nonlocal tab_active,transfer_active
+        await budget.acquire()
+        handed_off=False
+        started=time.monotonic()
+        tab_active+=1
+        state()
+        try:
+            try:
+                detail=await start(row,index)
+            finally:
+                tab_active-=1
+            if isinstance(detail,asyncio.Task):
+                transfer_active+=1
+                completions.append(asyncio.create_task(finish(detail,row,index,started)))
+                handed_off=True
+            else:
+                await report(row,index,detail,started)
+        finally:
+            if not handed_off:
+                budget.release()
+            state()
+    try:
+        await run_worker_pool(pending,slot,limit=limit)
+        await asyncio.gather(*completions)
+    finally:
+        for task in completions:
+            if not task.done():task.cancel()
+        if completions:await asyncio.gather(*completions,return_exceptions=True)
+
 async def main():
     rows=load()
     print(f"기존 PDF 검사 폴더: {dest}",flush=True)
     existing=existing_pdf_ids(dest,{r["document_id"] for r in rows})
     pending=[r for r in rows if r["document_id"] not in existing]
     skipped=len(rows)-len(pending)
-    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 동시 처리 10개",flush=True)
+    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 탭 Worker 최대 10개 / 시작·전송 합계 최대 20개",flush=True)
     print("기존 파일은 삭제하거나 다시 다운로드하지 않습니다.",flush=True)
     print("다운로드 권한이 확인된 문서만 진행합니다. Ctrl+C로 중지 후 다시 실행할 수 있습니다.",flush=True)
     if not pending:return
@@ -455,20 +523,25 @@ async def main():
         browser=await p.chromium.connect_over_cdp(cdp,timeout=15000)
         if not browser.contexts:raise RuntimeError("Chrome 로그인 창을 확인하십시오.")
         ctx=browser.contexts[0]
-        ok=0;fail=0
-        async def worker(r,index):
-            nonlocal ok,fail
-            started=time.monotonic()
+        ok=0;fail=0;no_start=0;started_failed=0
+        def show_state(tabs,transfers):
+            print(f"STATE | 탭 처리 {tabs} | 다운로드 시작 후 완료/저장 대기 {transfers} | 저장 {ok} | 시작 못함 {no_start} | 시작 후 실패 {started_failed}",flush=True)
+        async def start(r,index):
             print(f"시작 {index}/{len(pending)} | 문서 {r['document_id']}",flush=True)
             try:
-                detail=await one(ctx,r)
+                return await one(ctx,r,defer_completion=True)
             except Exception as exc:
-                detail={"status":"error:"+type(exc).__name__,"error":str(exc)[:300]}
+                return {"status":"error:"+type(exc).__name__,"error":str(exc)[:300]}
+        async def report(r,index,detail,started):
+            nonlocal ok,fail,no_start,started_failed
             saved=(detail.get("status")=="pdf_saved_on_pc" and detail.get("pdf_signature_valid") is True and (detail.get("file_size_bytes") or 0)>0)
             ok+=saved;fail+=not saved
-            emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
+            if not saved:
+                if "browser_download_started" in detail.get("steps",[]):started_failed+=1
+                else:no_start+=1
+            emit({**detail,"no_start_count":no_start,"started_failed_count":started_failed,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
             print(f"진행 {ok+fail}/{len(pending)} | 성공 {ok} | 미완료 {fail}",flush=True)
-        await run_worker_pool(pending,worker,limit=10)
+        await run_download_pipeline(pending,start,report,limit=10,max_inflight=20,on_state=show_state)
         print(f"이번 실행 완료: 저장 {ok}건, 미완료 {fail}건. 미완료는 다음 실행에서 다시 확인합니다.",flush=True)
 if __name__=="__main__":
     asyncio.run(main())
