@@ -1,0 +1,39 @@
+name: Kyobo Mac post-job visible Chrome verification
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-mac-visible-postjob-20261204.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check existing Chrome without starting or closing anything
+        run: |
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" -u - <<'PY'
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          from urllib.request import urlopen
+          import json, subprocess
+          from pathlib import Path
+          profile=Path.home()/"HITEL-Kyobo-mac/chrome-9888"
+          with urlopen("http://127.0.0.1:9888/json/version",timeout=5) as r:
+              print("[POSTJOB_CDP]",json.load(r)["Browser"])
+          ids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(profile) in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in ids)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
+              ctx=b.contexts[0]
+              page=next(x for x in ctx.pages if urlsplit(x.url).hostname=="store.kyobobook.co.kr")
+              cdp=ctx.new_cdp_session(page)
+              win=cdp.send("Browser.getWindowForTarget")
+              state=win["bounds"].get("windowState")
+              vis=page.evaluate("document.visibilityState")
+              print("[POSTJOB_PAGE] host="+urlsplit(page.url).hostname+" path="+urlsplit(page.url).path)
+              print("[POSTJOB_WINDOW] state="+str(state)+" visibility="+vis)
+              assert state!="minimized" and vis=="visible"
+          print("[POSTJOB_VISIBLE_OK]")
+          PY
