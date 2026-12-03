@@ -1,4 +1,4 @@
-name: Naver Land 9777 - active search and client capture
+name: Naver Land 9777 - no-click internal fetch proof
 on:
   push:
     branches: [probe/naver-land-9777-20261203]
@@ -7,15 +7,15 @@ jobs:
   probe:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.ref == 'refs/heads/probe/naver-land-9777-20261203'
     runs-on: [self-hosted, Windows]
-    timeout-minutes: 6
+    timeout-minutes: 3
     steps:
-      - name: Trigger visible search and persist matching AJAX responses
+      - name: Execute one observed same-origin detail request with page JavaScript
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_NAME -ne 'DESKTOP-3239E35') { throw 'UNEXPECTED_RUNNER' }
           $env:PYTHONUTF8 = '1'
-          $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notmatch '\\WindowsApps\\' }) | Select-Object -First 1
+          $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notlike '*WindowsApps*' }) | Select-Object -First 1
           if (!$py) { throw 'EXISTING_PYTHON_NOT_FOUND' }
           @'
           import json, os, re, time, uuid
@@ -23,21 +23,19 @@ jobs:
           from pathlib import Path
           from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
           from playwright.sync_api import sync_playwright
-          root = Path.home() / "HITEL-NaverLand"
-          root.mkdir(parents=True, exist_ok=True)
-          stats = {"responses":0,"list":0,"detail":0,"rows":0,"errors":0}
-          hosts = {"new.land.naver.com","fin.land.naver.com"}
-          secret = re.compile(r"token|cookie|authorization|password|session|secret|signature|credential|api.?key",re.I)
-          def append(file, line):
+          root=Path.home()/"HITEL-NaverLand"
+          root.mkdir(parents=True,exist_ok=True)
+          hosts={"new.land.naver.com","fin.land.naver.com"}
+          secret=re.compile(r"token|cookie|authorization|password|session|secret|signature|credential|api.?key",re.I)
+          def append(file,data):
               with (root/file).open("a",encoding="utf-8") as f:
-                  f.write(line+"\n")
+                  f.write(data+"\n")
                   f.flush()
                   os.fsync(f.fileno())
-          def emit(event, **data):
-              stamp = datetime.now().astimezone().isoformat(timespec="seconds")
-              row = {"time":stamp,"event":event,"run":os.environ.get("GITHUB_RUN_ID"),**data}
+          def emit(event,**data):
+              stamp=datetime.now().astimezone().isoformat(timespec="seconds")
               append("live.log",stamp+" ["+event+"] "+" ".join(str(k)+"="+str(v) for k,v in data.items()))
-              append("live_events.jsonl",json.dumps(row,ensure_ascii=False))
+              append("live_events.jsonl",json.dumps({"time":stamp,"event":event,"run":os.environ.get("GITHUB_RUN_ID"),**data},ensure_ascii=False))
               print(event,json.dumps(data,ensure_ascii=True),flush=True)
           def clean(v):
               if isinstance(v,dict):
@@ -45,164 +43,84 @@ jobs:
               if isinstance(v,list):
                   return [clean(x) for x in v]
               return v
-          def safe_url(url):
-              u=urlsplit(url)
-              return urlunsplit((u.scheme,u.netloc,u.path,urlencode([(k,"[REDACTED]" if secret.search(k) else v) for k,v in parse_qsl(u.query)]),""))
-          denied=[False]
-          def finish(req):
-              u=urlsplit(req.url)
-              if u.hostname not in hosts or req.resource_type not in ("xhr","fetch"):
-                  return
-              r=req.response()
-              if r is None:
-                  return
-              stats["responses"]+=1
-              if r.status>=400:
-                  stats["errors"]+=1
-              if r.status in (401,403,429):
-                  denied[0]=True
-              kind="list" if re.fullmatch(r"/api/articles(?:/complex/\d+)?",u.path) else "detail" if re.fullmatch(r"/api/articles/\d+",u.path) else "other"
-              emit("AJAX_RESPONSE",kind=kind,status=r.status,path=re.sub(r"\d+","#",u.path),total=stats["responses"])
-              if r.status!=200:
-                  return
-              try:
-                  b=r.json()
-                  if kind=="other":
-                      if isinstance(b,dict):
-                          emit("AJAX_SCHEMA",path=re.sub(r"\d+","#",u.path),keys=[k for k in list(b)[:30] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",k)])
-                      elif isinstance(b,list):
-                          emit("AJAX_SCHEMA",path=re.sub(r"\d+","#",u.path),shape="array",count=len(b))
-                      return
-                  if kind=="list" and not (isinstance(b,dict) and isinstance(b.get("articleList"),list)):
-                      return
-                  if kind=="detail" and not (isinstance(b,dict) and isinstance(b.get("articleDetail"),dict)):
-                      return
-                  try:
-                      payload=clean(req.post_data_json) if req.post_data else None
-                  except Exception:
-                      payload="[non-JSON body not retained]"
-                  append("ajax.jsonl",json.dumps({"event":"AJAX_BODY","time":datetime.now().astimezone().isoformat(),"requestId":str(uuid.uuid4()),"status":r.status,"url":safe_url(req.url),"method":req.method,"postData":payload,"body":clean(b),"task":"active_ui_test"},ensure_ascii=False))
-                  stats[kind]+=1
-                  if kind=="list":
-                      stats["rows"]+=len(b["articleList"])
-                  emit("LIST_SAVED" if kind=="list" else "DETAIL_SAVED",**stats)
-              except Exception as e:
-                  emit("BODY_ERROR",error=type(e).__name__)
-          def guard(page):
-              if denied[0]:
-                  raise RuntimeError("HTTP_DENIED_STOP")
-              if urlsplit(page.url).hostname not in hosts:
-                  raise RuntimeError("UNEXPECTED_PAGE")
-              if re.search(r"captcha|\uc790\ub3d9\uc785\ub825 \ubc29\uc9c0|\ube44\uc815\uc0c1\uc801\uc778 \uc811\uadfc|\uc811\uadfc\uc774 \uc81c\ud55c",page.locator("body").inner_text(timeout=5000),re.I):
-                  raise RuntimeError("CHALLENGE_STOP")
-          def visible(loc):
-              return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
-          emit("RUN_BEGIN",mode="continue_verified_visible_rows",port=9777)
+          emit("RUN_BEGIN",mode="same_origin_fetch",port=9777,clicks=0)
           try:
               with sync_playwright() as p:
-                  b=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
-                  pages=[t for c in b.contexts for t in c.pages if urlsplit(t.url).hostname in hosts]
-                  assert len(pages)==1,"NAVER_TAB_REQUIRED"
+                  browser=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
+                  pages=[t for c in browser.contexts for t in c.pages if urlsplit(t.url).hostname in hosts]
+                  if len(pages)!=1:
+                      raise RuntimeError("NAVER_TAB_REQUIRED")
                   page=pages[0]
-                  guard(page)
-                  page.on("requestfinished",finish)
-                  emit("CDP_READY",tabs=1,document_state=page.evaluate("document.readyState"))
-                  journal=root/"ajax.jsonl"
-                  def checkpoint():
-                      ordered={}
-                      saved=set()
-                      more=None
-                      if journal.is_file():
-                          for line in journal.read_text(encoding="utf-8").splitlines():
-                              try:
-                                  item=json.loads(line)
-                                  body=item.get("body",{})
-                                  for a in body.get("articleList",[]):
-                                      no=str(a.get("articleNo",""))
-                                      if no.isdigit():
-                                          ordered.setdefault(no,None)
-                                  if isinstance(body.get("isMoreData"),bool):
-                                      more=body["isMoreData"]
-                                  no=str(body.get("articleDetail",{}).get("articleNo",""))
-                                  if no.isdigit():
-                                      saved.add(no)
-                              except (ValueError,TypeError,AttributeError):
-                                  pass
-                      return list(ordered),saved & set(ordered),more
-                  def status(event):
-                      ordered,saved,more=checkpoint()
-                      emit(event,list_unique=len(ordered),detail_unique=len(saved),pending=len(set(ordered)-saved),has_more=more)
-                      return ordered,saved,more
-                  trades=re.compile(r"\ub9e4\ub9e4|\uc804\uc138|\uc6d4\uc138")
-                  def links():
-                      return page.locator("a.item_link:visible").filter(has_text=trades)
-                  ordered,saved,more=status("LOCAL_TOTALS")
-                  rows={}
-                  for line in journal.read_text(encoding="utf-8").splitlines():
+                  origin=page.evaluate("location.origin")
+                  if urlsplit(origin).scheme!="https" or urlsplit(origin).hostname not in hosts:
+                      raise RuntimeError("UNEXPECTED_ORIGIN")
+                  if re.search(r"captcha|\uc790\ub3d9\uc785\ub825 \ubc29\uc9c0|\ube44\uc815\uc0c1\uc801\uc778 \uc811\uadfc|\uc811\uadfc\uc774 \uc81c\ud55c",page.locator("body").inner_text(timeout=5000),re.I):
+                      raise RuntimeError("CHALLENGE_STOP")
+                  known={}
+                  done=set()
+                  templates=[]
+                  for line in (root/"ajax.jsonl").read_text(encoding="utf-8").splitlines():
                       try:
-                          body=json.loads(line).get("body",{})
+                          ev=json.loads(line)
+                          body=ev.get("body",{})
                           for row in body.get("articleList",[]):
-                              rows[str(row.get("articleNo"))]=row
+                              no=str(row.get("articleNo",""))
+                              if no.isdigit():
+                                  known[no]=row
+                          no=str(body.get("articleDetail",{}).get("articleNo",""))
+                          if no.isdigit():
+                              done.add(no)
+                              u=urlsplit(ev.get("url",""))
+                              if ev.get("status")==200 and ev.get("method")=="GET" and u.scheme+"://"+u.netloc==origin and u.path=="/api/articles/"+no and not ev.get("postData"):
+                                  q=parse_qsl(u.query,keep_blank_values=True)
+                                  if not any(secret.search(k) or "[REDACTED]" in v for k,v in q):
+                                      templates.append((no,u,q))
                       except (ValueError,TypeError,AttributeError):
-                          pass
-                  def norm(s):
-                      return re.sub(r"[\s,]+","",str(s or ""))
-                  fields=["articleName","buildingName","dealOrWarrantPrc","rentPrc","areaName","floorInfo","articleFeatureDesc"]
-                  def identify(text):
-                      text=norm(text)
-                      ranked=[]
-                      for no,row in rows.items():
-                          score=sum(1 for key in fields if len(norm(row.get(key)))>=2 and norm(row.get(key)) in text)
-                          if score:
-                              ranked.append((score,no))
-                      ranked.sort(reverse=True)
-                      if ranked and ranked[0][0]>=3 and (len(ranked)==1 or ranked[0][0]>ranked[1][0]):
-                          return ranked[0][1]
-                      return None
-                  seen=set()
-                  started=time.monotonic()
-                  while time.monotonic()-started<150:
-                      guard(page)
-                      ordered,saved,more=checkpoint()
-                      for line in journal.read_text(encoding="utf-8").splitlines():
-                          try:
-                              for row in json.loads(line).get("body",{}).get("articleList",[]):
-                                  rows[str(row.get("articleNo"))]=row
-                          except (ValueError,TypeError,AttributeError):
-                              pass
-                      current=links()
-                      raw=current.evaluate_all("""els=>els.map(e=>({text:(e.innerText||'').trim(),expanded:e.getAttribute('aria-expanded')}))""")
-                      candidates=[(i,identify(a["text"])) for i,a in enumerate(raw)]
-                      pending=[(i,no) for i,no in candidates if no and no not in saved and no not in seen]
-                      if not pending:
-                          emit("VISIBLE_PENDING_EXHAUSTED",visible=len(raw),unmatched=sum(no is None for i,no in candidates),pending=len(set(ordered)-saved),has_more=more)
-                          if more is True and raw:
-                              current.last.scroll_into_view_if_needed(timeout=5000)
-                              page.wait_for_timeout(2500)
-                              new,_,newmore=checkpoint()
-                              if len(new)>len(ordered):
-                                  emit("PAGE_APPENDED",before=len(ordered),after=len(new))
-                                  continue
-                          break
-                      index,no=pending[0]
-                      seen.add(no)
-                      emit("DETAIL_BEGIN",index=index+1,total=len(raw),expanded=raw[index]["expanded"])
-                      current.nth(index).click(timeout=8000)
-                      page.wait_for_timeout(2500)
-                      guard(page)
-                      ordered,saved,more=status("DETAIL_PROGRESS")
-                      if no not in saved:
-                          scoped=current.nth(index).evaluate("""e=>{const r=e.closest('.item')||e.parentElement;return [...r.querySelectorAll('a,button,[role=button]')].map(x=>({tag:x.tagName,cls:x.className,expanded:x.getAttribute('aria-expanded'),length:(x.innerText||'').trim().length}))}""")
-                          emit("DETAIL_UNRESOLVED_CONTINUE",index=index+1,controls=scoped)
-                      if not (set(ordered)-saved) and more is False:
-                          emit("COMPLEX_COMPLETE")
-                          break
+                          continue
+                  pending=[no for no in known if no not in done]
+                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(done & set(known)),pending=len(pending))
+                  if not pending:
+                      emit("NO_PENDING")
                   else:
-                      emit("CHECKPOINT_TIME_LIMIT")
-                  status("LOCAL_TOTALS")
-                  emit("RUN_END",**stats)
+                      if not templates:
+                          raise RuntimeError("OBSERVED_SAME_ORIGIN_GET_TEMPLATE_REQUIRED")
+                      old,u,q=templates[-1]
+                      no=pending[0]
+                      for key,val in q:
+                          if val==old and key.lower() not in ("articleno","articleid"):
+                              raise RuntimeError("AMBIGUOUS_TEMPLATE_PARAMETER")
+                      q=[(key,no if key.lower() in ("articleno","articleid") and val==old else val) for key,val in q]
+                      url=urlunsplit((u.scheme,u.netloc,"/api/articles/"+no,urlencode(q),""))
+                      original_url=page.url
+                      emit("FETCH_BEGIN",endpoint="/api/articles/{articleNo}",query_keys=[k for k,v in q],clicks=0,external_redirects="blocked")
+                      t=time.perf_counter()
+                      with page.expect_response(lambda r:r.url==url and r.request.method=="GET" and r.request.resource_type=="fetch",timeout=20000) as waiter:
+                          result=page.evaluate("""async (url)=>{
+                              const u=new URL(url,location.origin);
+                              if(u.origin!==location.origin||!/^\\/api\\/articles\\/\\d+$/.test(u.pathname))throw Error('INVALID_TARGET');
+                              const controller=new AbortController();
+                              const timer=setTimeout(()=>controller.abort(),15000);
+                              try {
+                                  const r=await fetch(u.href,{method:'GET',credentials:'same-origin',redirect:'error',signal:controller.signal,headers:{'Accept':'application/json'}});
+                                  await r.arrayBuffer();
+                                  return {status:r.status,redirected:r.redirected};
+                              } finally {clearTimeout(timer);}
+                          }""",url)
+                      response=waiter.value
+                      emit("FETCH_RESPONSE",status=response.status,resource_type=response.request.resource_type,elapsed_ms=round((time.perf_counter()-t)*1000),redirected=result["redirected"],page_unchanged=page.url==original_url)
+                      if response.status!=200 or result["redirected"] or page.url!=original_url:
+                          raise RuntimeError("NON_SUCCESS_OR_NAVIGATION_STOP")
+                      body=response.json()
+                      if not isinstance(body,dict) or str(body.get("articleDetail",{}).get("articleNo",""))!=no:
+                          emit("DETAIL_UNAVAILABLE",reason="unmatched_or_external_only")
+                          raise RuntimeError("INTERNAL_DETAIL_NOT_CONFIRMED")
+                      event={"event":"AJAX_BODY","time":datetime.now().astimezone().isoformat(),"requestId":str(uuid.uuid4()),"status":200,"url":url,"method":"GET","postData":None,"body":clean(body),"task":"no_click_fetch"}
+                      append("ajax.jsonl",json.dumps(event,ensure_ascii=False))
+                      done.add(no)
+                      emit("DETAIL_SAVED",list_unique=len(known),detail_unique=len(done & set(known)),pending=len(set(known)-done),clicks=0)
+                  emit("RUN_END",mode="same_origin_fetch")
           except Exception as e:
               emit("RUN_ERROR",error=type(e).__name__)
               raise
           '@ | & $py.Source -u -
-          if ($LASTEXITCODE -ne 0) { throw 'LIVE_TEST_FAILED' }
+          if ($LASTEXITCODE -ne 0) { throw 'FETCH_PROOF_FAILED' }
