@@ -1,0 +1,55 @@
+name: HITEL macOS Naver Land auto-select complex verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-auto-complex-once.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Select sample complex in existing dedicated Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$HOME/HITEL-NaverLand-mac"
+          .venv/bin/python - <<'PY'
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          import re
+          from collector import emit
+          HOSTS={'new.land.naver.com','fin.land.naver.com'}
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+              pages=[q for c in b.contexts for q in c.pages if urlsplit(q.url).hostname in HOSTS]
+              if len(pages)!=1: raise RuntimeError('ONE_NAVER_TAB_REQUIRED')
+              page=pages[0]
+              emit('AUTO_SELECT_BEGIN',complex_no='123207')
+              denied=[]
+              page.on('response',lambda r: denied.append(r.status) if urlsplit(r.url).hostname in HOSTS and r.status in (401,403,429) else None)
+              response=page.goto('https://new.land.naver.com/complexes/123207?ms=37.529658,126.840461,17&a=APT:ABYG:JGC:PRE&e=RETAIL',wait_until='domcontentloaded',timeout=30000)
+              if not response or response.status>=400 or urlsplit(page.url).hostname not in HOSTS: raise RuntimeError('PAGE_NAVIGATION_FAILED')
+              emit('AUTO_SELECT_NAVIGATED',status=response.status,path=urlsplit(page.url).path)
+              for i in range(20):
+                  if denied: raise RuntimeError('HTTP_DENIED_STOP')
+                  body=page.locator('body').inner_text(timeout=5000)
+                  if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한',body,re.I): raise RuntimeError('CHALLENGE_STOP')
+                  n=page.locator('a.item_link:visible').filter(has_text=re.compile(r'매매|전세|월세')).count()
+                  if n:
+                      emit('AUTO_SELECT_READY',visible_rows=n)
+                      break
+                  page.wait_for_timeout(1000)
+              else:
+                  emit('AUTO_SELECT_NO_ROWS',path=urlsplit(page.url).path,anchors=page.locator('a.item_link').count())
+                  raise RuntimeError('NO_VISIBLE_ROWS')
+          PY
+      - name: Save up to five verified listing details locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" collect --limit 5 --seconds 90
