@@ -211,6 +211,20 @@ async def wait_for_download_start(prepare, download_future, timeout=145):
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
+async def deletion_notice_visible(page):
+    # Match the actual terminal page, not a document whose title merely
+    # contains the word "deleted". Check again as late content arrives.
+    try:
+        title = (await page.title()).strip()
+        heading = page.get_by_text("Deletion notice", exact=True)
+        message = page.get_by_text(re.compile(r"^The document\s+.+\s+has been deleted\.?$", re.I))
+        heading_visible = bool(await heading.count() and await heading.first.is_visible(timeout=600))
+        message_visible = bool(await message.count() and await message.first.is_visible(timeout=600))
+        title_matches = bool(re.fullmatch(r"Deletion notice(?:\s*\|\s*Scribd)?", title, re.I))
+        return (heading_visible and message_visible) or (title_matches and (heading_visible or message_visible))
+    except Exception:
+        return False
+
 async def one_permitted_download_test(context, item, destination: Path, results_dir: Path, defer_completion=False):
     """Test one user's authorized PDF download with the actual Scribd modal DOM.
 
@@ -313,6 +327,12 @@ async def one_permitted_download_test(context, item, destination: Path, results_
             continue_clicks = 0
             next_status_log = time.monotonic()
             while not download_future.done():
+                if await deletion_notice_visible(page):
+                    result["status"] = "document_deleted"
+                    result["steps"].append("deletion_notice_confirmed")
+                    result["final_url"] = page.url
+                    print(f"SKIP_DELETED doc={item['document_id']} | 삭제된 문서 - 다음 문서로 이동", flush=True)
+                    return
                 now = time.monotonic()
                 if now >= next_status_log:
                     stage = ("final_download_clicked" if result["final_download_anchor_clicked"]
@@ -363,7 +383,7 @@ async def one_permitted_download_test(context, item, destination: Path, results_
         except asyncio.TimeoutError:
             result["status"] = "download_start_timeout"
             result["steps"].append("start_deadline_elapsed")
-        if not download_future.done() and result.get("status") != "modal_format_not_pdf":
+        if not download_future.done() and result.get("status") not in ("modal_format_not_pdf","document_deleted"):
             result["final_url"] = page.url
             result["final_modal_anchor_visible"] = bool(is_visible and await is_visible(modal_anchor))
             result["payment_continue_visible"] = bool(is_visible and await is_visible(payment_button))
@@ -388,7 +408,7 @@ async def one_permitted_download_test(context, item, destination: Path, results_
             if defer_completion:
                 return asyncio.create_task(completion)
             return await completion
-        elif result.get("status") != "modal_format_not_pdf":
+        elif result.get("status") not in ("modal_format_not_pdf","document_deleted"):
             if result.get("status") != "download_start_timeout":
                 result["status"] = "no_download_event"
             result["steps"].append("no_browser_download_event")
@@ -536,9 +556,9 @@ async def main():
         browser=await p.chromium.connect_over_cdp(cdp,timeout=15000)
         if not browser.contexts:raise RuntimeError("Chrome 로그인 창을 확인하십시오.")
         ctx=browser.contexts[0]
-        ok=0;fail=0;no_start=0;started_failed=0
+        ok=0;fail=0;no_start=0;started_failed=0;deleted=0
         def show_state(tabs,transfers):
-            print(f"STATE | 탭 처리 {tabs} | 다운로드 시작 후 완료/저장 대기 {transfers} | 저장 {ok} | 시작 못함 {no_start} | 시작 후 실패 {started_failed}",flush=True)
+            print(f"STATE | 탭 처리 {tabs} | 다운로드 시작 후 완료/저장 대기 {transfers} | 저장 {ok} | 삭제 문서 제외 {deleted} | 시작 못함 {no_start} | 시작 후 실패 {started_failed}",flush=True)
         async def start(r,index):
             print(f"시작 {index}/{len(pending)} | 문서 {r['document_id']}",flush=True)
             try:
@@ -546,16 +566,20 @@ async def main():
             except Exception as exc:
                 return {"status":"error:"+type(exc).__name__,"error":str(exc)[:300]}
         async def report(r,index,detail,started):
-            nonlocal ok,fail,no_start,started_failed
+            nonlocal ok,fail,no_start,started_failed,deleted
             saved=(detail.get("status")=="pdf_saved_on_pc" and detail.get("pdf_signature_valid") is True and (detail.get("file_size_bytes") or 0)>0)
-            ok+=saved;fail+=not saved
-            if not saved:
+            if detail.get("status")=="document_deleted":
+                deleted+=1
+            elif saved:
+                ok+=1
+            else:
+                fail+=1
                 if "browser_download_started" in detail.get("steps",[]):started_failed+=1
                 else:no_start+=1
-            emit({**detail,"no_start_count":no_start,"started_failed_count":started_failed,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
-            print(f"진행 {ok+fail}/{len(pending)} | 성공 {ok} | 미완료 {fail}",flush=True)
+            emit({**detail,"skipped_deleted_count":deleted,"no_start_count":no_start,"started_failed_count":started_failed,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
+            print(f"진행 {ok+fail+deleted}/{len(pending)} | 성공 {ok} | 삭제 제외 {deleted} | 미완료 {fail}",flush=True)
         await run_download_pipeline(pending,start,report,limit=3,max_inflight=6,on_state=show_state)
-        print(f"이번 실행 완료: 저장 {ok}건, 미완료 {fail}건. 미완료는 다음 실행에서 다시 확인합니다.",flush=True)
+        print(f"이번 실행 완료: 저장 {ok}건, 삭제 제외 {deleted}건, 미완료 {fail}건.",flush=True)
 if __name__=="__main__":
     asyncio.run(main())
 '@
