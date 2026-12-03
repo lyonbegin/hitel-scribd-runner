@@ -147,31 +147,11 @@ jobs:
                       guard(page)
                       choices=visible(page.get_by_text("\ub4f1\ucd0c\ub3d9",exact=True))
                       emit("REGION_SUGGESTIONS",count=len(choices))
-                      scored=[]
-                      for i,choice in enumerate(choices):
-                          info=choice.evaluate("""e => {
-                            const out=[]; let n=e;
-                            for(let i=0;n&&i<5;i++,n=n.parentElement){
-                              const t=(n.innerText||'').trim();
-                              out.push({tag:n.tagName,cls:typeof n.className==='string'?n.className.slice(0,100):'',length:t.length, seoul:t.includes('\uc11c\uc6b8'),gangseo:t.includes('\uac15\uc11c\uad6c'),deungchon:t.includes('\ub4f1\ucd0c\ub3d9')});
-                            } return out;
-                          }""")
-                          emit("REGION_CANDIDATE",index=i,ancestors=info)
-                          eligible=[j for j,a in enumerate(info) if a["seoul"] and a["gangseo"] and a["deungchon"] and a["length"]<100]
-                          if eligible:
-                              scored.append((min(eligible),i))
-                      if scored:
-                          best=min(s for s,i in scored)
-                          winners=[i for s,i in scored if s==best]
-                      else:
-                          winners=[]
-                      emit("REGION_MATCH",count=len(winners))
-                      if len(winners)==1:
-                          emit("UI_ACTION",action="select_verified_region")
-                          choices[winners[0]].click(timeout=5000)
-                      elif len(choices)==1:
-                          emit("UI_ACTION",action="select_region")
-                          choices[0].click(timeout=5000)
+                      exact=visible(page.locator("button.search_button:visible").filter(has_text=re.compile(r"^\s*\uac15\uc11c\uad6c\s*\ub4f1\ucd0c\ub3d9\s*$")))
+                      emit("REGION_MATCH",count=len(exact))
+                      if len(exact)==1:
+                          emit("UI_ACTION",action="select_verified_region",label="\uac15\uc11c\uad6c \ub4f1\ucd0c\ub3d9")
+                          exact[0].click(timeout=5000)
                       else:
                           emit("REGION_AMBIGUOUS",count=len(choices))
                       page.wait_for_timeout(4000)
