@@ -1,0 +1,20 @@
+name: HITEL Mac display off with watchdog verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-display-off-watchdog-20261204.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Test runner and power state without waking display
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '[MAC_RUNNER_RESPONDED]'
+          pmset -g assertions | grep -E '^ *Prevent(UserIdleDisplaySleep|SystemSleep|UserIdleSystemSleep) +' || true
+          ioreg -n IODisplayWrangler -r -d 1 | grep -E 'CurrentPowerState|DevicePowerState' | head -3 || true
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" probe --limit 1 --seconds 20
