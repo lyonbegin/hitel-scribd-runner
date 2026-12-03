@@ -14,70 +14,99 @@ jobs:
     runs-on: [self-hosted, macOS, hitel-naverplace-mac]
     timeout-minutes: 3
     steps:
-      - name: Observe one ordinary public search on existing 9555 browser
+      - name: Verify actual public place records from one normal search
         shell: bash
         run: |
           set -euo pipefail
           "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
-          import collections,json,time
+          import collections,json,re
           from urllib.parse import quote,urlsplit
-          from importlib.metadata import version
           from playwright.sync_api import sync_playwright
-          print("PLAYWRIGHT",version("playwright"),flush=True)
+          query="서울 강서구 등촌동 카페"
+          roots=collections.Counter()
+          statuses=collections.Counter()
+          samples={}
+          list_ids=set()
+          detail_ids=set()
+          blocked=[]
+          json_count=0
+          errors=0
+          def allowed(u):
+              h=urlsplit(u).hostname or ""
+              return h=="naver.com" or h.endswith(".naver.com")
+          def safe_text(x):
+              return x.strip()[:160] if isinstance(x,str) else ""
+          def record(root,endpoint,x):
+              if not isinstance(x,dict):return
+              pid=x.get("id") or x.get("placeId") or x.get("businessId")
+              name=safe_text(x.get("name") or x.get("businessName") or x.get("placeName"))
+              if not re.fullmatch(r"[0-9]{4,20}",str(pid)) or not name:return
+              address=safe_text(x.get("roadAddress") or x.get("address"))
+              if not address and isinstance(x.get("address"),dict):
+                  address=safe_text(x["address"].get("roadAddress") or x["address"].get("address"))
+              key=(root,str(pid))
+              if root=="placeDetail":detail_ids.add(str(pid))
+              else:list_ids.add(str(pid))
+              if key not in samples and sum(k[0]==root for k in samples)<3:
+                  samples[key]={"root":root,"endpoint":endpoint,"id":str(pid),"name":name,"address":address,"category":safe_text(x.get("category") or x.get("categoryName"))}
+          def visit_list(root,endpoint,v):
+              if isinstance(v,list):
+                  for x in v:record(root,endpoint,x)
+              elif isinstance(v,dict):
+                  for k in ("businesses","restaurants","items","places","list","results"):
+                      if k in v:visit_list(root,endpoint,v[k])
+                  record(root,endpoint,v)
           with sync_playwright() as p:
               b=p.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
               pages=[x for c in b.contexts for x in c.pages if urlsplit(x.url).hostname=="map.naver.com"]
-              if len(pages)!=1: raise SystemExit("EXPECTED_ONE_EXISTING_MAP_TAB")
+              if len(pages)!=1:raise SystemExit("EXPECTED_ONE_EXISTING_MAP_TAB")
               page=pages[0]
               context=page.context
-              finished=[]
-              statuses=collections.Counter()
-              blocked=[]
-              def allowed(u):
-                  h=urlsplit(u).hostname or ""
-                  return h=="naver.com" or h.endswith(".naver.com")
-              def observed(r):
-                  if not allowed(r.url) or r.request.resource_type not in ("xhr","fetch"): return
+              def response(r):
+                  if not allowed(r.url) or r.request.resource_type not in ("xhr","fetch"):return
                   statuses[str(r.status)]+=1
-                  if r.status in (401,403,429): blocked.append(r.status)
+                  if r.status in (401,403,429):blocked.append(r.status)
               def done(req):
-                  if allowed(req.url) and req.resource_type in ("xhr","fetch"): finished.append(req)
-              context.on("response",observed)
+                  global json_count,errors
+                  if blocked or not allowed(req.url) or req.resource_type not in ("xhr","fetch"):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      data=r.json()
+                      json_count+=1
+                      u=urlsplit(r.url)
+                      endpoint=u.hostname+("/graphql" if "/graphql" in u.path else "/public-response")
+                      for item in data if isinstance(data,list) else [data]:
+                          if not isinstance(item,dict):continue
+                          d=item.get("data")
+                          if isinstance(d,dict):
+                              for k,v in d.items():
+                                  roots[k]+=1
+                                  if k=="placeDetail":record(k,endpoint,v)
+                                  elif k in ("placeList","restaurants","openingRestaurants"):visit_list(k,endpoint,v)
+                  except Exception:errors+=1
+              context.on("response",response)
               context.on("requestfinished",done)
-              page.goto("https://map.naver.com/p/search/"+quote("서울 강서구 등촌동 카페",safe=""),wait_until="domcontentloaded",timeout=40000)
-              for i in range(25):
-                  if blocked: break
+              page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=40000)
+              for i in range(30):
+                  if blocked:break
                   page.wait_for_timeout(1000)
                   if any("captcha" in f.url.lower() or "challenge" in f.url.lower() for f in page.frames):
                       blocked.append("challenge");break
-              roots=collections.Counter()
-              endpoints=collections.Counter()
-              list_records=0
-              json_count=0
-              gql_count=0
+              visible=False
               if not blocked:
-                  for req in finished:
+                  frame=page.frame(name="searchIframe")
+                  if frame:
                       try:
-                          r=req.response()
-                          if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():continue
-                          endpoint=urlsplit(r.url)
-                          endpoints[endpoint.hostname+endpoint.path.split("/graphql")[0]+("/graphql" if "/graphql" in endpoint.path else "")]+=1
-                          data=r.json()
-                          json_count+=1
-                          gql_count+=int("/graphql" in endpoint.path)
-                          for item in data if isinstance(data,list) else [data]:
-                              if not isinstance(item,dict):continue
-                              d=item.get("data")
-                              if not isinstance(d,dict):continue
-                              for k,v in d.items():
-                                  roots[k]+=1
-                                  if k=="placeList" and isinstance(v,dict):
-                                      a=v.get("businesses")
-                                      if isinstance(a,dict) and isinstance(a.get("items"),list):
-                                          list_records+=len(a["items"])
-                      except Exception:
-                          continue
-              print("MILESTONE "+json.dumps({"port":9555,"json_count":json_count,"graphql_count":gql_count,"roots":dict(roots),"place_list_records":list_records,"status_counts":dict(statuses),"restrictions":blocked,"state":"RESTRICTED" if blocked else "LIST_OBSERVED" if list_records else "LIST_NOT_OBSERVED"},ensure_ascii=False),flush=True)
-              if blocked: raise SystemExit("ACCESS_RESTRICTION")
-              if not list_records: raise SystemExit("PLACE_LIST_NOT_OBSERVED")
+                          txt=frame.locator("body").inner_text(timeout=2000)
+                          if any(s in txt for s in ("자동입력 방지","보안 확인","접근이 제한")):blocked.append("visible_restriction")
+                          else:visible=len(txt)>150 and ("카페" in txt or "커피" in txt)
+                      except Exception:pass
+              print("MILESTONE "+json.dumps({"query":query,"port":9555,"json_count":json_count,"roots":dict(roots),"list_ids":len(list_ids),"detail_ids":len(detail_ids),"matched_ids":len(list_ids&detail_ids),"search_frame_visible":visible,"status_counts":dict(statuses),"parse_errors":errors,"restrictions":blocked},ensure_ascii=False),flush=True)
+              if blocked:raise SystemExit("ACCESS_RESTRICTION")
+              for sample in list(samples.values())[:9]:
+                  print("PUBLIC_SAMPLE "+json.dumps(sample,ensure_ascii=False),flush=True)
+              if not samples:raise SystemExit("NO_PUBLIC_RECORD_VALUES")
+              if not list_ids:raise SystemExit("DETAIL_ONLY_LIST_NOT_VERIFIED")
           PY
