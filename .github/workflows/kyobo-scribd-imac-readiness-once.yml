@@ -1,0 +1,36 @@
+name: HITEL iMac Kyobo Scribd runner readiness
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/kyobo-scribd-imac-readiness-once.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read-only readiness verification on the existing iMac
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '[IMAC_RUNNER_RESPONDED]'
+          test -f "$HOME/actions-runner-naverland/run.sh"
+          test -f "$HOME/actions-runner-naverland/runner_watchdog.py"
+          PY="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          test -x "$PY"
+          "$PY" "$HOME/actions-runner-naverland/runner_watchdog.py" --self-test
+          "$PY" -c 'import playwright; print("PLAYWRIGHT_READY")'
+          if command -v node >/dev/null 2>&1; then node --version; else echo 'NODE_NOT_ON_RUNNER_PATH'; fi
+          if test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"; then echo 'CHROME_READY'; else echo 'CHROME_PATH_NOT_FOUND'; fi
+          "$PY" - <<'PY'
+          import socket
+          for port in (9555,9666,9777,9888):
+              with socket.socket() as s:
+                  s.settimeout(1)
+                  print("PORT",port,"LISTENING" if s.connect_ex(("127.0.0.1",port)) == 0 else "NOT_LISTENING")
+          PY
+          echo '[READ_ONLY_CHECK_COMPLETE]'
