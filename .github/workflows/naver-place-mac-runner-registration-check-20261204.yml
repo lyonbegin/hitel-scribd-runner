@@ -1,0 +1,32 @@
+name: HITEL Naver Place separate runner readiness
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-runner-registration-check-20261204.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check runner setup without exposing credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$HOME/actions-runner-naverplace"
+          test -f "$BASE/config.sh"
+          test -x "$BASE/bin/Runner.Listener"
+          test -f "$BASE/runner_watchdog.py"
+          echo '[PLACE_RUNNER_INSTALLED]'
+          if test -f "$BASE/.runner"; then echo '[PLACE_ALREADY_REGISTERED]'; else echo '[PLACE_REGISTRATION_PENDING]'; fi
+          unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+          if command -v gh >/dev/null 2>&1; then
+            echo '[GH_CLI_INSTALLED]'
+            if gh auth status --hostname github.com >/dev/null 2>&1; then
+              user="$(gh api user --jq .login 2>/dev/null || true)"
+              if [[ "$user" == lyonbegin ]]; then echo '[GH_CLI_AUTHORIZED_OWNER]'; else echo '[GH_CLI_OWNER_NOT_CONFIRMED]'; fi
+            else echo '[GH_CLI_LOGIN_REQUIRED]'; fi
+          else echo '[GH_CLI_NOT_INSTALLED]'; fi
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" "$HOME/HITEL-NaverPlace-mac/probe_9555.py"
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" probe --limit 1 --seconds 20
