@@ -20,7 +20,10 @@ jobs:
           $tabs = @(foreach ($t in (Invoke-RestMethod 'http://127.0.0.1:9777/json/list' -UseBasicParsing -TimeoutSec 5)) { if ($t.type -eq 'page' -and $t.url -match '^https://(new|fin)\.land\.naver\.com(?:/|$)') { $t } })
           Write-Host "[CDP_READY] $($v.Browser) port=9777 naver_tabs=$($tabs.Count)"
           if ($tabs.Count -lt 1) { throw 'NAVER_TAB_REQUIRED' }
-          $py = Get-Command python.exe -CommandType Application -ErrorAction Stop
+          $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notmatch '\\WindowsApps\\' }) | Select-Object -First 1
+          if (!$py) { throw 'EXISTING_PYTHON_NOT_FOUND' }
+          & $py.Source -c "import sys; import playwright.sync_api; print('[PYTHON_PLAYWRIGHT_OK]',sys.version.split()[0])"
+          if ($LASTEXITCODE -ne 0) { throw 'PLAYWRIGHT_IMPORT_FAILED' }
           @'
           from playwright.sync_api import sync_playwright
           from urllib.parse import urlsplit
