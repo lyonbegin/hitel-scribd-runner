@@ -1,0 +1,47 @@
+# Copy to .github/workflows/naver-land-local.yml in a dedicated PRIVATE repository.
+name: Naver Land local browser
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Inspect visible UI or run verified local config
+        type: choice
+        options: [inspect, run]
+        default: inspect
+      limit:
+        description: Maximum search combinations in this run
+        type: number
+        default: 1
+permissions:
+  contents: read
+concurrency:
+  group: naver-land-local-browser
+  cancel-in-progress: false
+jobs:
+  collect:
+    if: github.event.repository.private == true
+    runs-on: [self-hosted, Windows, naver-land]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check interactive Windows session
+        shell: powershell
+        run: |
+          if ((Get-Process -Id $PID).SessionId -eq 0) { throw 'INTERACTIVE_SESSION_REQUIRED' }
+          py -3 -c "import playwright"
+          if ($LASTEXITCODE -ne 0) { throw 'Install playwright locally first' }
+      - name: Connect to independent Chrome
+        shell: powershell
+        env:
+          MODE: ${{ inputs.mode }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          $root = Join-Path $env:USERPROFILE 'HITEL-NaverLand'
+          if ($env:MODE -eq 'inspect') {
+            py -3 naver-land/local_browser.py --port 7777 --inspect
+          } else {
+            py -3 naver-land/local_browser.py --port 7777 --config (Join-Path $root 'config.json') --output $root --limit ([int]$env:LIMIT)
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'LOCAL_BROWSER_FAILED' }
