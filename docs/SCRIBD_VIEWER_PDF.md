@@ -1,4 +1,4 @@
-# HITEL Scribd Original IMG V7 — 연속 스크롤·비동기 저장
+# HITEL Scribd Original IMG V7.1 — 연속 스크롤·비동기 저장
 
 1. 실행 중인 V5/V6를 Ctrl+C로 중지합니다.
 2. ZIP을 기존 실행 폴더에 모두 덮어씁니다.
@@ -27,3 +27,5 @@ JPEG·PNG는 원본 바이트를 유지합니다. WebP·AVIF 등은 원본을 �
 기존 HITEL_IMG_INFLIGHT 설정은 V7 스크롤 속도에 사용하지 않습니다.
 
 검증: 비동기 수집·응답 순서·누락 재처리·캐시 재사용·중지 처리·이미지/PDF 단위 테스트. 실제 사용자 로그인 Scribd 문서의 저장 성공과 처리 속도는 PC 실행 결과로 확인해야 합니다.
+
+V7.1 수정: Playwright 미지원 polling 옵션으로 시작 단계에서 실패하던 오류를 수정했습니다. 실제 브라우저 MutationObserver를 page.evaluate로 등록합니다. 시작 로그에 `VIEWER_ENGINE version=7.1`이 표시됩니다.

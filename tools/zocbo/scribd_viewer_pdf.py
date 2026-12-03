@@ -145,22 +145,48 @@ def build_pdf(paths: list[Path], target: Path, expected: int):
         temp.unlink(missing_ok=True)
 
 
-async def read_metadata(page, document_id, timeout):
-    # Chromium's MutationObserver wakes on DOM changes; no Python sleep loop.
-    expression = """() => {
+METADATA_WAIT_JS = """timeoutMs => new Promise((resolve, reject) => {
+  let observer = null, timer = null, done = false;
+  const finish = (value, error) => {
+    if (done) return;
+    done = true;
+    observer?.disconnect();
+    if (timer !== null) clearTimeout(timer);
+    if (window.__hitelCancelMetadata === cancel) delete window.__hitelCancelMetadata;
+    if (error) reject(error); else resolve(value);
+  };
+  const cancel = () => finish({cancelled:true});
+  window.__hitelCancelMetadata = cancel;
+  const check = () => {
+    try {
+      if ((""" + DELETION_JS + """)()) return finish({deleted:true});
       const meta = (""" + METADATA_JS + """)();
-      if ((""" + DELETION_JS + """)()) return {deleted:true};
       if (meta.expected > 0 && meta.ids.length === meta.expected &&
-          meta.ids.every((n,i)=>n===i+1)) return meta;
-      return false;
-    }"""
-    handle = await page.wait_for_function(expression, polling='mutation', timeout=timeout*1000)
+          meta.ids.every((n,i)=>n===i+1)) finish(meta);
+    } catch (error) { finish(null, error); }
+  };
+  observer = new MutationObserver(check);
+  observer.observe(document, {subtree:true, childList:true, characterData:true, attributes:true});
+  timer = setTimeout(() => finish(null, new Error('PAGE_MANIFEST_NOT_READY')), timeoutMs);
+  check();
+})"""
+
+
+async def read_metadata(page, document_id, timeout):
+    # Playwright supports polling='raf' or milliseconds, NOT 'mutation'.
+    # Run the actual browser MutationObserver directly; the timer only bounds failure.
     try:
-        meta = await handle.json_value()
-    finally:
-        await handle.dispose()
+        meta = await page.evaluate(METADATA_WAIT_JS, max(1, int(timeout*1000)))
+    except asyncio.CancelledError:
+        try:
+            if not page.is_closed():
+                await page.evaluate("() => window.__hitelCancelMetadata?.()")
+        finally:
+            raise
     if meta.get('deleted'):
         raise DocumentDeletedError('DOCUMENT_DELETED: visible deletion notice')
+    if meta.get('cancelled'):
+        raise asyncio.CancelledError()
     if meta['id'] and meta['id'] != document_id:
         raise ValueError('DOCUMENT_ID_MISMATCH')
     return meta
@@ -522,6 +548,7 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
     cache = work / 'viewer-pages-img-v5' / document_id
     cache.mkdir(parents=True, exist_ok=True)
     checkpoint = cache / 'pages.json'
+    print(f'VIEWER_ENGINE version=7.1 doc={document_id}', flush=True)
     page = await context.new_page()
     response_index = ImageResponseIndex(page, cache / '_responses')
     collector = None
