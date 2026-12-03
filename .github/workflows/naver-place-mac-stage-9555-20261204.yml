@@ -1,0 +1,311 @@
+name: HITEL Naver Place Mac 9555 isolated installation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-stage-9555-20261204.yml]
+permissions: {}
+jobs:
+  stage:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Stage dedicated 9555 Chrome and local tooling
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="$HOME/HITEL-NaverPlace-mac"
+          RUNNER="$HOME/actions-runner-naverplace"
+          mkdir -p "$BASE" "$RUNNER"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          put_file() {
+            if [[ -e "$2" ]]; then
+              cmp -s "$1" "$2" || { echo "[EXISTING_DIFFERENT_FILE] $(basename "$2")"; return 1; }
+            else
+              install -m 700 "$1" "$2"
+            fi
+          }
+          cat > "$TMP/probe_9555.py" <<'PYTHON_SOURCE'
+          #!/usr/bin/env python3
+          """Read-only 9555 readiness. No provider requests; no browser URLs or credentials logged."""
+          import json,sys
+          from urllib.request import urlopen
+          from urllib.parse import urlsplit
+          def read(path):
+              with urlopen("http://127.0.0.1:9555"+path,timeout=4) as r:
+                  return json.load(r)
+          def main():
+              try:
+                  version=read("/json/version")
+                  targets=read("/json/list")
+                  pages=[t for t in targets if t.get("type")=="page" and t.get("webSocketDebuggerUrl")]
+                  naver=sum(urlsplit(t.get("url","")).hostname=="map.naver.com" for t in pages)
+                  result={"port":9555,"chrome_cdp":bool(version.get("Browser") and version.get("webSocketDebuggerUrl")),"page_count":len(pages),"naver_map_pages":naver}
+                  result["ready"]=result["chrome_cdp"] and len(pages)==1 and naver==1
+                  print(json.dumps(result))
+                  return 0 if result["ready"] else 2
+              except (OSError,ValueError) as e:
+                  print(json.dumps({"port":9555,"ready":False,"error_type":type(e).__name__}))
+                  return 2
+          if __name__=="__main__":sys.exit(main())
+          PYTHON_SOURCE
+          cat > "$TMP/runner_watchdog.py" <<'PYTHON_SOURCE'
+          #!/usr/bin/env python3
+          """Event-driven local GitHub Actions runner supervisor; Python 3.9+, macOS."""
+          import datetime
+          import fcntl
+          import os
+          import re
+          import queue
+          import signal
+          import subprocess
+          import sys
+          import time
+          import threading
+          from pathlib import Path
+          
+          BASE = Path(__file__).resolve().parent
+          LOG = Path.home() / "HITEL-NaverPlace-mac" / "runner_watchdog.log"
+          EXPIRED = re.compile(r"Runner connect error:.*(?:the token expired|token has expired)", re.I)
+          JOB_START = re.compile(r"\bRunning job:", re.I)
+          JOB_END = re.compile(r"\bJob .+ completed with result:", re.I)
+          REGISTRATION_LOST = re.compile(r"runner registration has been deleted|runner is not configured|not configured. run config", re.I)
+          
+          
+          def event(name, detail=""):
+              stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+              line = f"{stamp} [{name}] {detail}".rstrip()
+              print(line, flush=True)
+              LOG.parent.mkdir(parents=True, exist_ok=True)
+              fd = os.open(str(LOG), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+              with os.fdopen(fd, "a", encoding="utf-8") as f:
+                  f.write(line + "\n")
+          
+          
+          def process_table():
+              return subprocess.check_output(["ps", "-axo", "pid=,pgid=,command="], text=True)
+          
+          
+          def existing_listener():
+              target = str(BASE / "bin" / "Runner.Listener")
+              for row in process_table().splitlines():
+                  parts = row.strip().split(None, 2)
+                  if len(parts) == 3 and parts[2].startswith(target) and (
+                      len(parts[2]) == len(target) or parts[2][len(target)] == " "
+                  ):
+                      return int(parts[0])
+              return None
+          
+          
+          def worker_in_group(pgid):
+              for row in process_table().splitlines():
+                  parts = row.strip().split(None, 2)
+                  if len(parts) != 3 or parts[1] != str(pgid):
+                      continue
+                  if re.search(r"(?:^|/)Runner\.Worker(?:\s|$)", parts[2]):
+                      return True
+              return False
+          
+          
+          class State:
+              def __init__(self):
+                  self.active = False
+                  self.expired = False
+                  self.registration_lost = False
+          
+              def feed(self, line):
+                  if JOB_START.search(line):
+                      self.active = True
+                  if JOB_END.search(line):
+                      self.active = False
+                  if EXPIRED.search(line):
+                      self.expired = True
+                  if REGISTRATION_LOST.search(line):
+                      self.registration_lost = True
+                  if "Listening for Jobs" in line or "Runner reconnected" in line:
+                      self.expired = False
+          
+              def restart_safe(self, worker_present):
+                  return self.expired and not self.active and not worker_present
+          
+          
+          def stop_child(child):
+              if child.poll() is not None:
+                  return
+              for sig, timeout in ((signal.SIGINT, 15), (signal.SIGTERM, 10)):
+                  try:
+                      os.killpg(child.pid, sig)
+                  except ProcessLookupError:
+                      break
+                  try:
+                      child.wait(timeout=timeout)
+                  except subprocess.TimeoutExpired:
+                      continue
+                  break
+              if child.poll() is None:
+                  raise RuntimeError("Runner did not shut down safely; manual intervention required")
+          
+          
+          def supervisor():
+              if not (BASE / "run.sh").is_file():
+                  raise RuntimeError("Place this file in the existing actions-runner-naverplace directory.")
+              with (BASE / ".hitel_watchdog.lock").open("a") as lock:
+                  try:
+                      fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                  except BlockingIOError:
+                      event("ALREADY_RUNNING")
+                      return 2
+                  child = None
+                  delay = 5
+                  try:
+                      while True:
+                          existing = existing_listener()
+                          if existing:
+                              event("EXISTING_LISTENER", f"pid={existing}; stop the old runner first")
+                              return 2
+                          state = State()
+                          start = time.monotonic()
+                          event("RUNNER_START")
+                          child = subprocess.Popen(
+                              ["/bin/bash", str(BASE / "run.sh")], cwd=str(BASE),
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace", bufsize=1, start_new_session=True,
+                          )
+                          assert child.stdout is not None
+                          lines = queue.Queue()
+                          def read_output(stream, output):
+                              try:
+                                  for line in stream:
+                                      output.put(line)
+                              finally:
+                                  output.put(None)
+                          threading.Thread(target=read_output, args=(child.stdout, lines), daemon=True).start()
+                          deferred = False
+                          while True:
+                              try:
+                                  line = lines.get(timeout=1)
+                              except queue.Empty:
+                                  line = ""
+                              if line is None:
+                                  break
+                              if line:
+                                  print(line, end="", flush=True)
+                                  state.feed(line)
+                              if state.registration_lost and not state.active and not worker_in_group(child.pid):
+                                  event("REGISTRATION_LOST", "stop and check GitHub runner registration")
+                                  stop_child(child)
+                                  return 3
+                              if state.expired:
+                                  if state.restart_safe(worker_in_group(child.pid)):
+                                      event("TOKEN_EXPIRED_RESTART", "no active job")
+                                      stop_child(child)
+                                      break
+                                  if not deferred:
+                                      event("RECOVERY_DEFERRED", "job still active")
+                                      deferred = True
+                              else:
+                                  deferred = False
+                          child.wait()
+                          child = None
+                          if time.monotonic() - start > 600:
+                              delay = 5
+                          event("RUNNER_RESTART_WAIT", f"seconds={delay}")
+                          time.sleep(delay)
+                          delay = min(delay * 2, 60)
+                  except KeyboardInterrupt:
+                      event("WATCHDOG_STOP", "manual interrupt")
+                      return 0
+                  finally:
+                      if child is not None:
+                          stop_child(child)
+          
+          
+          def self_test():
+              s = State()
+              s.feed("2026-12-03 15:09:32Z: Runner connect error: The token expired on 12/03/2026 15:14:32. Retrying until reconnected.")
+              assert s.restart_safe(False)
+              assert not s.restart_safe(True)
+              s.feed("2026-12-03 15:10:00Z: Running job: verify")
+              assert not s.restart_safe(False)
+              s.feed("Job verify completed with result: Succeeded")
+              assert s.restart_safe(False)
+              s.feed("Listening for Jobs")
+              assert not s.restart_safe(False)
+              s.feed("Runner registration has been deleted from the server")
+              assert s.registration_lost
+              print("SELF_TEST_OK: expired/idle, worker guard, active job guard, recovered, missing registration")
+          
+          
+          if __name__ == "__main__":
+              if "--self-test" in sys.argv:
+                  self_test()
+              else:
+                  sys.exit(supervisor())
+          PYTHON_SOURCE
+          cat > "$TMP/private-workflow.yml" <<'WORKFLOW_SOURCE'
+          name: HITEL Naver Place iMac 9555 readiness
+          on:
+            workflow_dispatch:
+          permissions: {}
+          concurrency:
+            group: hitel-naverplace-mac
+            cancel-in-progress: false
+          jobs:
+            probe:
+              if: github.repository == 'lyonbegin/hitel-naverplace-mac' && github.event.repository.private == true && github.ref == 'refs/heads/main'
+              runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+              timeout-minutes: 2
+              steps:
+                - name: Read-only local readiness
+                  shell: bash
+                  run: |
+                    set -euo pipefail
+                    test -x "$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+                    "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" "$HOME/HITEL-NaverPlace-mac/probe_9555.py"
+          WORKFLOW_SOURCE
+          put_file "$TMP/probe_9555.py" "$BASE/probe_9555.py"
+          put_file "$TMP/runner_watchdog.py" "$RUNNER/runner_watchdog.py"
+          put_file "$TMP/private-workflow.yml" "$BASE/private-workflow.yml"
+          if [[ ! -x "$BASE/.venv/bin/python" ]]; then
+            python3 -m venv "$BASE/.venv"
+          fi
+          "$BASE/.venv/bin/python" -m py_compile "$BASE/probe_9555.py" "$RUNNER/runner_watchdog.py"
+          "$BASE/.venv/bin/python" "$RUNNER/runner_watchdog.py" --self-test
+          echo '[PLACE_SOURCES_INSTALLED]'
+          echo '[RUNNER_ARCH]' "$(uname -m)"
+          for port in 9666 9777; do
+            if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then echo "[UNCHANGED_PORT] $port listening"; else echo "[UNCHANGED_PORT] $port not-listening"; fi
+          done
+          if ! lsof -nP -iTCP:9555 -sTCP:LISTEN >/dev/null 2>&1; then
+            open -na "Google Chrome" --args --remote-debugging-port=9555 --remote-debugging-address=127.0.0.1 --user-data-dir="$BASE/chrome-profile" "https://map.naver.com/p/"
+            echo '[PLACE_CHROME_LAUNCHED]'
+          else
+            echo '[EXISTING_9555_LISTENER_PRESERVED]'
+          fi
+          for i in {1..20}; do
+            if "$BASE/.venv/bin/python" "$BASE/probe_9555.py"; then echo '[PLACE_CDP_READY]'; exit 0; fi
+            sleep 2
+          done
+          echo '[PLACE_CDP_NOT_READY]' 
+          exit 2
+      - name: Prepare official runner distribution without registering it
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUNNER="$HOME/actions-runner-naverplace"
+          if [[ -f "$RUNNER/config.sh" && -x "$RUNNER/bin/Runner.Listener" ]]; then echo '[PLACE_RUNNER_FILES_ALREADY_PRESENT]'; exit 0; fi
+          if [[ -f "$RUNNER/.runner" ]]; then echo '[EXISTING_REGISTRATION_PRESERVED]'; exit 2; fi
+          case "$(uname -m)" in x86_64) ARCH=x64;; arm64) ARCH=arm64;; *) exit 2;; esac
+          VERSION=2.338.2
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          curl -fL --retry 2 --max-time 120 "https://github.com/actions/runner/releases/download/v$VERSION/actions-runner-osx-$ARCH-$VERSION.tar.gz" -o "$TMP/runner.tar.gz"
+          mkdir "$TMP/extract"
+          tar -xzf "$TMP/runner.tar.gz" -C "$TMP/extract"
+          test -f "$TMP/extract/config.sh"
+          test -x "$TMP/extract/bin/Runner.Listener"
+          cp -Rn "$TMP/extract/." "$RUNNER/"
+          test -f "$RUNNER/config.sh"
+          test -x "$RUNNER/bin/Runner.Listener"
+          echo '[PLACE_RUNNER_FILES_READY] registration_pending=true'
