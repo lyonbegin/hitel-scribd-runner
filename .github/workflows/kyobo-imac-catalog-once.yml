@@ -1,0 +1,120 @@
+name: HITEL iMac Kyobo catalog verification
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-imac-catalog-once.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  kyobo:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Capture one pending Kyobo sales-ranked category in isolated Mac Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          test -x "$PY"
+          "$PY" - <<'PYTHON'
+          import json,os,re,socket,subprocess,time,hashlib
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs,urlencode
+          from urllib.request import urlopen,Request
+          from urllib.robotparser import RobotFileParser
+          from playwright.sync_api import sync_playwright
+          host="store.kyobobook.co.kr"
+          origin="https://"+host
+          seed=origin+"/category/domestic/2609/all"
+          n=1
+          port=9888
+          dest=Path.home()/"HITEL-Kyobo-mac"
+          dest.mkdir(mode=0o700,exist_ok=True)
+          out=dest/"results"
+          out.mkdir(mode=0o700,exist_ok=True)
+          profile=dest/"chrome-9888"
+          profile.mkdir(mode=0o700,exist_ok=True)
+          chrome=Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+          assert chrome.is_file()
+          with socket.socket() as s:
+              s.settimeout(1)
+              if s.connect_ex(("127.0.0.1",port))==0:
+                  raise RuntimeError("KYObO_PORT_ALREADY_IN_USE")
+          ua="CatalogStructureResearch/1.0"
+          policy=RobotFileParser()
+          with urlopen(Request(origin+"/robots.txt",headers={"User-Agent":ua}),timeout=15) as rr:
+              if rr.status!=200: raise RuntimeError("ROBOTS_UNAVAILABLE")
+              policy.parse(rr.read().decode("utf-8",errors="replace").splitlines())
+          url=seed+"?"+urlencode({"page":n,"sort":"sel"})
+          if not policy.can_fetch(ua,url):raise RuntimeError("CATEGORY_POLICY_DENIED")
+          child=subprocess.Popen([str(chrome),"--remote-debugging-address=127.0.0.1","--remote-debugging-port="+str(port),"--user-data-dir="+str(profile),"--no-first-run","--no-default-browser-check","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+          try:
+              for _ in range(30):
+                  try:
+                      with urlopen("http://127.0.0.1:9888/json/version",timeout=1) as r:
+                          if r.status==200:break
+                  except OSError:time.sleep(0.5)
+              else:raise RuntimeError("CDP_NOT_READY")
+              print("KYObO_MAC_CDP_READY",flush=True)
+              with sync_playwright() as pw:
+                  browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
+                  page=browser.contexts[0].new_page()
+                  matches=[];denied=[]
+                  def watch(resp):
+                      p=urlsplit(resp.url)
+                      if p.hostname!=host:return
+                      if resp.status in (401,403,429) and (resp.request.resource_type=="document" or p.path=="/api/gw/pdt/v2/category/all"):denied.append(resp.status)
+                      if p.path=="/api/gw/pdt/v2/category/all" and resp.request.method=="GET":
+                          q=parse_qs(p.query)
+                          if q.get("sort")==["sel"] and q.get("page")==[str(n)] and q.get("saleCmdtClstCode")==[seed.split("/")[-2]]:matches.append((resp,q))
+                  page.on("response",watch)
+                  res=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+                  if not res or res.status>=400 or urlsplit(page.url).hostname!=host:raise RuntimeError("NAVIGATION_FAILED")
+                  def check():
+                      if denied:raise RuntimeError("HTTP_RESTRICTED_"+str(denied[0]))
+                      if re.search(r"captcha|client challenge|access denied|자동입력 방지|비정상적인 접근|접근이 제한",page.title(),re.I):raise RuntimeError("CHALLENGE_STOP")
+                  for _ in range(20):
+                      check()
+                      if matches:break
+                      page.wait_for_timeout(500)
+                  if not matches:
+                      page.goto(seed,wait_until="domcontentloaded",timeout=30000)
+                      check()
+                      loc=page.get_by_text("판매량순",exact=True)
+                      if loc.count() and loc.first.is_visible():loc.first.click(timeout=5000)
+                      for _ in range(20):
+                          check()
+                          if matches:break
+                          page.wait_for_timeout(500)
+                  check()
+                  if not matches:raise RuntimeError("CATALOG_JSON_NOT_OBSERVED")
+                  resp,q=matches[-1]
+                  if resp.status!=200 or not policy.can_fetch(ua,resp.url):raise RuntimeError("RESPONSE_NOT_PERMITTED")
+                  per=int(q["per"][0])
+                  data=resp.json().get("data",{}).get("tabContents")
+                  if per!=20 or not isinstance(data,list) or len(data)>per:raise RuntimeError("UNEXPECTED_RESPONSE_SCHEMA")
+                  def val(x):return str(x).strip()[:500] if isinstance(x,(str,int)) and not isinstance(x,bool) else ""
+                  rows=[]
+                  for i,item in enumerate(data,1):
+                      p=item.get("productInfo") or {}
+                      title=val(p.get("cmdtName"))
+                      if title:rows.append({"position":i,"title":title,"contributor_display":val(p.get("chrcName")),"publisher":val(p.get("pbcmName")),"isbn":val(p.get("isbn")),"sale_product_id":val(p.get("saleCmdtid")),"product_code":val(p.get("cmdtcode")),"release_date":val(p.get("rlseDate"))})
+                  if data and not rows:raise RuntimeError("NO_TITLE_FIELDS")
+                  result={"kind":"kyobo","task_id":"kyobo-"+hashlib.sha256((seed+"|"+str(n)).encode()).hexdigest(),"category_url":seed,"page":n,"sort":"sel","per":per,"category_code":q["saleCmdtClstCode"][0],"response_count":len(data),"rows":rows}
+                  envelope={"version":1,"results":[result]}
+                  text=json.dumps(envelope,ensure_ascii=False,separators=(",",":"))
+                  file=out/(result["task_id"]+".json")
+                  tmp=file.with_suffix(".tmp")
+                  tmp.write_text(text,encoding="utf-8");tmp.replace(file)
+                  print("KYObO_RESULT "+text,flush=True)
+                  print("KYObO_SAVED_ROWS",len(rows),flush=True)
+                  page.close()
+          finally:
+              if child.poll() is None:
+                  child.terminate()
+                  try:child.wait(timeout=15)
+                  except subprocess.TimeoutExpired:print("KYObO_CHROME_EXIT_PENDING",flush=True)
+          PYTHON
