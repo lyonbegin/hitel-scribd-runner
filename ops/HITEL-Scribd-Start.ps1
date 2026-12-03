@@ -308,11 +308,21 @@ async def one_permitted_download_test(context, item, destination: Path, results_
             # can start the browser download if navigation did not.
             initial_download_attempted = False
             modal_clicks = 0
-            for _ in range(48):
-                if download_future.done():
-                    break
-                # Membership hold may appear before OR after the download dialog.
-                if await click_continue():
+            # One start deadline is enforced by wait_for_download_start.
+            # A fixed number of polling iterations must not end a slow page early.
+            continue_clicks = 0
+            next_status_log = time.monotonic()
+            while not download_future.done():
+                now = time.monotonic()
+                if now >= next_status_log:
+                    stage = ("final_download_clicked" if result["final_download_anchor_clicked"]
+                             else "waiting_for_modal" if result["initial_download_clicked"]
+                             else "waiting_for_download_control")
+                    print(f"START_WAITING doc={item['document_id']} stage={stage}", flush=True)
+                    next_status_log = now + 15
+                # Preserve the existing UI flow, without repeated clicks indefinitely.
+                if continue_clicks < 2 and await click_continue():
+                    continue_clicks += 1
                     await page.wait_for_timeout(300)
                     continue
                 if await is_visible(modal_anchor):
@@ -324,7 +334,8 @@ async def one_permitted_download_test(context, item, destination: Path, results_
                             modal_clicks += 1
                     else:
                         result["steps"].append("download_modal_reappeared_twice_no_retry")
-                        break
+                        await asyncio.shield(download_future)
+                        return
                     await page.wait_for_timeout(450)
                     continue
                 if not initial_download_attempted:
@@ -347,14 +358,24 @@ async def one_permitted_download_test(context, item, destination: Path, results_
                         continue
                 await page.wait_for_timeout(400)
 
-            if not download_future.done() and result.get("status") != "modal_format_not_pdf":
-                try:
-                    await asyncio.wait_for(asyncio.shield(download_future), timeout=10)
-                except asyncio.TimeoutError:
-                    pass
+        try:
+            await wait_for_download_start(prepare(), download_future)
+        except asyncio.TimeoutError:
+            result["status"] = "download_start_timeout"
+            result["steps"].append("start_deadline_elapsed")
+        if not download_future.done() and result.get("status") != "modal_format_not_pdf":
+            result["final_url"] = page.url
+            result["final_modal_anchor_visible"] = bool(is_visible and await is_visible(modal_anchor))
+            result["payment_continue_visible"] = bool(is_visible and await is_visible(payment_button))
+            try:
+                await page.screenshot(
+                    path=str(results_dir / "one-download-modal-result.png"),
+                    full_page=False, timeout=6000
+                )
+            except Exception:
+                pass
 
-        await wait_for_download_start(prepare(), download_future)
-
+        # A download event arriving during diagnostics still takes precedence.
         if download_future.done():
             download = download_future.result()
             # The context stays alive; only the triggering tab is released.
@@ -368,18 +389,10 @@ async def one_permitted_download_test(context, item, destination: Path, results_
                 return asyncio.create_task(completion)
             return await completion
         elif result.get("status") != "modal_format_not_pdf":
-            result["status"] = "no_download_event"
+            if result.get("status") != "download_start_timeout":
+                result["status"] = "no_download_event"
             result["steps"].append("no_browser_download_event")
-            result["final_url"] = page.url
-            result["final_modal_anchor_visible"] = await is_visible(modal_anchor)
-            result["payment_continue_visible"] = await is_visible(payment_button)
-            try:
-                await page.screenshot(
-                    path=str(results_dir / "one-download-modal-result.png"),
-                    full_page=False, timeout=6000
-                )
-            except Exception:
-                pass
+            print(f"START_FAILED doc={item['document_id']} status={result['status']}", flush=True)
     except asyncio.TimeoutError as exc:
         result["status"] = "download_start_timeout" if not download_future.done() else "download_test_exception"
         result["error"] = str(exc)[:300]
@@ -453,7 +466,7 @@ def existing_pdf_ids(folder, valid_ids):
                 break
     return found
 
-async def run_worker_pool(pending, worker, limit=10):
+async def run_worker_pool(pending, worker, limit=3):
     # One consumer per slot; after its current item finishes, immediately
     # take the next unassigned item. No batch barrier.
     items=iter(enumerate(pending,1))
@@ -462,7 +475,7 @@ async def run_worker_pool(pending, worker, limit=10):
             await worker(row,index)
     await asyncio.gather(*(slot() for _ in range(min(limit,len(pending)))))
 
-async def run_download_pipeline(pending, start, report, limit=10, max_inflight=20, on_state=None):
+async def run_download_pipeline(pending, start, report, limit=3, max_inflight=6, on_state=None):
     # Bound all admitted jobs (starting or downloading). Transfer completion
     # does not occupy a navigation worker. Never close the browser context.
     budget=asyncio.Semaphore(max_inflight)
@@ -515,7 +528,7 @@ async def main():
     existing=existing_pdf_ids(dest,{r["document_id"] for r in rows})
     pending=[r for r in rows if r["document_id"] not in existing]
     skipped=len(rows)-len(pending)
-    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 탭 Worker 최대 10개 / 시작·전송 합계 최대 20개",flush=True)
+    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 탭 Worker 최대 3개 / 시작·전송 합계 최대 6개",flush=True)
     print("기존 파일은 삭제하거나 다시 다운로드하지 않습니다.",flush=True)
     print("다운로드 권한이 확인된 문서만 진행합니다. Ctrl+C로 중지 후 다시 실행할 수 있습니다.",flush=True)
     if not pending:return
@@ -541,7 +554,7 @@ async def main():
                 else:no_start+=1
             emit({**detail,"no_start_count":no_start,"started_failed_count":started_failed,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
             print(f"진행 {ok+fail}/{len(pending)} | 성공 {ok} | 미완료 {fail}",flush=True)
-        await run_download_pipeline(pending,start,report,limit=10,max_inflight=20,on_state=show_state)
+        await run_download_pipeline(pending,start,report,limit=3,max_inflight=6,on_state=show_state)
         print(f"이번 실행 완료: 저장 {ok}건, 미완료 {fail}건. 미완료는 다음 실행에서 다시 확인합니다.",flush=True)
 if __name__=="__main__":
     asyncio.run(main())
