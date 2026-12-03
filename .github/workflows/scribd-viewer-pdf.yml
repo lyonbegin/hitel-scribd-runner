@@ -1,0 +1,75 @@
+name: HITEL viewer pages to local PDF
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/scribd-viewer-pdf-20261204]
+    paths:
+      - .github/workflows/scribd-viewer-pdf.yml
+      - ops/HITEL-Scribd-Start.ps1
+      - tools/zocbo/scribd_viewer_pdf.py
+      - tests/test_scribd_viewer_pdf.py
+permissions:
+  contents: read
+  actions: read
+jobs:
+  browser-test:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install runtime dependencies
+        run: python -m pip install playwright==1.56.0 img2pdf==0.6.3 pypdf==6.21.4
+      - name: Test real Chrome rendering, PDF, resume and original filename format
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $env:HITEL_TEST_CHROME="$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+          if (-not (Test-Path $env:HITEL_TEST_CHROME)) { throw 'Chrome missing on Windows runner' }
+          python -m unittest discover -s tests -p test_scribd_viewer_pdf.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Viewer PDF regression failed' }
+      - name: Parse PowerShell launcher
+        shell: pwsh
+        run: |
+          $tokens=$null; $errors=$null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/ops/HITEL-Scribd-Start.ps1",[ref]$tokens,[ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) { $errors | Out-String | Write-Host; throw 'PowerShell parse failed' }
+  package:
+    needs: browser-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package the unchanged queue and Chrome launcher with viewer PDF saver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/15706646438/zip > baseline.zip
+          echo '03687d401461823db58c0f196f32b2d7cd76ae2a96a5d5f9facc9613bf949ec5  baseline.zip' | sha256sum -c -
+          python3 - <<'PY'
+          import ast,csv,hashlib,io,pathlib,zipfile
+          out=pathlib.Path('HITEL-Scribd-PC');out.mkdir()
+          with zipfile.ZipFile('baseline.zip') as z:
+              data=z.read('download_queue.csv')
+              assert hashlib.sha256(data).hexdigest()=='07533a58ab96ab4e31cc53f7d6ad9d4a83f3c390e99c0a399b0cfaa7aa00b6f6'
+              rows=list(csv.DictReader(io.StringIO(data.decode('utf-8-sig'))))
+              assert len(rows)==len({r['document_id'] for r in rows})==7210
+              (out/'download_queue.csv').write_bytes(data)
+              # Preserve the exact Chrome launch behavior in the user-specified artifact.
+              (out/'1_Chrome_Start.ps1').write_bytes(z.read('1_Chrome_Start.ps1'))
+          ps=pathlib.Path('ops/HITEL-Scribd-Start.ps1').read_text(encoding='utf-8-sig')
+          engine=ps.split("$source = @'\n",1)[1].split("\n'@",1)[0]
+          compile(engine,'engine.py','exec')
+          (out/'2_Download_Start.ps1').write_bytes(ps.encode('utf-8-sig'))
+          (out/'scribd_viewer_pdf.py').write_bytes(pathlib.Path('tools/zocbo/scribd_viewer_pdf.py').read_bytes())
+          (out/'README.txt').write_bytes(pathlib.Path('docs/SCRIBD_VIEWER_PDF.md').read_bytes())
+          print('PACKAGE_OK: same 7210-row queue; D:\\Scribd; ID_ID-slug.pdf; no download controls')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HITEL-Scribd-PC-Viewer-PDF
+          path: HITEL-Scribd-PC/
+          if-no-files-found: error
+          retention-days: 90
