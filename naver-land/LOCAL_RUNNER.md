@@ -8,7 +8,7 @@ the UI cannot be validated, stop. Use permitted data and access methods.
 - local_browser.py: connect to independently launched Chrome via localhost CDP;
   use visible UI actions and capture response bodies produced by the page.
 - capture_store.py: existing ID deduplication, details, export.
-- start_chrome.ps1: independent Chrome on localhost port 7777, separate profile.
+- start_chrome.ps1: independent Chrome on localhost port 9777, separate profile.
 - local_config.example.json: deliberately incomplete: actual UI selectors have
   not been verified. Do not enable it until the site allows the intended use.
 - local_runner.workflow.yml: inactive workflow template for a dedicated private
@@ -24,7 +24,7 @@ Install Playwright Python in the runner's local Python environment.
 ```powershell
 py -3 -m pip install playwright
 .\naver-land\start_chrome.ps1
-py -3 naver-land/local_browser.py --port 7777 --inspect
+py -3 naver-land/local_browser.py --port 9777 --inspect
 ```
 Inspect executes read-only JavaScript in Chrome and lists visible controls.
 Build a local config at %USERPROFILE%\HITEL-NaverLand\config.json using verified
@@ -54,3 +54,15 @@ Use a dedicated private repository and an interactive runner with label
 naver-land. Put the workflow template in .github/workflows only in that
 repository. No scheduled trigger. Existing public runner should not be
 reconfigured solely for this task.
+
+## PC remote control (9777)
+The updated local_runner.workflow.yml is a ready-to-install workflow template.
+Copy it into .github/workflows/naver-land-local.yml on the default branch of
+a dedicated private repo with the naver-land source directory, and register
+an interactive Windows runner with the custom label naver-land.
+It supports probe, chrome_start, inspect, collect, status, export, selftest.
+No Python reinstall or pip installation: remote_dispatch.ps1 uses python.exe
+from the runner user PATH. A local configuration must be verified before
+collect, with optional exact region/type/trade filtering. Data stays local;
+status logs counts. Cancel a running job through Actions UI; restart reuses
+the existing local checkpoint. Current actual site selectors are not verified.

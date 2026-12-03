@@ -161,11 +161,14 @@ def inspect(page):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--port", type=int, default=7777)
+    p.add_argument("--port", type=int, default=9777)
     p.add_argument("--config", type=Path)
     p.add_argument("--output", type=Path, default=Path.home()/"HITEL-NaverLand")
     p.add_argument("--inspect", action="store_true")
     p.add_argument("--limit", type=int, default=1)
+    p.add_argument("--region")
+    p.add_argument("--property-type")
+    p.add_argument("--trade-type")
     args = p.parse_args()
     if not 1 <= args.port <= 65535 or args.limit < 1:
         p.error("invalid port or limit")
@@ -175,6 +178,12 @@ def main():
             p.error("--config required for collection")
         cfg = json.loads(args.config.read_text(encoding="utf-8-sig"))
         validate(cfg)
+        for field, value in (("regions", args.region), ("property_types", args.property_type),
+                             ("trade_types", args.trade_type)):
+            if value:
+                if value not in cfg[field]:
+                    p.error(f"{field}: requested value not in verified local configuration")
+                cfg[field] = [value]
     from playwright.sync_api import sync_playwright
     with sync_playwright() as pw:
         browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{args.port}", timeout=10000)

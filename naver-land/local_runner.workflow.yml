@@ -1,47 +1,53 @@
-# Copy to .github/workflows/naver-land-local.yml in a dedicated PRIVATE repository.
-name: Naver Land local browser
+# Put this workflow on the default branch of a DEDICATED PRIVATE repository.
+name: Naver Land - PC remote control (9777)
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: Inspect visible UI or run verified local config
+        description: PC command
         type: choice
-        options: [inspect, run]
-        default: inspect
+        options: [probe, chrome_start, inspect, collect, status, export, selftest]
+        default: probe
       limit:
-        description: Maximum search combinations in this run
+        description: Search combinations (1-5)
         type: number
         default: 1
+      region:
+        description: Exact configured region (optional)
+        type: string
+        default: ''
+      property_type:
+        description: Exact configured property type (optional)
+        type: string
+        default: ''
+      trade_type:
+        description: Exact configured trade type (optional)
+        type: string
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: naver-land-local-browser
+  group: naver-land-pc-9777
   cancel-in-progress: false
 jobs:
-  collect:
-    if: github.event.repository.private == true
+  pc:
+    if: github.event.repository.private == true && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: [self-hosted, Windows, naver-land]
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: powershell
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check interactive Windows session
-        shell: powershell
-        run: |
-          if ((Get-Process -Id $PID).SessionId -eq 0) { throw 'INTERACTIVE_SESSION_REQUIRED' }
-          py -3 -c "import playwright"
-          if ($LASTEXITCODE -ne 0) { throw 'Install playwright locally first' }
-      - name: Connect to independent Chrome
-        shell: powershell
+      - name: Execute fixed PC command
         env:
-          MODE: ${{ inputs.mode }}
-          LIMIT: ${{ inputs.limit }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_LIMIT: ${{ inputs.limit }}
+          INPUT_REGION: ${{ inputs.region }}
+          INPUT_PROPERTY: ${{ inputs.property_type }}
+          INPUT_TRADE: ${{ inputs.trade_type }}
         run: |
-          $root = Join-Path $env:USERPROFILE 'HITEL-NaverLand'
-          if ($env:MODE -eq 'inspect') {
-            py -3 naver-land/local_browser.py --port 7777 --inspect
-          } else {
-            py -3 naver-land/local_browser.py --port 7777 --config (Join-Path $root 'config.json') --output $root --limit ([int]$env:LIMIT)
-          }
-          if ($LASTEXITCODE -ne 0) { throw 'LOCAL_BROWSER_FAILED' }
+          $parameters = @{ Mode = $env:INPUT_MODE; Limit = [int]$env:INPUT_LIMIT; Region = [string]$env:INPUT_REGION; PropertyType = [string]$env:INPUT_PROPERTY; TradeType = [string]$env:INPUT_TRADE }
+          & ".\naver-land\remote_dispatch.ps1" @parameters
