@@ -166,27 +166,6 @@ async def read_metadata(page, document_id, timeout):
     return meta
 
 
-async def navigate_viewer(page, number, outer, timeout):
-    # Ordinary scrolling triggers the viewer's own lazy-loading requests.
-    # Do not wait for English aria-live text, animations, image decoding or disk IO.
-    await outer.evaluate("e => e.scrollIntoView({block:'center', inline:'center', behavior:'instant'})",
-                         timeout=timeout*1000)
-
-
-async def wait_sources(page, number, timeout):
-    expression = """number => {
-      const outer = document.getElementById('outer_page_'+number);
-      if (!outer) return false;
-      const state = (""" + PAGE_SOURCES_JS + """)(outer);
-      return state.sources.length && !state.pending ? state.sources : false;
-    }"""
-    handle = await page.wait_for_function(expression, arg=number, polling='mutation', timeout=timeout*1000)
-    try:
-        return await handle.json_value()
-    finally:
-        await handle.dispose()
-
-
 async def run_io(function, *args):
     # Finish any in-flight disk operation before cancellation cleanup removes files.
     task = asyncio.create_task(asyncio.to_thread(function, *args))
@@ -214,6 +193,7 @@ class ImageResponseIndex:
 
     def on_request(self, request):
         if request.resource_type == 'image':
+            self.reset_failed([request.url])
             self.event(self.started, request.url).set()
 
     def on_failed(self, request):
@@ -258,6 +238,21 @@ class ImageResponseIndex:
         if 'error' in result:
             raise RuntimeError(result['error'])
         return result
+
+    def reset_failed(self, sources):
+        # Rearm failed observations only; the normal viewer must issue any retry.
+        for source in sources:
+            task = self.tasks.get(source)
+            if task and not task.done():continue
+            failed = source in self.errors or self.statuses.get(source, 0) >= 400
+            if task and task.done() and not task.cancelled():
+                failed = failed or 'error' in task.result()
+            if failed:
+                self.tasks.pop(source, None)
+                self.statuses.pop(source, None)
+                self.errors.pop(source, None)
+                self.available.pop(source, None)
+                self.started.pop(source, None)
 
     async def close(self):
         self.page.remove_listener('request', self.on_request)
@@ -313,10 +308,7 @@ def store_image(body, destination, mime):
             'original_sha256':hashlib.sha256(body).hexdigest(), 'source':'browser_img_response'}
 
 
-async def capture_page(page, number, cache, timeout, response_index, sources=None):
-    if sources is None:
-        await navigate_viewer(page, number, page.locator(f'#outer_page_{number}'), timeout)
-        sources = await wait_sources(page, number, timeout)
+async def capture_page(page, number, cache, timeout, response_index, sources):
     # All response bodies wait concurrently, regardless of their arrival order.
     async def receive(index, source):
         received = await response_index.read(source, timeout)
@@ -336,36 +328,183 @@ async def capture_page(page, number, cache, timeout, response_index, sources=Non
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def run_page_pipeline(numbers, prepare, collect, publish, limit=8):
-    """One navigator, bounded concurrent transfers, checkpoint on every completion."""
-    pending = {}
-    async def harvest(block=False):
-        if not pending:return
-        if block:
-            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        else:
-            done = {t for t in pending if t.done()}
-        for task in done:
-            number = pending.pop(task)
-            await publish(number, task.result())
-    try:
+# Source discovery runs independently of scrolling, including late DOM/image loads.
+SOURCE_OBSERVER_JS = r'''(() => {
+  const selector = '.outer_page[id^="outer_page_"]';
+  const pending = new Set(), sent = new Map();
+  let queued = false;
+  function schedule(node) {
+    const el = node?.nodeType === 1 ? node : node?.parentElement;
+    if (!el) return;
+    const outer = el.closest(selector);
+    if (outer) pending.add(outer);
+    for (const item of el.querySelectorAll(selector)) pending.add(item);
+    if (!queued) { queued = true; queueMicrotask(flush); }
+  }
+  function flush() {
+    queued = false;
+    for (const outer of pending) {
+      const number = Number(outer.id.slice(11));
+      const root = outer.querySelector('.newpage');
+      if (!root) continue;
+      const imgs = [...root.querySelectorAll('img')];
+      if (!imgs.length || imgs.some(i=>!(i.currentSrc || i.getAttribute('src')))) continue;
+      const sources = [...new Set(imgs.map(i=>i.currentSrc || i.src).filter(Boolean))];
+      const signature = JSON.stringify(sources);
+      if (!sources.length || signature === sent.get(number)) continue;
+      sent.set(number, signature);
+      window.__hitelImages({number, sources}).catch(()=>{});
+    }
+    pending.clear();
+  }
+  const observer = new MutationObserver(changes=>{
+    for (const change of changes) {
+      schedule(change.target);
+      for (const node of change.addedNodes) schedule(node);
+    }
+  });
+  observer.observe(document, {subtree:true, childList:true, attributes:true,
+                             attributeFilter:['src','srcset']});
+  document.addEventListener('load', e=>{if(e.target?.tagName==='IMG')schedule(e.target)}, true);
+  window.__hitelScanImages = () => {schedule(document.documentElement);flush()};
+  window.__hitelStopImages = () => observer.disconnect();
+  if (document.documentElement) window.__hitelScanImages();
+})()'''
+
+
+CONTINUOUS_SCROLL_JS = r'''({numbers}) => new Promise((resolve, reject) => {
+  const controller = {stopped:false};
+  window.__hitelScrollController = controller;
+  const first = document.getElementById('outer_page_'+numbers[0]);
+  const last = document.getElementById('outer_page_'+numbers[numbers.length-1]);
+  if (!first || !last) return reject(new Error('SCROLL_PAGE_MISSING'));
+  let scroller = first.parentElement;
+  while (scroller && scroller !== document.documentElement) {
+    const style = getComputedStyle(scroller);
+    if (/(auto|scroll)/.test(style.overflowY) && scroller.scrollHeight > scroller.clientHeight) break;
+    scroller = scroller.parentElement;
+  }
+  scroller = scroller && scroller !== document.documentElement ? scroller : document.scrollingElement;
+  const isDocument = scroller === document.scrollingElement;
+  let frames = 0, unchanged = 0, previous = -1;
+  first.scrollIntoView({block:'start', behavior:'instant'});
+  function step() {
+    if (controller.stopped) return resolve({cancelled:true, frames});
+    const viewport = isDocument ? innerHeight : scroller.clientHeight;
+    const top = isDocument ? 0 : scroller.getBoundingClientRect().top;
+    const remaining = last.getBoundingClientRect().bottom - top - viewport;
+    if (remaining <= 1) return resolve({frames});
+    const position = scroller.scrollTop;
+    unchanged = position === previous ? unchanged+1 : 0;
+    if (unchanged >= 8) return reject(new Error('SCROLL_STALLED'));
+    previous = position;
+    // Yield to browser frames for native lazy-load/IntersectionObserver events.
+    // No IMG request, response, conversion, disk or page-number wait here.
+    scroller.scrollBy({top:Math.min(Math.max(100, viewport*.75), remaining), behavior:'instant'});
+    frames++;
+    requestAnimationFrame(step);
+  }
+  requestAnimationFrame(step);
+})'''
+
+
+async def continuous_scroll(context, page, numbers, timeout):
+    if not numbers:return
+    if not hasattr(context, '_hitel_scroll_lock'):
+        context._hitel_scroll_lock = asyncio.Lock()
+    # Keep the scrolling tab foreground so Chrome does not suspend animation frames.
+    # Other tabs continue receiving and saving responses while this sweep runs.
+    async with context._hitel_scroll_lock:
+        await page.bring_to_front()
+        try:
+            async with asyncio.timeout(max(timeout, len(numbers)*2)):
+                await page.evaluate(CONTINUOUS_SCROLL_JS, {'numbers':numbers})
+        finally:
+            if not page.is_closed():
+                try:
+                    await page.evaluate("() => {if(window.__hitelScrollController)window.__hitelScrollController.stopped=true}")
+                except Exception:
+                    pass
+
+
+class BackgroundCollector:
+    """DOM events start independent collectors; scrolling never waits on this class."""
+    def __init__(self, collect, publish):
+        self.collect, self.publish = collect, publish
+        self.sources, self.tasks, self.failures = {}, {}, {}
+        self.completed, self.ignored = set(), set()
+        self.total, self.closed = 0, False
+        self.changed = asyncio.Event()
+
+    def notify(self, number, sources):
+        if self.closed or number < 1 or number in self.ignored or not sources:return
+        sources = tuple(sources)
+        if self.sources.get(number) == sources:return
+        self.sources[number] = sources
+        self.completed.discard(number)
+        self.failures.pop(number, None)
+        self.schedule(number)
+        self.changed.set()
+
+    def start(self, total, reused):
+        self.total, self.ignored = total, set(reused)
+        self.completed.update(reused)
+        for number in self.sources:self.schedule(number)
+
+    def schedule(self, number):
+        if (self.closed or not 1 <= number <= self.total or number in self.ignored
+                or number in self.completed or number in self.tasks or number not in self.sources):return
+        task = asyncio.create_task(self.run(number))
+        self.tasks[number] = task
+
+    async def run(self, number):
+        try:
+            while not self.closed:
+                sources = self.sources[number]
+                try:
+                    record = await self.collect(number, list(sources))
+                except Exception as exc:
+                    if sources != self.sources[number]:continue
+                    self.failures[number] = f'{type(exc).__name__}: {exc}'[:300]
+                    return
+                if sources != self.sources[number]:continue
+                await self.publish(number, record)
+                if sources != self.sources[number]:continue
+                self.completed.add(number)
+                self.failures.pop(number, None)
+                return
+        except Exception as exc:
+            self.failures[number] = f'{type(exc).__name__}: {exc}'[:300]
+        finally:
+            self.tasks.pop(number, None)
+            self.changed.set()
+
+    def missing(self):
+        return sorted(set(range(1, self.total+1)) - self.completed)
+
+    async def finish(self, timeout):
+        # End-of-scroll only. Progress resets the inactivity deadline; never delay
+        # successful responses and never time out a long but progressing transfer.
+        while self.missing():
+            if not self.tasks and all(n in self.failures for n in self.missing()):break
+            self.changed.clear()
+            try:
+                await asyncio.wait_for(self.changed.wait(), timeout)
+            except TimeoutError:
+                break
+        return self.missing()
+
+    def retry(self, numbers):
         for number in numbers:
-            await harvest()
-            while len(pending) >= limit:
-                await harvest(block=True)
-            sources = await prepare(number)
-            pending[asyncio.create_task(collect(number, sources))] = number
-        while pending:
-            await harvest(block=True)
-    finally:
-        tasks = list(pending)
+            self.failures.pop(number, None)
+            self.schedule(number)
+
+    async def close(self):
+        self.closed = True
+        tasks = list(self.tasks.values())
         for task in tasks:
             if not task.done():task.cancel()
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        # Preserve completed later pages even if another page failed or Ctrl+C arrived.
-        for task, result in zip(tasks, results):
-            if not isinstance(result, BaseException):
-                await publish(pending[task], result)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def valid_record(cache, record):
@@ -385,6 +524,7 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
     checkpoint = cache / 'pages.json'
     page = await context.new_page()
     response_index = ImageResponseIndex(page, cache / '_responses')
+    collector = None
     result = {'document_id':document_id, 'status':'viewer_started', 'source':'browser_img_response',
               'local_file_name':output_name, 'captured_pages':0, 'expected_pages':0,
               'pdf_signature_valid':False, 'download_saved_on_pc':False, 'steps':[]}
@@ -410,7 +550,7 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
         result['local_file_name'] = output_name
         total = meta['expected']
         result['expected_pages'] = total
-        print(f'VIEWER_OPEN doc={document_id} total={total} mode=img_event_pipeline_v6', flush=True)
+        print(f'VIEWER_OPEN doc={document_id} total={total} mode=continuous_scroll_v7', flush=True)
         identity = {'schema':SCHEMA, 'document_id':document_id, 'expected':total, 'title':meta['title']}
         state = {'identity':identity, 'pages':{}}
         if checkpoint.exists():
@@ -421,32 +561,54 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
             except (OSError, ValueError):
                 pass
         atomic_json(checkpoint, state)
-        missing = []
+        reused = set()
         for number in range(1, total+1):
             record = state['pages'].get(str(number), {})
             if await run_io(valid_record, cache, record):
-                result['captured_pages'] += 1
+                reused.add(number)
                 print(f'PAGE_REUSED doc={document_id} page={number}/{total}', flush=True)
-            else:
-                missing.append(number)
-        limit = max(1, min(32, int(os.environ.get('HITEL_IMG_INFLIGHT', '8'))))
-        print(f'IMG_PIPELINE doc={document_id} in_flight={limit} wait=network_events', flush=True)
-        async def prepare(number):
-            result['current_page'] = number
-            await navigate_viewer(page, number, page.locator(f'#outer_page_{number}'), timeout)
-            sources = await wait_sources(page, number, timeout)
-            await response_index.wait_started(sources, timeout)
-            print(f'IMG_REQUESTED doc={document_id} page={number}/{total} images={len(sources)}', flush=True)
-            return sources
+        result['captured_pages'] = len(reused)
+        saved = set(reused)
+        checkpoint_lock = asyncio.Lock()
         async def collect(number, sources):
             return await capture_page(page, number, cache, timeout, response_index, sources)
         async def publish(number, record):
-            state['pages'][str(number)] = record
-            await run_io(atomic_json, checkpoint, state)
-            result['captured_pages'] += 1
-            print(f'PAGE_SAVED doc={document_id} page={number}/{total} '
-                  f'completed={result["captured_pages"]}/{total} images={len(record["images"])}', flush=True)
-        await run_page_pipeline(missing, prepare, collect, publish, limit)
+            async with checkpoint_lock:
+                state['pages'][str(number)] = record
+                await run_io(atomic_json, checkpoint, state)
+                saved.add(number)
+                result['captured_pages'] = len(saved)
+                print(f'PAGE_SAVED doc={document_id} page={number}/{total} '
+                      f'completed={len(saved)}/{total} images={len(record["images"])}', flush=True)
+        collector = BackgroundCollector(collect, publish)
+        def on_sources(source, payload):
+            collector.notify(int(payload['number']), payload['sources'])
+        await page.expose_binding('__hitelImages', on_sources)
+        await page.evaluate(SOURCE_OBSERVER_JS)
+        collector.start(total, reused)
+        pending = collector.missing()
+        if pending:
+            print(f'SCROLL_START doc={document_id} pages={total} wait_for_images=false', flush=True)
+            # Sweep the full remaining range continuously; receive/save events run alongside it.
+            await continuous_scroll(context, page, list(range(pending[0], total+1)), timeout)
+            print(f'SCROLL_END doc={document_id} saved={len(collector.completed)}/{total} draining_responses=true', flush=True)
+            await page.evaluate("() => window.__hitelScanImages?.()")
+            pending = await collector.finish(timeout)
+            if pending:
+                print(f'SCROLL_RETRY doc={document_id} missing={pending}', flush=True)
+                for number in pending:
+                    response_index.reset_failed(collector.sources.get(number, ()))
+                collector.retry(pending)
+                # Only missing pages are revisited, without per-page IMG waits.
+                for number in pending:
+                    await continuous_scroll(context, page, [number], timeout)
+                pending = await collector.finish(timeout)
+            if pending:
+                result['missing_pages'] = pending
+                result['current_page'] = pending[0]
+                raise RuntimeError(f'IMG_PAGES_MISSING: {pending}; first_error={collector.failures.get(pending[0], "no IMG response")}')
+        await page.evaluate("() => window.__hitelStopImages?.()")
+        await collector.close()
         paths = [cache / record['file'] for number in range(1, total+1)
                  for record in state['pages'][str(number)]['images']]
         if (await page.evaluate(METADATA_JS))['expected'] != total:
@@ -476,6 +638,8 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
         result.update(status='viewer_failed', error=f'{type(exc).__name__}: {exc}'[:500])
         print(f'VIEWER_FAILED doc={document_id} page={result.get("current_page",0)} error={result["error"]}', flush=True)
     finally:
+        if collector is not None:
+            await collector.close()
         await response_index.close()
         if not page.is_closed():
             try:
