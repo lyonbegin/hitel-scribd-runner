@@ -97,7 +97,7 @@ jobs:
                   raise RuntimeError("CHALLENGE_STOP")
           def visible(loc):
               return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
-          emit("RUN_BEGIN",mode="active_search",port=9777)
+          emit("RUN_BEGIN",mode="detail_capture",port=9777)
           try:
               with sync_playwright() as p:
                   b=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
@@ -107,76 +107,40 @@ jobs:
                   guard(page)
                   page.on("requestfinished",finish)
                   emit("CDP_READY",tabs=1,document_state=page.evaluate("document.readyState"))
-                  search="\uac80\uc0c9"
-                  terms=["\uc9c0\uc5ed","\ub2e8\uc9c0","\uc8fc\uc18c","\ub9e4\ubb3c","\uac80\uc0c9"]
-                  controls=visible(page.locator("button:visible,[role=button]:visible,a:visible").filter(has_text=search))
-                  regional=[]
-                  for i,c in enumerate(controls):
-                      label=c.inner_text(timeout=2000)
-                      label+=" "+(c.get_attribute("aria-label") or "")+" "+(c.get_attribute("title") or "")
-                      matches=[w for w in terms if w in label]
-                      emit("SEARCH_CANDIDATE",index=i,terms=matches)
-                      if any(w in label for w in terms[:3]):
-                          regional.append(c)
-                  inputs=visible(page.locator("input:visible,[role=searchbox]:visible"))
-                  if not inputs and len(regional)==1:
-                      emit("UI_ACTION",action="open_region_search")
-                      regional[0].click(timeout=5000)
-                      page.wait_for_timeout(1200)
-                      guard(page)
-                      inputs=visible(page.locator("input:visible,[role=searchbox]:visible"))
-                  elif not inputs and len(controls)==1:
-                      emit("UI_ACTION",action="open_search")
-                      controls[0].click(timeout=5000)
-                      page.wait_for_timeout(1200)
-                      guard(page)
-                      inputs=visible(page.locator("input:visible,[role=searchbox]:visible"))
-                  search_inputs=[x for x in inputs if any(w in " ".join((x.get_attribute("placeholder") or "",x.get_attribute("aria-label") or "",x.get_attribute("title") or "")) for w in terms)]
-                  if len(search_inputs)==1:
-                      target=search_inputs[0]
-                  elif len(inputs)==1:
-                      target=inputs[0]
-                  else:
-                      target=None
-                  emit("SEARCH_INPUTS",visible=len(inputs),matching=len(search_inputs))
-                  if target is not None:
-                      keyword="\uc11c\uc6b8 \uac15\uc11c\uad6c \ub4f1\ucd0c\ub3d9"
-                      emit("UI_ACTION",action="fill_region",keyword=keyword)
-                      target.fill(keyword,timeout=5000)
-                      page.wait_for_timeout(2500)
-                      guard(page)
-                      choices=visible(page.get_by_text("\ub4f1\ucd0c\ub3d9",exact=True))
-                      emit("REGION_SUGGESTIONS",count=len(choices))
-                      exact=visible(page.locator("button.search_button:visible").filter(has_text=re.compile(r"^\s*\uac15\uc11c\uad6c\s*\ub4f1\ucd0c\ub3d9\s*$")))
-                      emit("REGION_MATCH",count=len(exact))
-                      if len(exact)==1:
-                          emit("UI_ACTION",action="select_verified_region",label="\uac15\uc11c\uad6c \ub4f1\ucd0c\ub3d9")
-                          exact[0].click(timeout=5000)
-                      else:
-                          emit("REGION_AMBIGUOUS",count=len(choices))
-                      page.wait_for_timeout(4000)
-                      guard(page)
-                  else:
-                      emit("SEARCH_UI_UNRESOLVED",candidate_count=len(controls))
-                      if not inputs:
-                          emit("UI_ACTION",action="reload_current_page_once")
-                          page.reload(wait_until="domcontentloaded",timeout=20000)
-                          page.wait_for_timeout(4000)
-                          guard(page)
-                  guard(page)
-                  complexes=visible(page.locator("a.item_link:visible").filter(has_text="\uac15\uc11c\uad6c").filter(has_text="\ub4f1\ucd0c\ub3d9").filter(has_text="\uc544\ud30c\ud2b8"))
-                  emit("APT_COMPLEX_CANDIDATES",count=len(complexes))
-                  if complexes:
-                      emit("UI_ACTION",action="open_first_matching_apartment_complex")
-                      complexes[0].click(timeout=5000)
+                  known=set()
+                  journal=root/"ajax.jsonl"
+                  if journal.is_file():
+                      for line in journal.read_text(encoding="utf-8").splitlines():
+                          try:
+                              item=json.loads(line)
+                              known.update(str(a.get("articleNo")) for a in item.get("body",{}).get("articleList",[]) if a.get("articleNo"))
+                          except (ValueError,TypeError,AttributeError):
+                              pass
+                  emit("LOCAL_LIST_ROWS",unique_count=len(known))
+                  articles=visible(page.locator("a.item_link:visible"))
+                  emit("VISIBLE_LIST_LINKS",count=len(articles))
+                  trades=re.compile(r"\ub9e4\ub9e4|\uc804\uc138|\uc6d4\uc138")
+                  verified=[a for a in articles if trades.search(a.inner_text(timeout=3000))]
+                  emit("DETAIL_CANDIDATES",count=len(verified))
+                  if known and verified:
+                      emit("UI_ACTION",action="open_first_visible_listing")
+                      verified[0].click(timeout=8000)
                       page.wait_for_timeout(5000)
                       guard(page)
-                      terms=["\ub9e4\ubb3c","\ub9e4\ub9e4","\uc804\uc138","\uc6d4\uc138","\uc544\ud30c\ud2b8"]
-                      result=page.evaluate("""(words) => [...document.querySelectorAll('button,a,[role=button]')].filter(e=>e.getClientRects().length).map(e=>({tag:e.tagName,cls:typeof e.className==='string'?e.className.slice(0,100):'',text:(e.innerText||'').trim(),title:e.getAttribute('title')||'',label:e.getAttribute('aria-label')||''})).filter(e=>words.some(w=>(e.text+' '+e.title+' '+e.label).includes(w))).map(e=>({tag:e.tag,cls:e.cls,terms:words.filter(w=>(e.text+' '+e.title+' '+e.label).includes(w)),length:e.text.length}))""",terms)
-                      from collections import Counter
-                      emit("COMPLEX_CONTROLS",types=[{"cls":k,"count":v} for k,v in Counter(e["cls"] for e in result).most_common(25)])
                   else:
-                      emit("COMPLEX_NOT_FOUND")
+                      emit("DETAIL_UI_UNRESOLVED")
+                  saved_details=set()
+                  if journal.is_file():
+                      for line in journal.read_text(encoding="utf-8").splitlines():
+                          try:
+                              item=json.loads(line)
+                              article=item.get("body",{}).get("articleDetail",{})
+                              no=str(article.get("articleNo",""))
+                              if no and no in known:
+                                  saved_details.add(no)
+                          except (ValueError,TypeError,AttributeError):
+                              pass
+                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(saved_details),pending=len(known-saved_details))
                   emit("RUN_END",**stats)
           except Exception as e:
               emit("RUN_ERROR",error=type(e).__name__)
