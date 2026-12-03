@@ -47,15 +47,17 @@ jobs:
                   import json
                   print("[UI_INSPECT] " + json.dumps(info, ensure_ascii=True))
                   search = "\uac80\uc0c9"
-                  button = t.get_by_role("button", name=search, exact=True)
+                  button = t.get_by_text(search, exact=True)
                   candidates = [button.nth(i) for i in range(button.count()) if button.nth(i).is_visible()]
-                  print("[SEARCH_BUTTON_COUNT]", len(candidates))
+                  print("[SEARCH_TEXT_COUNT]", len(candidates))
                   responses = []
                   def record(r):
                       if r.request.resource_type in ("xhr", "fetch") and urlsplit(r.url).hostname in ("new.land.naver.com", "fin.land.naver.com"):
                           responses.append(r.status)
                   t.on("response", record)
                   if len(candidates) == 1:
+                      tag = candidates[0].evaluate("(e) => ({tag:e.tagName, clickable:!!e.closest(\'button,a,[role=button], [tabindex]\')})")
+                      print("[SEARCH_ELEMENT]", json.dumps(tag))
                       candidates[0].click(timeout=5000)
                       t.wait_for_timeout(1200)
                       inputs = t.locator("input:visible, [role=searchbox]:visible")
