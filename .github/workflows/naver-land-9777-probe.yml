@@ -47,9 +47,9 @@ jobs:
                   import json
                   print("[UI_INSPECT] " + json.dumps(info, ensure_ascii=True))
                   search = "\uac80\uc0c9"
-                  button = t.get_by_text(search, exact=True)
+                  button = t.locator("button:visible, [role=button]:visible, a:visible").filter(has_text=search)
                   candidates = [button.nth(i) for i in range(button.count()) if button.nth(i).is_visible()]
-                  print("[SEARCH_TEXT_COUNT]", len(candidates))
+                  print("[SEARCH_MATCH_COUNT]", len(candidates))
                   responses = []
                   def record(r):
                       if r.request.resource_type in ("xhr", "fetch") and urlsplit(r.url).hostname in ("new.land.naver.com", "fin.land.naver.com"):
