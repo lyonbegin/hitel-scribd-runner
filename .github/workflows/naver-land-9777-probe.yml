@@ -1,4 +1,4 @@
-name: Naver Land 9777 - read-only page inspection
+name: Naver Land 9777 - test search UI
 on:
   push:
     branches: [probe/naver-land-9777-20261203]
@@ -46,6 +46,23 @@ jobs:
                   }""")
                   import json
                   print("[UI_INSPECT] " + json.dumps(info, ensure_ascii=True))
+                  search = "\uac80\uc0c9"
+                  button = t.get_by_role("button", name=search, exact=True)
+                  candidates = [button.nth(i) for i in range(button.count()) if button.nth(i).is_visible()]
+                  print("[SEARCH_BUTTON_COUNT]", len(candidates))
+                  responses = []
+                  def record(r):
+                      if r.request.resource_type in ("xhr", "fetch") and urlsplit(r.url).hostname in ("new.land.naver.com", "fin.land.naver.com"):
+                          responses.append(r.status)
+                  t.on("response", record)
+                  if len(candidates) == 1:
+                      candidates[0].click(timeout=5000)
+                      t.wait_for_timeout(1200)
+                      inputs = t.locator("input:visible, [role=searchbox]:visible")
+                      print("[SEARCH_UI_OPEN] visible_inputs=" + str(inputs.count()))
+                  else:
+                      print("[SEARCH_UI_UNRESOLVED]")
+                  print("[NAVER_AJAX] count=" + str(len(responses)) + " status=" + str(responses))
               print("[PLAYWRIGHT_CDP_OK] naver_tabs=" + str(len(pages)))
           '@ | & $py.Source -u -
           if ($LASTEXITCODE -ne 0) { throw 'PLAYWRIGHT_PROBE_FAILED' }
