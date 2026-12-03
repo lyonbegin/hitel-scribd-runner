@@ -1,0 +1,34 @@
+name: HITEL Naver Land macOS 9777
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'probe / status / collect / retry'
+        type: choice
+        options: [probe, status, collect, retry]
+        default: probe
+      limit:
+        description: '최대 신규 상세 수집수 (1~80)'
+        type: number
+        default: 80
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  mac:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 6
+    steps:
+      - name: Run installed local collector
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          LIMIT: ${{ inputs.limit }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in probe|status|collect|retry) ;; *) exit 2;; esac
+          [[ "$LIMIT" =~ ^[0-9]+$ ]] || exit 2
+          [[ "$LIMIT" -ge 1 && "$LIMIT" -le 80 ]] || exit 2
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" "$MODE" --limit "$LIMIT" --seconds 180
