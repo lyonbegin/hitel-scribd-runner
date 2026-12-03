@@ -188,9 +188,9 @@ jobs:
                       loc=links()
                       if loc.count()==0:
                           return {"found":False}
-                      return loc.first.evaluate("""(e,top)=>{let n=e.parentElement;while(n){const st=getComputedStyle(n);if(/auto|scroll/.test(st.overflowY)&&n.scrollHeight>n.clientHeight+5){const before=n.scrollTop;const max=n.scrollHeight-n.clientHeight;n.scrollTop=top?0:Math.min(max,before+Math.max(200,Math.floor(n.clientHeight*.8)));return {found:true,before:Math.round(before),after:Math.round(n.scrollTop),max:Math.round(max)};}n=n.parentElement;}return {found:false};}""",top)
-                  emit("LIST_SCAN",step=0,**scroll_list(True))
-                  page.wait_for_timeout(800)
+                      return loc.first.evaluate("""(e,top)=>{let n=e.parentElement;while(n){const st=getComputedStyle(n);if(/auto|scroll/.test(st.overflowY)&&n.scrollHeight>n.clientHeight+5){const before=n.scrollTop;const max=n.scrollHeight-n.clientHeight;n.scrollTop=top?0:max;return {found:true,before:Math.round(before),after:Math.round(n.scrollTop),max:Math.round(max)};}n=n.parentElement;}return {found:false};}""",top)
+                  emit("LIST_SCAN",step=0,**scroll_list(False))
+                  page.wait_for_timeout(1800)
                   while time.monotonic()-started<120:
                       guard(page)
                       ordered,saved,more=checkpoint()
@@ -216,7 +216,7 @@ jobs:
                       elif pending:
                           index,no,nav=pending[0]
                       else:
-                          if scroll_steps>=8:
+                          if scroll_steps>=4:
                               emit("VISIBLE_PENDING_EXHAUSTED",pending=len(remaining),has_more=more)
                               break
                           scroll_steps+=1
@@ -225,7 +225,7 @@ jobs:
                           if not move.get("found") or move.get("after")==move.get("before"):
                               emit("VISIBLE_PENDING_EXHAUSTED",pending=len(remaining),has_more=more)
                               break
-                          page.wait_for_timeout(900)
+                          page.wait_for_timeout(1800)
                           continue
                       attempts[no]=attempts.get(no,0)+1
                       external=rows[no].get("cpPcArticleLinkUseAtArticleTitleYn")
