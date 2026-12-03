@@ -92,8 +92,59 @@ jobs:
           print("WORKER_POOL_TEST_OK IMMEDIATE_REFILL MAX_10 NO_DUPLICATE")
           original=pathlib.Path("tools/zocbo/scribd_pc_cdp_attach.py").read_text(encoding="utf-8")
           original=original[original.index("async def one_permitted_download_test("):original.index("async def main_async(")].rstrip()
-          assert original in engine
-          print("DEDUP_TEST_OK CONCURRENCY_10 ORIGINAL_FUNCTION_UNCHANGED")
+          # Site navigation and download-control logic must remain unchanged.
+          import textwrap
+          start=original.index("        try:\n            await page.goto(target_url")
+          end=original.index("\n        if download_future.done():\n            download = download_future.result()",start)
+          assert textwrap.indent(original[start:end],"    ") in engine
+          names={"wait_for_download_start","one_permitted_download_test","one"}
+          funcs=[n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name in names]
+          env={"asyncio":asyncio,"Path":pathlib.Path,"re":re}
+          exec(compile(ast.Module(body=funcs,type_ignores=[]),"download-lifecycle-test","exec"),env)
+          async def test_download_lifecycle():
+              # A simulated Chrome event arrives before a short start deadline,
+              # but the actual file is not completed until after that deadline.
+              start_wait=env["wait_for_download_start"]
+              async def never_start():
+                  await asyncio.sleep(5)
+              f=asyncio.get_running_loop().create_future()
+              try:
+                  await start_wait(never_start(),f,timeout=.02)
+                  raise AssertionError("missing start timeout")
+              except asyncio.TimeoutError:
+                  assert not f.done()
+              class Download:
+                  suggested_filename="sample.pdf"
+                  async def failure(self):
+                      await asyncio.sleep(.09)
+                      return None
+                  async def save_as(self,p):
+                      p.write_bytes(b"%PDF-1.7")
+              class Page:
+                  url="https://example.test/file"
+                  def on(self,event,listener): self.listener=listener
+                  def remove_listener(self,event,listener): pass
+                  async def goto(self,*a,**kw):
+                      self.listener(Download())
+                      await asyncio.sleep(5)
+                  async def close(self): self.closed=True
+              class Context:
+                  async def new_page(self):
+                      self.page=Page()
+                      return self.page
+              async def short_start(prepare,future):
+                  await start_wait(prepare,future,timeout=.02)
+              env["wait_for_download_start"]=short_start
+              with tempfile.TemporaryDirectory() as tmp:
+                  root=pathlib.Path(tmp)
+                  env.update(work=root,dest=root)
+                  ctx=Context()
+                  result=await env["one"](ctx,{"document_id":"123","original_url":"https://example.test/file"})
+                  assert result["status"]=="pdf_saved_on_pc" and ctx.page.closed
+                  assert (root/"123_sample.pdf").read_bytes()==b"%PDF-1.7"
+          asyncio.run(test_download_lifecycle())
+          print("DOWNLOAD_LIFECYCLE_TEST_OK START_TIMEOUT_ONLY SLOW_COMPLETION_SAVED")
+          print("DEDUP_TEST_OK CONCURRENCY_10 ORIGINAL_UI_LOGIC_UNCHANGED")
           probe=ps.split("$probeSource = @'\n",1)[1].split("\n'@",1)[0]
           compile(probe,"embedded-cdp-probe.py","exec")
           (out/"2_Download_Start.ps1").write_bytes(ps.encode("utf-8-sig"))
