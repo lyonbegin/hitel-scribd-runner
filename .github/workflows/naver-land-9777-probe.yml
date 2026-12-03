@@ -224,6 +224,19 @@ jobs:
                           break
                       pending=[(i,no,nav) for i,no,nav in candidates if no in remaining and attempts.get(no,0)<2]
                       pending.sort(key=lambda x:attempts.get(x[1],0))
+                      if not pending and len(remaining)==1:
+                          no=next(iter(remaining))
+                          row=rows[no]
+                          rank=[]
+                          for i,a in enumerate(raw):
+                              t=norm(a["text"])
+                              score=sum(1 for k in fields if len(norm(row.get(k)))>=2 and norm(row.get(k)) in t)
+                              if score:
+                                  rank.append((score,i,a["nav"]))
+                          rank.sort(reverse=True)
+                          if rank and rank[0][0]>=5 and (len(rank)==1 or rank[0][0]>rank[1][0]) and rank[0][2]==1 and attempts.get(no,0)==0:
+                              pending=[(rank[0][1],no,1)]
+                              emit("VERIFY_SINGLE_NAVER_VIEW_CANDIDATE",index=rank[0][1]+1,score=rank[0][0],save_only_matching_response=True)
                       provider=[(i,no,nav) for i,no,nav in pending if nav==1 and attempts.get(no,0)==0]
                       emit("ROUTE_CANDIDATES",visible=len(raw),pending=len(pending),provider_pending=len(provider),provider_visible=sum(nav==1 for i,no,nav in candidates))
                       if provider:
