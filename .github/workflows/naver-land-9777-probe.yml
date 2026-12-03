@@ -1,4 +1,4 @@
-name: Naver Land 9777 - inspect provider link types
+name: Naver Land 9777 - provider-aware internal view resume
 on:
   push:
     branches: [probe/naver-land-9777-20261203]
@@ -7,73 +7,234 @@ jobs:
   probe:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.ref == 'refs/heads/probe/naver-land-9777-20261203'
     runs-on: [self-hosted, Windows]
-    timeout-minutes: 3
+    timeout-minutes: 6
     steps:
-      - name: Inspect listing header and Naver view links without clicking
+      - name: Resume remaining rows using Naver-view link when provider requires it
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_NAME -ne 'DESKTOP-3239E35') { throw 'UNEXPECTED_RUNNER' }
           $env:PYTHONUTF8 = '1'
-          $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notlike '*WindowsApps*' }) | Select-Object -First 1
+          $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notmatch '\\WindowsApps\\' }) | Select-Object -First 1
           if (!$py) { throw 'EXISTING_PYTHON_NOT_FOUND' }
           @'
-          import json,os
-          from pathlib import Path
+          import json, os, re, time, uuid
           from datetime import datetime
-          from collections import Counter
-          from urllib.parse import urlsplit
+          from pathlib import Path
+          from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
           from playwright.sync_api import sync_playwright
-          root=Path.home()/"HITEL-NaverLand"
-          root.mkdir(parents=True,exist_ok=True)
-          def emit(event,**data):
-              stamp=datetime.now().astimezone().isoformat(timespec="seconds")
-              for name,line in (("live.log",stamp+" ["+event+"] "+" ".join(str(k)+"="+str(v) for k,v in data.items())),("live_events.jsonl",json.dumps({"time":stamp,"event":event,"run":os.environ.get("GITHUB_RUN_ID"),**data},ensure_ascii=False))):
-                  with (root/name).open("a",encoding="utf-8") as f:
-                      f.write(line+"\n")
-                      f.flush()
+          root = Path.home() / "HITEL-NaverLand"
+          root.mkdir(parents=True, exist_ok=True)
+          stats = {"responses":0,"list":0,"detail":0,"rows":0,"errors":0}
+          hosts = {"new.land.naver.com","fin.land.naver.com"}
+          secret = re.compile(r"token|cookie|authorization|password|session|secret|signature|credential|api.?key",re.I)
+          def append(file, line):
+              with (root/file).open("a",encoding="utf-8") as f:
+                  f.write(line+"\n")
+                  f.flush()
+                  os.fsync(f.fileno())
+          def emit(event, **data):
+              stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+              row = {"time":stamp,"event":event,"run":os.environ.get("GITHUB_RUN_ID"),**data}
+              append("live.log",stamp+" ["+event+"] "+" ".join(str(k)+"="+str(v) for k,v in data.items()))
+              append("live_events.jsonl",json.dumps(row,ensure_ascii=False))
               print(event,json.dumps(data,ensure_ascii=True),flush=True)
-          emit("RUN_BEGIN",mode="inspect_link_types",clicks=0)
-          with sync_playwright() as p:
-              browser=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
-              pages=[t for c in browser.contexts for t in c.pages if urlsplit(t.url).hostname in ("new.land.naver.com","fin.land.naver.com")]
-              if len(pages)!=1:
-                  raise RuntimeError("NAVER_TAB_REQUIRED")
-              page=pages[0]
-              before=page.url
-              info=page.evaluate("""() => {
-                  const navText='\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30';
-                  const type=e=>{
-                      const href=e.getAttribute('href');
-                      if(!href||href.startsWith('#')||href.startsWith('javascript:'))return 'event_or_fragment';
-                      try {let u=new URL(href,location.href);return u.origin===location.origin?'same_origin':(['new.land.naver.com','fin.land.naver.com'].includes(u.hostname)?'naver_land':'external');}catch{return 'other';}
-                  };
-                  const rows=[...document.querySelectorAll('a.item_link')].filter(e=>e.getClientRects().length);
-                  const tally={};
-                  for(const e of rows){
-                      const r=e.closest('.item')||e.parentElement;
-                      const candidates=[...r.querySelectorAll('a,button,[role=button]')].filter(n=>n!==e&&n.getClientRects().length&&(n.innerText||'').replace(/\s+/g,' ').trim().includes(navText));
-                      const key=type(e)+'|'+(candidates.length?'naver_view_present':'naver_view_absent');
-                      tally[key]=(tally[key]||0)+1;
-                      for(const n of candidates){
-                          const k='supplement:'+n.tagName+'|'+String(n.className)+'|'+type(n);
-                          tally[k]=(tally[k]||0)+1;
-                      }
-                  }
-                  return {rows:rows.length,types:tally};
-              }""")
-              emit("DOM_LINK_TYPES",**info)
-              rows={}
-              journal=root/"ajax.jsonl"
-              if journal.is_file():
+          def clean(v):
+              if isinstance(v,dict):
+                  return {k:"[REDACTED]" if secret.search(k) else clean(x) for k,x in v.items()}
+              if isinstance(v,list):
+                  return [clean(x) for x in v]
+              return v
+          def safe_url(url):
+              u=urlsplit(url)
+              return urlunsplit((u.scheme,u.netloc,u.path,urlencode([(k,"[REDACTED]" if secret.search(k) else v) for k,v in parse_qsl(u.query)]),""))
+          denied=[False]
+          def finish(req):
+              u=urlsplit(req.url)
+              if u.hostname not in hosts or req.resource_type not in ("xhr","fetch"):
+                  return
+              r=req.response()
+              if r is None:
+                  return
+              stats["responses"]+=1
+              if r.status>=400:
+                  stats["errors"]+=1
+              if r.status in (401,403,429):
+                  denied[0]=True
+              kind="list" if re.fullmatch(r"/api/articles(?:/complex/\d+)?",u.path) else "detail" if re.fullmatch(r"/api/articles/\d+",u.path) else "other"
+              emit("AJAX_RESPONSE",kind=kind,status=r.status,path=re.sub(r"\d+","#",u.path),total=stats["responses"])
+              if r.status!=200:
+                  return
+              try:
+                  b=r.json()
+                  if kind=="other":
+                      if isinstance(b,dict):
+                          emit("AJAX_SCHEMA",path=re.sub(r"\d+","#",u.path),keys=[k for k in list(b)[:30] if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",k)])
+                      elif isinstance(b,list):
+                          emit("AJAX_SCHEMA",path=re.sub(r"\d+","#",u.path),shape="array",count=len(b))
+                      return
+                  if kind=="list" and not (isinstance(b,dict) and isinstance(b.get("articleList"),list)):
+                      return
+                  if kind=="detail" and not (isinstance(b,dict) and isinstance(b.get("articleDetail"),dict)):
+                      return
+                  try:
+                      payload=clean(req.post_data_json) if req.post_data else None
+                  except Exception:
+                      payload="[non-JSON body not retained]"
+                  append("ajax.jsonl",json.dumps({"event":"AJAX_BODY","time":datetime.now().astimezone().isoformat(),"requestId":str(uuid.uuid4()),"status":r.status,"url":safe_url(req.url),"method":req.method,"postData":payload,"body":clean(b),"task":"active_ui_test"},ensure_ascii=False))
+                  stats[kind]+=1
+                  if kind=="list":
+                      stats["rows"]+=len(b["articleList"])
+                  emit("LIST_SAVED" if kind=="list" else "DETAIL_SAVED",**stats)
+              except Exception as e:
+                  emit("BODY_ERROR",error=type(e).__name__)
+          def guard(page):
+              if denied[0]:
+                  raise RuntimeError("HTTP_DENIED_STOP")
+              if urlsplit(page.url).hostname not in hosts:
+                  raise RuntimeError("UNEXPECTED_PAGE")
+              if re.search(r"captcha|\uc790\ub3d9\uc785\ub825 \ubc29\uc9c0|\ube44\uc815\uc0c1\uc801\uc778 \uc811\uadfc|\uc811\uadfc\uc774 \uc81c\ud55c",page.locator("body").inner_text(timeout=5000),re.I):
+                  raise RuntimeError("CHALLENGE_STOP")
+          def visible(loc):
+              return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
+          emit("RUN_BEGIN",mode="provider_aware_resume",port=9777)
+          try:
+              with sync_playwright() as p:
+                  b=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
+                  pages=[t for c in b.contexts for t in c.pages if urlsplit(t.url).hostname in hosts]
+                  assert len(pages)==1,"NAVER_TAB_REQUIRED"
+                  page=pages[0]
+                  guard(page)
+                  context=page.context
+                  context.on("requestfinished",finish)
+                  def protect_navigation(route):
+                      req=route.request
+                      if req.is_navigation_request() and urlsplit(req.url).scheme in ("http","https") and urlsplit(req.url).hostname not in hosts:
+                          emit("EXTERNAL_NAVIGATION_BLOCKED")
+                          route.abort()
+                      else:
+                          route.continue_()
+                  context.route("**/*",protect_navigation)
+                  emit("CDP_READY",tabs=1,document_state=page.evaluate("document.readyState"))
+                  journal=root/"ajax.jsonl"
+                  def checkpoint():
+                      ordered={}
+                      saved=set()
+                      more=None
+                      if journal.is_file():
+                          for line in journal.read_text(encoding="utf-8").splitlines():
+                              try:
+                                  item=json.loads(line)
+                                  body=item.get("body",{})
+                                  for a in body.get("articleList",[]):
+                                      no=str(a.get("articleNo",""))
+                                      if no.isdigit():
+                                          ordered.setdefault(no,None)
+                                  if isinstance(body.get("isMoreData"),bool):
+                                      more=body["isMoreData"]
+                                  no=str(body.get("articleDetail",{}).get("articleNo",""))
+                                  if no.isdigit():
+                                      saved.add(no)
+                              except (ValueError,TypeError,AttributeError):
+                                  pass
+                      return list(ordered),saved & set(ordered),more
+                  def status(event):
+                      ordered,saved,more=checkpoint()
+                      emit(event,list_unique=len(ordered),detail_unique=len(saved),pending=len(set(ordered)-saved),has_more=more)
+                      return ordered,saved,more
+                  trades=re.compile(r"\ub9e4\ub9e4|\uc804\uc138|\uc6d4\uc138")
+                  def links():
+                      return page.locator("a.item_link:visible").filter(has_text=trades)
+                  ordered,saved,more=status("LOCAL_TOTALS")
+                  rows={}
                   for line in journal.read_text(encoding="utf-8").splitlines():
                       try:
-                          for row in json.loads(line).get("body",{}).get("articleList",[]):
-                              if row.get("articleNo"):
-                                  rows[str(row["articleNo"])]=row
-                      except (ValueError,AttributeError,TypeError):
+                          body=json.loads(line).get("body",{})
+                          for row in body.get("articleList",[]):
+                              rows[str(row.get("articleNo"))]=row
+                      except (ValueError,TypeError,AttributeError):
                           pass
-              emit("PROVIDER_FLAGS",list_unique=len(rows),title_external=dict(Counter(str(r.get("cpPcArticleLinkUseAtArticleTitleYn")) for r in rows.values())),bridge_present=sum(bool(r.get("cpPcArticleBridgeUrl")) for r in rows.values()))
-              emit("RUN_END",clicks=0,page_unchanged=page.url==before)
+                  def norm(s):
+                      return re.sub(r"[\s,]+","",str(s or ""))
+                  fields=["articleName","buildingName","dealOrWarrantPrc","rentPrc","areaName","floorInfo","articleFeatureDesc"]
+                  def identify(text):
+                      text=norm(text)
+                      ranked=[]
+                      for no,row in rows.items():
+                          score=sum(1 for key in fields if len(norm(row.get(key)))>=2 and norm(row.get(key)) in text)
+                          if score:
+                              ranked.append((score,no))
+                      ranked.sort(reverse=True)
+                      if ranked and ranked[0][0]>=3 and (len(ranked)==1 or ranked[0][0]>ranked[1][0]):
+                          return ranked[0][1]
+                      return None
+                  seen=set()
+                  started=time.monotonic()
+                  tested_provider=False
+                  while time.monotonic()-started<100:
+                      guard(page)
+                      ordered,saved,more=checkpoint()
+                      for line in journal.read_text(encoding="utf-8").splitlines():
+                          try:
+                              for row in json.loads(line).get("body",{}).get("articleList",[]):
+                                  rows[str(row.get("articleNo"))]=row
+                          except (ValueError,TypeError,AttributeError):
+                              pass
+                      current=links()
+                      raw=current.evaluate_all("""els=>els.map(e=>{const r=e.closest('.item')||e.parentElement;const n=[...r.querySelectorAll('a.label.label--cp')].filter(x=>(x.innerText||'').includes('\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30')&&x.getClientRects().length);return {text:(e.innerText||'').trim(),nav:n.length}})""")
+                      candidates=[(i,identify(a["text"]),a["nav"]) for i,a in enumerate(raw)]
+                      pending=[(i,no,nav) for i,no,nav in candidates if no and no not in saved and no not in seen]
+                      provider=[(i,no,nav) for i,no,nav in pending if nav==1 and rows[no].get("cpPcArticleLinkUseAtArticleTitleYn") is True]
+                      emit("ROUTE_CANDIDATES",visible=len(raw),pending=len(pending),provider_pending=len(provider),provider_visible=sum(nav==1 for i,no,nav in candidates))
+                      if provider:
+                          index,no,nav=provider[0]
+                      elif pending:
+                          index,no,nav=pending[0]
+                      else:
+                          emit("VISIBLE_PENDING_EXHAUSTED",pending=len(set(ordered)-saved),has_more=more)
+                          break
+                      seen.add(no)
+                      external=rows[no].get("cpPcArticleLinkUseAtArticleTitleYn")
+                      if nav==1:
+                          target=current.nth(index).locator("xpath=ancestor::*[contains(concat(' ',normalize-space(@class),' '),' item ')][1]").locator("a.label.label--cp").filter(has_text="\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30")
+                          if target.count()!=1 or not target.is_visible():
+                              emit("NAVER_VIEW_UNRESOLVED",index=index+1)
+                              continue
+                          mode="naver_view"
+                      elif external is False and nav==0:
+                          target=current.nth(index)
+                          mode="standard_naver_row"
+                      else:
+                          emit("EXTERNAL_TITLE_SKIPPED",index=index+1,naver_view_links=nav)
+                          continue
+                      emit("DETAIL_BEGIN",index=index+1,route=mode)
+                      before=stats["detail"]
+                      old_tabs=set(context.pages)
+                      target.click(timeout=8000)
+                      page.wait_for_timeout(2500)
+                      guard(page)
+                      new_tabs=[x for x in context.pages if x not in old_tabs]
+                      ordered,saved,more=status("DETAIL_PROGRESS")
+                      emit("DETAIL_ROUTE_RESULT",route=mode,confirmed=no in saved,new_response=stats["detail"]>before,new_tabs=len(new_tabs))
+                      if mode=="naver_view":
+                          tested_provider=True
+                      # Only tabs produced by this exact UI action are considered for cleanup.
+                      for popup in new_tabs:
+                          if popup.opener()==page:
+                              popup.close()
+                      if denied[0]:
+                          break
+                      if not (set(ordered)-saved) and more is False:
+                          emit("COMPLEX_COMPLETE")
+                          break
+                  else:
+                      emit("CHECKPOINT_TIME_LIMIT")
+                  context.unroute("**/*",protect_navigation)
+                  context.remove_listener("requestfinished",finish)
+                  status("LOCAL_TOTALS")
+                  emit("RUN_END",**stats)
+          except Exception as e:
+              emit("RUN_ERROR",error=type(e).__name__)
+              raise
           '@ | & $py.Source -u -
-          if ($LASTEXITCODE -ne 0) { throw 'FETCH_PROOF_FAILED' }
+          if ($LASTEXITCODE -ne 0) { throw 'LIVE_TEST_FAILED' }
