@@ -1,0 +1,33 @@
+name: HITEL Mac client dual CDP smoke
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-client-smoke-20261204.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Confirm local browsers are independent and page is loaded
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" "$HOME/HITEL-NaverPlace-mac/probe_9555.py"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9555',timeout=10000)
+              pages=[q for c in b.contexts for q in c.pages if urlsplit(q.url).hostname=='map.naver.com']
+              assert len(pages)==1, 'MAP_PAGE_REQUIRED'
+              page=pages[0]
+              page.wait_for_load_state('domcontentloaded',timeout=20000)
+              state=page.evaluate("""() => ({ready:document.readyState,titlePresent:!!document.title,bodyPresent:!!document.body,bodyLength:(document.body?.innerText||'').length,blocked:/비정상적인 접근|접근이 제한|captcha|자동입력 방지|사이트에 연결할 수 없음/i.test(document.body?.innerText||'')})""")
+              print('[PLACE_DOCUMENT]',state,flush=True)
+              assert state['bodyPresent'] and state['titlePresent'] and not state['blocked'], 'MAP_DOCUMENT_NOT_READY'
+          PY
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" probe --limit 1 --seconds 20
+          test -x "$HOME/actions-runner-naverplace/bin/Runner.Listener"
+          if test -f "$HOME/actions-runner-naverplace/.runner"; then echo '[PLACE_RUNNER_REGISTERED]'; else echo '[PLACE_RUNNER_REGISTRATION_PENDING]'; fi
