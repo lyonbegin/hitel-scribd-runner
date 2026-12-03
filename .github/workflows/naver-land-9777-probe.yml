@@ -1,4 +1,4 @@
-name: Naver Land 9777 - one-time PC connection test
+name: Naver Land 9777 - read-only page inspection
 on:
   push:
     branches: [probe/naver-land-9777-20261203]
@@ -34,6 +34,18 @@ jobs:
               for t in pages:
                   state = t.evaluate("document.readyState")
                   print("[JS_OK] document.readyState=" + state)
+                  info = t.evaluate("""() => {
+                    const text = document.body?.innerText || '';
+                    const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+                    const words = ['서울','강서구','등촌동','아파트','오피스텔','매매','전세','월세','매물','검색'];
+                    const inputs = [...document.querySelectorAll('input, [role=searchbox]')].filter(visible);
+                    return {body_chars: text.length, terms: words.filter(w => text.includes(w)),
+                      visible_inputs: inputs.length, searchable_inputs: inputs.filter(e => /검색|지역|단지|주소/i.test([e.placeholder,e.getAttribute('aria-label'),e.title].join(' '))).length,
+                      buttons: [...document.querySelectorAll('button,[role=button]')].filter(visible).length,
+                      error_page: /ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|사이트에 연결할 수 없음/.test(text)};
+                  }""")
+                  import json
+                  print("[UI_INSPECT] " + json.dumps(info, ensure_ascii=True))
               print("[PLAYWRIGHT_CDP_OK] naver_tabs=" + str(len(pages)))
           '@ | & $py.Source -u -
           if ($LASTEXITCODE -ne 0) { throw 'PLAYWRIGHT_PROBE_FAILED' }
