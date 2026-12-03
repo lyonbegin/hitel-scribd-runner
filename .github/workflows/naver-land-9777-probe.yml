@@ -7,7 +7,7 @@ jobs:
   probe:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.ref == 'refs/heads/probe/naver-land-9777-20261203'
     runs-on: [self-hosted, Windows]
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - name: Trigger visible search and persist matching AJAX responses
         shell: powershell
@@ -97,7 +97,7 @@ jobs:
                   raise RuntimeError("CHALLENGE_STOP")
           def visible(loc):
               return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
-          emit("RUN_BEGIN",mode="detail_capture",port=9777)
+          emit("RUN_BEGIN",mode="detail_batch",port=9777)
           try:
               with sync_playwright() as p:
                   b=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
@@ -107,40 +107,52 @@ jobs:
                   guard(page)
                   page.on("requestfinished",finish)
                   emit("CDP_READY",tabs=1,document_state=page.evaluate("document.readyState"))
-                  known=set()
                   journal=root/"ajax.jsonl"
-                  if journal.is_file():
-                      for line in journal.read_text(encoding="utf-8").splitlines():
-                          try:
-                              item=json.loads(line)
-                              known.update(str(a.get("articleNo")) for a in item.get("body",{}).get("articleList",[]) if a.get("articleNo"))
-                          except (ValueError,TypeError,AttributeError):
-                              pass
-                  emit("LOCAL_LIST_ROWS",unique_count=len(known))
-                  articles=visible(page.locator("a.item_link:visible"))
-                  emit("VISIBLE_LIST_LINKS",count=len(articles))
+                  def totals():
+                      known=set()
+                      saved=set()
+                      if journal.is_file():
+                          for line in journal.read_text(encoding="utf-8").splitlines():
+                              try:
+                                  item=json.loads(line)
+                                  body=item.get("body",{})
+                                  known.update(str(a.get("articleNo")) for a in body.get("articleList",[]) if a.get("articleNo"))
+                                  no=body.get("articleDetail",{}).get("articleNo")
+                                  if no:
+                                      saved.add(str(no))
+                              except (ValueError,TypeError,AttributeError):
+                                  pass
+                      return known,saved & known
+                  known,saved=totals()
+                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(saved),pending=len(known-saved))
                   trades=re.compile(r"\ub9e4\ub9e4|\uc804\uc138|\uc6d4\uc138")
-                  verified=[a for a in articles if trades.search(a.inner_text(timeout=3000))]
-                  emit("DETAIL_CANDIDATES",count=len(verified))
-                  if known and verified:
-                      emit("UI_ACTION",action="open_first_visible_listing")
-                      verified[0].click(timeout=8000)
-                      page.wait_for_timeout(5000)
-                      guard(page)
+                  def links():
+                      return visible(page.locator("a.item_link:visible").filter(has_text=trades))
+                  all_links=links()
+                  emit("DETAIL_CANDIDATES",count=len(all_links))
+                  if len(known)==20 and len(all_links)==20 and len(saved)==1:
+                      for index in range(1,20):
+                          guard(page)
+                          current=links()
+                          if len(current)!=20:
+                              emit("DETAIL_UI_CHANGED",count=len(current))
+                              break
+                          emit("DETAIL_BEGIN",index=index+1,total=20)
+                          before=stats["detail"]
+                          current[index].click(timeout=8000)
+                          page.wait_for_timeout(2500)
+                          guard(page)
+                          known,saved=totals()
+                          emit("DETAIL_PROGRESS",list_unique=len(known),detail_unique=len(saved),pending=len(known-saved))
+                          if stats["detail"]==before:
+                              emit("DETAIL_NO_NEW_RESPONSE",index=index+1)
+                              break
+                          if len(saved)==len(known):
+                              break
                   else:
-                      emit("DETAIL_UI_UNRESOLVED")
-                  saved_details=set()
-                  if journal.is_file():
-                      for line in journal.read_text(encoding="utf-8").splitlines():
-                          try:
-                              item=json.loads(line)
-                              article=item.get("body",{}).get("articleDetail",{})
-                              no=str(article.get("articleNo",""))
-                              if no and no in known:
-                                  saved_details.add(no)
-                          except (ValueError,TypeError,AttributeError):
-                              pass
-                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(saved_details),pending=len(known-saved_details))
+                      emit("DETAIL_RUN_NOT_READY")
+                  known,saved=totals()
+                  emit("LOCAL_TOTALS",list_unique=len(known),detail_unique=len(saved),pending=len(known-saved))
                   emit("RUN_END",**stats)
           except Exception as e:
               emit("RUN_ERROR",error=type(e).__name__)
