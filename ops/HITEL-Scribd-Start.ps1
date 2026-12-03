@@ -486,6 +486,55 @@ def existing_pdf_ids(folder, valid_ids):
                 break
     return found
 
+def load_latest_results(path, valid_ids):
+    # Keep the raw append-only record; only interpret the last record per ID.
+    latest={}
+    if not path.exists():return latest
+    try:
+        with path.open(encoding="utf-8-sig",errors="replace") as f:
+            for line in f:
+                try: row=json.loads(line)
+                except (ValueError,TypeError):continue
+                if not isinstance(row,dict):continue
+                doc=str(row.get("document_id",""))
+                if doc in valid_ids:latest[doc]=row
+    except OSError as exc:
+        print(f"기존 실행 기록을 읽지 못했습니다. PDF 검사 기준으로 재시도: {exc}",flush=True)
+        return {}
+    return latest
+
+def rebuild_pending(rows, existing, latest):
+    # Old timeout, no_download_event, other failure, and even a success
+    # without a real local PDF are NOT grounds for exclusion.
+    deleted=set()
+    retry=[]
+    fresh=[]
+    for row in rows:
+        doc=row["document_id"]
+        if doc in existing:continue
+        prior=latest.get(doc)
+        if (prior and prior.get("status")=="document_deleted"
+                and isinstance(prior.get("steps"),list)
+                and "deletion_notice_confirmed" in prior["steps"]):
+            deleted.add(doc)
+        elif prior is not None:
+            retry.append(row)
+        else:
+            fresh.append(row)
+    return retry,fresh,deleted
+
+def write_retry_queue(path, retry, latest):
+    # A readable snapshot, not a replacement for the pinned CSV.
+    tmp=path.with_suffix(".tmp")
+    with tmp.open("w",encoding="utf-8-sig",newline="") as f:
+        fields=["document_id","original_url","download_decision","previous_status"]
+        writer=csv.DictWriter(f,fieldnames=fields)
+        writer.writeheader()
+        for row in retry:
+            writer.writerow({**{k:row[k] for k in fields[:-1]},
+                             "previous_status":latest[row["document_id"]].get("status","unknown")})
+    tmp.replace(path)
+
 async def run_worker_pool(pending, worker, limit=3):
     # One consumer per slot; after its current item finishes, immediately
     # take the next unassigned item. No batch barrier.
@@ -545,10 +594,18 @@ async def run_download_pipeline(pending, start, report, limit=3, max_inflight=20
 async def main():
     rows=load()
     print(f"기존 PDF 검사 폴더: {dest}",flush=True)
-    existing=existing_pdf_ids(dest,{r["document_id"] for r in rows})
-    pending=[r for r in rows if r["document_id"] not in existing]
-    skipped=len(rows)-len(pending)
-    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 탭 Worker 최대 3개 / 다운로드 최대 20개 (시작 예약 포함)",flush=True)
+    valid_ids={r["document_id"] for r in rows}
+    existing=existing_pdf_ids(dest,valid_ids)
+    latest=load_latest_results(log,valid_ids)
+    retry,fresh,known_deleted=rebuild_pending(rows,existing,latest)
+    pending=retry+fresh
+    retry_path=work/"retry_queue.csv"
+    try:
+        write_retry_queue(retry_path,retry,latest)
+    except OSError as exc:
+        print(f"재시도 CSV 저장 실패 (실행은 계속): {exc}",flush=True)
+    print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {len(existing)}건 / 확인된 삭제 제외 {len(known_deleted)}건 / 남은 {len(pending)}건 / 탭 Worker 최대 3개 / 다운로드 최대 20개 (시작 예약 포함)",flush=True)
+    print(f"기존 미완료·파일 누락 우선 재시도 {len(retry)}건 / 처음 처리 {len(fresh)}건 | 재시도 목록: {retry_path}",flush=True)
     print("기존 파일은 삭제하거나 다시 다운로드하지 않습니다.",flush=True)
     print("다운로드 권한이 확인된 문서만 진행합니다. Ctrl+C로 중지 후 다시 실행할 수 있습니다.",flush=True)
     if not pending:return
