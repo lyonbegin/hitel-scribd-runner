@@ -37,12 +37,12 @@ jobs:
                   info = t.evaluate("""() => {
                     const text = document.body?.innerText || '';
                     const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
-                    const words = ['서울','강서구','등촌동','아파트','오피스텔','매매','전세','월세','매물','검색'];
+                    const words = ['\uc11c\uc6b8','\uac15\uc11c\uad6c','\ub4f1\ucd0c\ub3d9','\uc544\ud30c\ud2b8','\uc624\ud53c\uc2a4\ud154','\ub9e4\ub9e4','\uc804\uc138','\uc6d4\uc138','\ub9e4\ubb3c','\uac80\uc0c9'];
                     const inputs = [...document.querySelectorAll('input, [role=searchbox]')].filter(visible);
                     return {body_chars: text.length, terms: words.filter(w => text.includes(w)),
-                      visible_inputs: inputs.length, searchable_inputs: inputs.filter(e => /검색|지역|단지|주소/i.test([e.placeholder,e.getAttribute('aria-label'),e.title].join(' '))).length,
+                      visible_inputs: inputs.length, searchable_inputs: inputs.filter(e => /\uac80\uc0c9|\uc9c0\uc5ed|\ub2e8\uc9c0|\uc8fc\uc18c/i.test([e.placeholder,e.getAttribute('aria-label'),e.title].join(' '))).length,
                       buttons: [...document.querySelectorAll('button,[role=button]')].filter(visible).length,
-                      error_page: /ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|사이트에 연결할 수 없음/.test(text)};
+                      error_page: /ERR_CONNECTION_RESET|ERR_NAME_NOT_RESOLVED|\uc0ac\uc774\ud2b8\uc5d0 \uc5f0\uacb0\ud560 \uc218 \uc5c6\uc74c/.test(text)};
                   }""")
                   import json
                   print("[UI_INSPECT] " + json.dumps(info, ensure_ascii=True))
