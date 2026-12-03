@@ -188,9 +188,9 @@ jobs:
                       loc=links()
                       if loc.count()==0:
                           return {"found":False}
-                      return loc.first.evaluate("""(e,top)=>{let n=e.parentElement;while(n){const st=getComputedStyle(n);if(/auto|scroll/.test(st.overflowY)&&n.scrollHeight>n.clientHeight+5){const before=n.scrollTop;const max=n.scrollHeight-n.clientHeight;n.scrollTop=top?0:max;return {found:true,before:Math.round(before),after:Math.round(n.scrollTop),max:Math.round(max)};}n=n.parentElement;}return {found:false};}""",top)
-                  emit("LIST_SCAN",step=0,**scroll_list(False))
-                  page.wait_for_timeout(1800)
+                      return loc.first.evaluate("""(e,top)=>{let n=e.parentElement;while(n){const st=getComputedStyle(n);if(/auto|scroll/.test(st.overflowY)&&n.scrollHeight>n.clientHeight+5){const before=n.scrollTop;const max=n.scrollHeight-n.clientHeight;n.scrollTop=top?0:Math.min(max,before+Math.max(200,Math.floor(n.clientHeight*.8)));return {found:true,before:Math.round(before),after:Math.round(n.scrollTop),max:Math.round(max)};}n=n.parentElement;}return {found:false};}""",top)
+                  emit("LIST_SCAN",step=0,**scroll_list(True))
+                  page.wait_for_timeout(800)
                   while time.monotonic()-started<120:
                       guard(page)
                       ordered,saved,more=checkpoint()
@@ -201,8 +201,23 @@ jobs:
                           except (ValueError,TypeError,AttributeError):
                               pass
                       current=links()
-                      raw=current.evaluate_all("""els=>els.map(e=>{const r=e.closest('.item')||e.parentElement;const n=[...r.querySelectorAll('a.label.label--cp')].filter(x=>(x.innerText||'').includes('\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30')&&x.getClientRects().length);return {text:(e.innerText||'').trim(),nav:n.length}})""")
-                      candidates=[(i,identify(a["text"]),a["nav"]) for i,a in enumerate(raw)]
+                      raw=current.evaluate_all("""els=>els.map(e=>{const r=e.closest('.item')||e.parentElement;const n=[...r.querySelectorAll('a.label.label--cp')].filter(x=>(x.innerText||'').includes('\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30')&&x.getClientRects().length);return {text:(r.innerText||e.innerText||'').trim(),nav:n.length,hrefs:[e,...n].map(x=>x.getAttribute('href')||''),id:r.getAttribute('data-article-no')||e.getAttribute('data-article-no')||''}})""")
+                      def identify_row(a):
+                          explicit=set()
+                          if a["id"] in rows:
+                              explicit.add(a["id"])
+                          for href in a["hrefs"]:
+                              u=urlsplit(href)
+                              if u.hostname and u.hostname not in hosts:
+                                  continue
+                              for k,v in parse_qsl(u.query):
+                                  if k.lower() in ("articleno","articleid") and v in rows:
+                                      explicit.add(v)
+                              m=re.search(r"/articles/(\d+)(?:/|$)",u.path)
+                              if m and m.group(1) in rows:
+                                  explicit.add(m.group(1))
+                          return next(iter(explicit)) if len(explicit)==1 else identify(a["text"]) if not explicit else None
+                      candidates=[(i,identify_row(a),a["nav"]) for i,a in enumerate(raw)]
                       remaining=retry_ids-saved
                       if not remaining:
                           emit("RETRY_COMPLETE")
@@ -216,7 +231,19 @@ jobs:
                       elif pending:
                           index,no,nav=pending[0]
                       else:
-                          if scroll_steps>=4:
+                          if scroll_steps>=0:
+                              scores=[]
+                              for no in remaining:
+                                  row=rows[no]
+                                  ranks=[]
+                                  for i,a in enumerate(raw):
+                                      t=norm(a["text"])
+                                      score=sum(1 for k in fields if len(norm(row.get(k)))>=2 and norm(row.get(k)) in t)
+                                      if score:
+                                          ranks.append((score,i+1,a["nav"]))
+                                  ranks.sort(reverse=True)
+                                  scores.extend(ranks[:4])
+                              emit("UNRESOLVED_MATCH_DIAGNOSTIC",candidates=scores[:8])
                               emit("VISIBLE_PENDING_EXHAUSTED",pending=len(remaining),has_more=more)
                               break
                           scroll_steps+=1
@@ -225,7 +252,7 @@ jobs:
                           if not move.get("found") or move.get("after")==move.get("before"):
                               emit("VISIBLE_PENDING_EXHAUSTED",pending=len(remaining),has_more=more)
                               break
-                          page.wait_for_timeout(1800)
+                          page.wait_for_timeout(900)
                           continue
                       attempts[no]=attempts.get(no,0)+1
                       external=rows[no].get("cpPcArticleLinkUseAtArticleTitleYn")
