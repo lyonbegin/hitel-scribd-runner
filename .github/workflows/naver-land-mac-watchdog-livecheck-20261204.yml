@@ -1,0 +1,31 @@
+name: HITEL Mac watchdog live test
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-watchdog-livecheck-20261204.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Verify actual watchdog parent of job
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import os,subprocess
+          pid=os.getpid()
+          found=False
+          for _ in range(20):
+              result=subprocess.check_output(['ps','-p',str(pid),'-o','ppid=','-o','command='],text=True).strip().split(None,1)
+              if len(result)!=2: break
+              if 'runner_watchdog.py' in result[1] and 'python' in result[1].lower(): found=True
+              pid=int(result[0])
+              if pid<=1: break
+          print('[WATCHDOG_PARENT_ACTIVE]' if found else '[WATCHDOG_PARENT_NOT_FOUND]')
+          PY
+          pmset -g assertions | grep -E 'PreventUserIdleSystemSleep|PreventSystemSleep|PreventUserIdleDisplaySleep' || true
+          test ! -f "$HOME/HITEL-NaverLand/runner_watchdog.log" || tail -n 8 "$HOME/HITEL-NaverLand/runner_watchdog.log"
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" probe --limit 1 --seconds 20
