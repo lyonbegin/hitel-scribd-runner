@@ -1,4 +1,4 @@
-name: Naver Land 9777 - provider-aware internal view resume
+name: Naver Land 9777 - retry previously missing details
 on:
   push:
     branches: [probe/naver-land-9777-20261203]
@@ -9,7 +9,7 @@ jobs:
     runs-on: [self-hosted, Windows]
     timeout-minutes: 6
     steps:
-      - name: Resume remaining rows using Naver-view link when provider requires it
+      - name: Retry original missing detail IDs through native Naver view
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -49,6 +49,8 @@ jobs:
               u=urlsplit(url)
               return urlunsplit((u.scheme,u.netloc,u.path,urlencode([(k,"[REDACTED]" if secret.search(k) else v) for k,v in parse_qsl(u.query)]),""))
           denied=[False]
+          retry_ids=set()
+          captured_ids=set()
           def finish(req):
               u=urlsplit(req.url)
               if u.hostname not in hosts or req.resource_type not in ("xhr","fetch"):
@@ -77,11 +79,19 @@ jobs:
                       return
                   if kind=="detail" and not (isinstance(b,dict) and isinstance(b.get("articleDetail"),dict)):
                       return
+                  if kind=="list":
+                      emit("RETRY_LIST_OBSERVED",count=len(b["articleList"]))
+                      return
+                  no=str(b["articleDetail"].get("articleNo",""))
+                  if no not in retry_ids or no in captured_ids:
+                      emit("DETAIL_ALREADY_SAVED_OR_OUTSIDE_RETRY")
+                      return
                   try:
                       payload=clean(req.post_data_json) if req.post_data else None
                   except Exception:
                       payload="[non-JSON body not retained]"
                   append("ajax.jsonl",json.dumps({"event":"AJAX_BODY","time":datetime.now().astimezone().isoformat(),"requestId":str(uuid.uuid4()),"status":r.status,"url":safe_url(req.url),"method":req.method,"postData":payload,"body":clean(b),"task":"active_ui_test"},ensure_ascii=False))
+                  captured_ids.add(no)
                   stats[kind]+=1
                   if kind=="list":
                       stats["rows"]+=len(b["articleList"])
@@ -97,7 +107,7 @@ jobs:
                   raise RuntimeError("CHALLENGE_STOP")
           def visible(loc):
               return [loc.nth(i) for i in range(loc.count()) if loc.nth(i).is_visible()]
-          emit("RUN_BEGIN",mode="provider_aware_resume",port=9777)
+          emit("RUN_BEGIN",mode="retry_missing_only",port=9777)
           try:
               with sync_playwright() as p:
                   b=p.chromium.connect_over_cdp("http://127.0.0.1:9777",timeout=8000)
@@ -146,6 +156,8 @@ jobs:
                   def links():
                       return page.locator("a.item_link:visible").filter(has_text=trades)
                   ordered,saved,more=status("LOCAL_TOTALS")
+                  retry_ids.update(set(ordered)-saved)
+                  emit("RETRY_SCOPE",target=len(retry_ids))
                   rows={}
                   for line in journal.read_text(encoding="utf-8").splitlines():
                       try:
@@ -168,10 +180,18 @@ jobs:
                       if ranked and ranked[0][0]>=3 and (len(ranked)==1 or ranked[0][0]>ranked[1][0]):
                           return ranked[0][1]
                       return None
-                  seen=set()
+                  attempts={}
                   started=time.monotonic()
                   tested_provider=False
-                  while time.monotonic()-started<100:
+                  scroll_steps=0
+                  def scroll_list(top=False):
+                      loc=links()
+                      if loc.count()==0:
+                          return {"found":False}
+                      return loc.first.evaluate("""(e,top)=>{let n=e.parentElement;while(n){const st=getComputedStyle(n);if(/auto|scroll/.test(st.overflowY)&&n.scrollHeight>n.clientHeight+5){const before=n.scrollTop;const max=n.scrollHeight-n.clientHeight;n.scrollTop=top?0:Math.min(max,before+Math.max(200,Math.floor(n.clientHeight*.8)));return {found:true,before:Math.round(before),after:Math.round(n.scrollTop),max:Math.round(max)};}n=n.parentElement;}return {found:false};}""",top)
+                  emit("LIST_SCAN",step=0,**scroll_list(True))
+                  page.wait_for_timeout(800)
+                  while time.monotonic()-started<120:
                       guard(page)
                       ordered,saved,more=checkpoint()
                       for line in journal.read_text(encoding="utf-8").splitlines():
@@ -183,17 +203,31 @@ jobs:
                       current=links()
                       raw=current.evaluate_all("""els=>els.map(e=>{const r=e.closest('.item')||e.parentElement;const n=[...r.querySelectorAll('a.label.label--cp')].filter(x=>(x.innerText||'').includes('\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30')&&x.getClientRects().length);return {text:(e.innerText||'').trim(),nav:n.length}})""")
                       candidates=[(i,identify(a["text"]),a["nav"]) for i,a in enumerate(raw)]
-                      pending=[(i,no,nav) for i,no,nav in candidates if no and no not in saved and no not in seen]
-                      provider=[(i,no,nav) for i,no,nav in pending if nav==1 and rows[no].get("cpPcArticleLinkUseAtArticleTitleYn") is True]
+                      remaining=retry_ids-saved
+                      if not remaining:
+                          emit("RETRY_COMPLETE")
+                          break
+                      pending=[(i,no,nav) for i,no,nav in candidates if no in remaining and attempts.get(no,0)<2]
+                      pending.sort(key=lambda x:attempts.get(x[1],0))
+                      provider=[(i,no,nav) for i,no,nav in pending if nav==1 and attempts.get(no,0)==0]
                       emit("ROUTE_CANDIDATES",visible=len(raw),pending=len(pending),provider_pending=len(provider),provider_visible=sum(nav==1 for i,no,nav in candidates))
                       if provider:
                           index,no,nav=provider[0]
                       elif pending:
                           index,no,nav=pending[0]
                       else:
-                          emit("VISIBLE_PENDING_EXHAUSTED",pending=len(set(ordered)-saved),has_more=more)
-                          break
-                      seen.add(no)
+                          if scroll_steps>=8:
+                              emit("VISIBLE_PENDING_EXHAUSTED",pending=len(remaining),has_more=more)
+                              break
+                          scroll_steps+=1
+                          move=scroll_list()
+                          emit("LIST_SCAN",step=scroll_steps,**move)
+                          if not move.get("found") or move.get("after")==move.get("before"):
+                              emit("VISIBLE_PENDING_EXHAUSTED",pending=len(remaining),has_more=more)
+                              break
+                          page.wait_for_timeout(900)
+                          continue
+                      attempts[no]=attempts.get(no,0)+1
                       external=rows[no].get("cpPcArticleLinkUseAtArticleTitleYn")
                       if nav==1:
                           target=current.nth(index).locator("xpath=ancestor::*[contains(concat(' ',normalize-space(@class),' '),' item ')][1]").locator("a.label.label--cp").filter(has_text="\ub124\uc774\ubc84\uc5d0\uc11c \ubcf4\uae30")
@@ -207,11 +241,11 @@ jobs:
                       else:
                           emit("EXTERNAL_TITLE_SKIPPED",index=index+1,naver_view_links=nav)
                           continue
-                      emit("DETAIL_BEGIN",index=index+1,route=mode)
+                      emit("DETAIL_BEGIN",index=index+1,route=mode,attempt=attempts[no])
                       before=stats["detail"]
                       old_tabs=set(context.pages)
                       target.click(timeout=8000)
-                      page.wait_for_timeout(2500)
+                      page.wait_for_timeout(3500)
                       guard(page)
                       new_tabs=[x for x in context.pages if x not in old_tabs]
                       ordered,saved,more=status("DETAIL_PROGRESS")
@@ -224,14 +258,15 @@ jobs:
                               popup.close()
                       if denied[0]:
                           break
-                      if not (set(ordered)-saved) and more is False:
-                          emit("COMPLEX_COMPLETE")
+                      if not (retry_ids-saved):
+                          emit("RETRY_COMPLETE")
                           break
                   else:
                       emit("CHECKPOINT_TIME_LIMIT")
                   context.unroute("**/*",protect_navigation)
                   context.remove_listener("requestfinished",finish)
-                  status("LOCAL_TOTALS")
+                  _,saved,_=status("LOCAL_TOTALS")
+                  emit("RETRY_TOTALS",target=len(retry_ids),recovered=len(retry_ids&saved),remaining=len(retry_ids-saved),attempted=len(attempts))
                   emit("RUN_END",**stats)
           except Exception as e:
               emit("RUN_ERROR",error=type(e).__name__)
