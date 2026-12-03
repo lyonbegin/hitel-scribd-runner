@@ -66,3 +66,13 @@ from the runner user PATH. A local configuration must be verified before
 collect, with optional exact region/type/trade filtering. Data stays local;
 status logs counts. Cancel a running job through Actions UI; restart reuses
 the existing local checkpoint. Current actual site selectors are not verified.
+
+## Live client log
+Every collection action and saved response appends to
+%USERPROFILE%\HITEL-NaverLand\live.log and live_events.jsonl.
+The original Ajax payloads remain in ajax.jsonl, and SQLite retains deduplicated
+counts. A new PowerShell window can watch the log without interrupting collection:
+```powershell
+Get-Content "$env:USERPROFILE\HITEL-NaverLand\live.log" -Encoding UTF8 -Tail 40 -Wait
+```
+Or run Watch_Live.ps1 from this directory. Ctrl+C stops only the viewer.

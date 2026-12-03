@@ -27,7 +27,8 @@ if ($Mode -in @('probe','chrome_start','inspect','collect')) {
     Check-CDP
 }
 if ($Mode -notin @('probe','chrome_start')) {
-    $py = Get-Command python.exe -CommandType Application -ErrorAction Stop
+    $py = @(Get-Command python.exe -CommandType Application -All | Where-Object { $_.Source -notlike '*WindowsApps*' }) | Select-Object -First 1
+    if (!$py) { throw 'EXISTING_PYTHON_NOT_FOUND' }
     & $py.Source -c "import sys; print('PYTHON_EXECUTABLE',sys.executable)"
     if ($LASTEXITCODE -ne 0) { throw 'EXISTING_PYTHON_FAILED' }
     switch ($Mode) {

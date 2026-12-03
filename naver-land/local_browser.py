@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, parse_qsl, urlencode, urlunsplit
 from uuid import uuid4
 
 from capture_store import init, ingest, summary, export
+from live_log import LiveLog
 
 HOSTS = {"new.land.naver.com", "fin.land.naver.com"}
 LIST = re.compile(r"/api/articles(?:/complex/\d+)?$")
@@ -74,10 +75,13 @@ def action(page, step, values):
         raise ValueError("invalid action: " + op)
 
 def capture(page, trigger, matcher, journal, db, task_id):
+    log = LiveLog(journal.parent)
     check_page(page)
+    log.emit("AJAX_WAIT", task=task_id, endpoint=matcher.pattern)
     with page.expect_response(lambda r: endpoint(r, matcher), timeout=20000) as waiting:
         trigger()
     r = waiting.value
+    log.emit("AJAX_RESPONSE", task=task_id, status=r.status, method=r.request.method, path=urlsplit(r.url).path)
     if r.status != 200:
         raise RuntimeError(f"HTTP_{r.status}: stop without retry")
     body = r.json()
@@ -97,7 +101,7 @@ def capture(page, trigger, matcher, journal, db, task_id):
     if result not in ("list", "detail"):
         raise RuntimeError("UNRECOGNIZED_RESPONSE")
     check_page(page)
-    print("CAPTURE_OK", task_id, result, json.dumps(summary(db)), flush=True)
+    log.emit("LIST_SAVED" if result == "list" else "DETAIL_SAVED", task=task_id, **summary(db))
     return body
 
 def config_tasks(cfg):
@@ -108,17 +112,22 @@ def config_tasks(cfg):
                 yield json.dumps([region, prop, trade], ensure_ascii=False), vals
 
 def run_task(page, cfg, vals, task_id, journal, db):
+    log = LiveLog(journal.parent)
     steps = cfg["search_steps"]
     if not steps:
         raise ValueError("search_steps required")
-    for step in steps[:-1]:
+    for index, step in enumerate(steps[:-1], 1):
+        log.emit("SEARCH_STEP", task=task_id, step=index, op=step["op"])
         action(page, step, vals)
     data = capture(page, lambda: action(page, steps[-1], vals), LIST, journal, db, task_id)
     for n in range(cfg["max_pages_per_task"]):
+        log.emit("PAGE_BEGIN", task=task_id, page=n+1, count=len(data["articleList"]))
         for article in data["articleList"]:
             no = str(article["articleNo"])
             if db.execute("SELECT state FROM detail_queue WHERE article_no=?", (no,)).fetchone() == ("done",):
+                log.emit("DETAIL_SKIP", article_no=no, reason="already_saved")
                 continue
+            log.emit("DETAIL_BEGIN", article_no=no, task=task_id)
             # Match only a visible list result, not a fabricated detail URL.
             local = dict(vals, article_no=no)
             matcher = re.compile(r"/api/articles/" + re.escape(no) + "$")
@@ -172,6 +181,8 @@ def main():
     args = p.parse_args()
     if not 1 <= args.port <= 65535 or args.limit < 1:
         p.error("invalid port or limit")
+    log = LiveLog(args.output)
+    log.emit("RUN_BEGIN", mode="inspect" if args.inspect else "collect", port=args.port)
     cfg = None
     if not args.inspect:
         if not args.config:
@@ -192,9 +203,10 @@ def main():
             raise RuntimeError("Open exactly one Naver Land tab before running.")
         page = pages[0]
         check_page(page)
-        print("CDP_READY", flush=True)
+        log.emit("CDP_READY", naver_tabs=len(pages))
         if args.inspect:
             inspect(page)
+            log.emit("RUN_END", mode="inspect")
             return
         args.output.mkdir(parents=True, exist_ok=True)
         journal = args.output/"ajax.jsonl"
@@ -222,16 +234,20 @@ def main():
                         break
                     count += 1
                     append(progress, {"task":task_id,"status":"running","time":stamp()})
+                    log.emit("TASK_BEGIN", task=task_id, **vals, **summary(db))
                     try:
                         run_task(page, cfg, vals, task_id, journal, db)
                     except Exception as exc:
                         append(progress, {"task":task_id,"status":"incomplete","time":stamp(),
                                          "reason":type(exc).__name__})
+                        log.emit("TASK_ERROR", task=task_id, error=type(exc).__name__)
                         raise
                     append(progress, {"task":task_id,"status":"complete","time":stamp()})
+                    log.emit("TASK_COMPLETE", task=task_id, **summary(db))
             finally:
                 export(db, args.output/"articles.csv")
-                print("SUMMARY",json.dumps(summary(db)),flush=True)
+                log.emit("SUMMARY", **summary(db))
+        log.emit("RUN_END", mode="collect")
 
 if __name__ == "__main__":
     main()
