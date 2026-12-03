@@ -1,4 +1,4 @@
-# Start only the dedicated local Chrome. Never close other browser processes.
+﻿# Start only the dedicated local Chrome. Never close other browser processes.
 $ErrorActionPreference='Stop'
 $root=Join-Path $env:LOCALAPPDATA 'HITEL'
 $work=Join-Path $root 'ScribdPC'

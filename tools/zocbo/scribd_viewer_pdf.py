@@ -1,11 +1,14 @@
-"""Save the rendered Scribd pages locally. Never enter the download UI."""
+"""Save browser IMG response bytes in document-page/DOM order; no screen scoring."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import re
+import signal
+import shutil
 import time
 from pathlib import Path
 from urllib.parse import urlparse, unquote
@@ -15,7 +18,28 @@ from PIL import Image
 from pypdf import PdfReader
 
 PAGE_SELECTOR = '.outer_page[id^="outer_page_"]'
-SCHEMA = 1
+SCHEMA = 5
+
+# Distinguish a visible, explicit deletion notice from an unavailable viewer.
+# No access-control DOM, CSS, requests or account state are modified.
+DELETION_JS = r'''() => {
+  const visible = e => {
+    const r = e.getBoundingClientRect(), c = getComputedStyle(e);
+    return r.width > 0 && r.height > 0 && c.display !== 'none' && c.visibility === 'visible';
+  };
+  const heading = [...document.querySelectorAll('h1,h2,h3,[role="heading"]')]
+    .find(e => visible(e) && /^deletion notice$/i.test(e.textContent.trim()));
+  if (!heading) return false;
+  return /\bthe document\s+[^\n]{1,500}\s+has been deleted\b/i.test(document.body.innerText.replace(/\s+/g,' '));
+}'''
+
+class DocumentDeletedError(RuntimeError):
+    pass
+
+async def check_deleted(page):
+    if await page.evaluate(DELETION_JS):
+        raise DocumentDeletedError('DOCUMENT_DELETED: visible deletion notice')
+
 
 METADATA_JS = r'''() => {
   const node = document.querySelector('script[data-hypernova-key="doc_page"]');
@@ -30,37 +54,12 @@ METADATA_JS = r'''() => {
           expected: Number(doc.page_count || 0), dimensions: doc.page_dimensions || null, ids};
 }'''
 
-PAGE_STATE_JS = r'''outer => {
+PAGE_SOURCES_JS = r'''outer => {
   const root = outer.querySelector('.newpage');
-  if (outer.classList.contains('blurred_page')) return {ready:false, reason:'blurred'};
-  if (!root) return {ready:false, reason:'content_missing'};
-  const box = outer.getBoundingClientRect(), images = [...root.querySelectorAll('img')];
-  for (let el=root; el; el=el.parentElement) {
-    const css=getComputedStyle(el);
-    if(css.display==='none' || css.visibility!=='visible' || Number(css.opacity)<0.99 || css.filter!=='none')
-      return {ready:false, reason:'content_not_visible'};
-  }
-  if (box.width<100 || box.height<100) return {ready:false,reason:'invalid_dimensions'};
-  if (images.some(i=>!i.currentSrc || !i.complete || i.naturalWidth===0)) return {ready:false,reason:'images_loading'};
-  const text = root.querySelector('.text_layer')?.textContent.trim() || '';
-  if (!images.length && !text) return {ready:false,reason:'content_empty'};
-  for (const i of images) {
-    const css=getComputedStyle(i);
-    if(css.display==='none' || css.visibility!=='visible' || Number(css.opacity)<0.99 || css.filter!=='none')
-      return {ready:false,reason:'image_not_visible'};
-  }
-  if(document.fonts && document.fonts.status!=='loaded') return {ready:false,reason:'fonts_loading'};
-  // Do not remove overlays: if another element obscures the page, wait/fail.
-  const sample = [[.2,.2],[.5,.2],[.8,.2],[.2,.5],[.5,.5],[.8,.5],[.2,.8],[.5,.8],[.8,.8]];
-  for(const [x,y] of sample) {
-    const px=box.left+box.width*x, py=box.top+box.height*y;
-    if(px<0 || py<0 || px>=innerWidth || py>=innerHeight) return {ready:false,reason:'outside_viewport'};
-    const top=document.elementFromPoint(px,py);
-    if(!top || !outer.contains(top)) return {ready:false,reason:'obscured'};
-  }
-  return {ready:true,width:box.width,height:box.height,images:images.length,
-          signature:JSON.stringify({width:box.width,height:box.height,
-            images:images.map(i=>[i.currentSrc,i.naturalWidth,i.naturalHeight]),text})};
+  if (!root) return {sources:[], pending:true};
+  const images = [...root.querySelectorAll('img')];
+  return {sources:[...new Set(images.map(i=>i.currentSrc || i.src).filter(Boolean))],
+          pending:!images.length || images.some(i=>!(i.currentSrc || i.getAttribute('src')))};
 }'''
 
 
@@ -147,31 +146,6 @@ def build_pdf(paths: list[Path], target: Path, expected: int):
         temp.unlink(missing_ok=True)
 
 
-class DocumentDeleted(Exception):
-    """Terminal page; excluded from rendering failures and success counts."""
-
-
-async def deletion_notice_visible(page):
-    # Restored from the user-specified baseline launcher, unchanged.
-    # Match the actual terminal page, not a document whose title merely
-    # contains the word "deleted". Check again as late content arrives.
-    try:
-        title = (await page.title()).strip()
-        heading = page.get_by_text("Deletion notice", exact=True)
-        message = page.get_by_text(re.compile(r"^The document\s+.+\s+has been deleted\.?$", re.I))
-        heading_visible = bool(await heading.count() and await heading.first.is_visible(timeout=600))
-        message_visible = bool(await message.count() and await message.first.is_visible(timeout=600))
-        title_matches = bool(re.fullmatch(r"Deletion notice(?:\s*\|\s*Scribd)?", title, re.I))
-        return (heading_visible and message_visible) or (title_matches and (heading_visible or message_visible))
-    except Exception:
-        return False
-
-
-async def check_deleted(page):
-    if await deletion_notice_visible(page):
-        raise DocumentDeleted('삭제된 문서입니다.')
-
-
 async def read_metadata(page, document_id, timeout):
     deadline = time.monotonic() + timeout
     last = {}
@@ -188,74 +162,206 @@ async def read_metadata(page, document_id, timeout):
     raise TimeoutError('PAGE_MANIFEST_NOT_READY: ' + json.dumps(last, ensure_ascii=False))
 
 
-async def capture_page(page, number: int, destination: Path, timeout: float):
-    await check_deleted(page)
-    outer = page.locator(f'#outer_page_{number}')
+async def navigate_viewer(page, number: int, outer, timeout: float):
+    # Use the normal visible viewer controls; do not manipulate the site's
+    # private page objects, image URLs, blur classes or access state.
+    nav = page.locator('input[aria-label="Jump to Page"]')
+    method = 'scroll_fallback'
+    current = None
+    try:
+        if await nav.count() == 1 and await nav.is_visible():
+            current = int(await nav.input_value(timeout=1500))
+            if current == number:
+                method = 'already_current'
+            elif current + 1 == number:
+                button = nav.locator('xpath=following-sibling::button[1]')
+                if (await button.count() == 1 and await button.is_visible()
+                        and await button.get_attribute('aria-disabled') != 'true'
+                        and await button.is_enabled()):
+                    await button.click(timeout=2000)
+                    method = 'next_button'
+            if method == 'scroll_fallback' and await nav.is_editable():
+                await nav.fill(str(number), timeout=2000)
+                await nav.press('Enter', timeout=2000)
+                method = 'jump_input'
+            if method in ('next_button', 'jump_input'):
+                deadline = time.monotonic() + min(3.0, timeout)
+                while time.monotonic() < deadline:
+                    current_text = await nav.evaluate("e => e.parentElement.querySelector('[aria-live]')?.textContent || ''")
+                    confirmed = re.search(r'You are on page\s+' + str(number) + r'(?!\d)', current_text, re.I)
+                    if confirmed and await nav.input_value(timeout=1000) == str(number):
+                        break
+                    await asyncio.sleep(.15)
+                else:
+                    method = 'scroll_fallback'
+    except Exception as exc:
+        print(f'PAGE_NAV_CONTROL_UNAVAILABLE page={number} error={type(exc).__name__}', flush=True)
+        method = 'scroll_fallback'
+    # This is only ordinary scrolling of the rendered page. It also centers
+    # the selected page if the viewer's UI has left part of it off-screen.
     await outer.scroll_into_view_if_needed(timeout=timeout*1000)
     await outer.evaluate("e => e.scrollIntoView({block:'center', inline:'center', behavior:'instant'})")
+    parts = urlparse(page.url).path.split('/')
+    doc_id = parts[2] if len(parts) > 2 else 'unknown'
+    print(f'PAGE_NAV doc={doc_id} page={number} from={current} method={method}', flush=True)
+
+
+class ImageResponseIndex:
+    """Read response bodies promptly while Chrome still retains them; never refetch."""
+    def __init__(self, page, spool):
+        self.page, self.spool = page, spool
+        self.spool.mkdir(parents=True, exist_ok=True)
+        self.tasks, self.statuses = {}, {}
+        page.on('response', self.observe)
+
+    def observe(self, response):
+        if response.request.resource_type != 'image':
+            return
+        self.statuses[response.url] = response.status
+        if response.status == 200 and response.url not in self.tasks:
+            self.tasks[response.url] = asyncio.create_task(self.retain(response))
+
+    async def retain(self, response):
+        try:
+            body = await response.body()
+            path = self.spool / hashlib.sha256(response.url.encode()).hexdigest()
+            path.write_bytes(body)
+            # Header is diagnostic only; decoding the actual bytes decides validity.
+            mime = (response.headers.get('content-type') or 'missing').split(';', 1)[0][:80]
+            return {'path':path, 'mime':mime, 'status':response.status}
+        except Exception as exc:
+            return {'error':'IMG_BODY_UNAVAILABLE: ' + type(exc).__name__}
+
+    async def read(self, source, timeout):
+        task = self.tasks.get(source)
+        if task is None:
+            status = self.statuses.get(source)
+            if status is not None and status >= 400:
+                raise RuntimeError(f'IMG_HTTP_ERROR: status={status}')
+            return None
+        try:
+            result = await asyncio.wait_for(asyncio.shield(task), max(.1, timeout))
+        except asyncio.TimeoutError:
+            raise TimeoutError('IMG_BODY_TIMEOUT') from None
+        if 'error' in result:
+            raise RuntimeError(result['error'])
+        return result
+
+    async def close(self):
+        self.page.remove_listener('response', self.observe)
+        for task in self.tasks.values():
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*self.tasks.values(), return_exceptions=True)
+        self.tasks.clear()
+        shutil.rmtree(self.spool, ignore_errors=True)
+
+
+def store_image(body, destination, mime):
+    """Keep original bytes; only PDF-incompatible encodings get a PNG working copy."""
+    try:
+        with Image.open(io.BytesIO(body)) as image:
+            image_format, pixels = image.format, list(image.size)
+            image.verify()
+        with Image.open(io.BytesIO(body)) as image:
+            image.load()
+            if getattr(image, 'n_frames', 1) != 1:
+                raise ValueError('ANIMATED_IMAGE_NOT_DOCUMENT_PAGE')
+            if image_format in ('JPEG', 'PNG'):
+                pdf_body = body
+            else:
+                out = io.BytesIO()
+                image.convert('RGBA' if 'A' in image.getbands() else 'RGB').save(out, format='PNG')
+                pdf_body = out.getvalue()
+    except Exception as exc:
+        raise ValueError(f'INVALID_IMAGE_DATA: mime={mime!r} bytes={len(body)} decoder={type(exc).__name__}') from None
+    source_path = destination.with_suffix('.source')
+    for path, data in ((source_path, body), (destination, pdf_body)):
+        temp = path.with_name(path.name+'.tmp')
+        try:
+            with temp.open('wb') as f:
+                f.write(data); f.flush(); os.fsync(f.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return {'file':destination.name, 'bytes':len(pdf_body), 'sha256':digest(destination),
+            'pixels':pixels, 'format':image_format, 'mime':mime,
+            'original_file':source_path.name, 'original_bytes':len(body),
+            'original_sha256':hashlib.sha256(body).hexdigest(), 'source':'browser_img_response'}
+
+
+async def capture_page(page, number, cache, timeout, response_index):
+    outer = page.locator(f'#outer_page_{number}')
+    await navigate_viewer(page, number, outer, timeout)
     deadline = time.monotonic() + timeout
-    last, previous, stable = {}, None, 0
+    previous, stable, last, records = None, 0, {}, []
+    doc_id = urlparse(page.url).path.split('/')[2]
     while time.monotonic() < deadline:
-        await check_deleted(page)
-        last = await outer.evaluate(PAGE_STATE_JS)
-        if last.get('reason') == 'blurred':
-            raise ValueError(f'PAGE_BLURRED: {number}')
-        if last.get('ready'):
-            stable = stable + 1 if last['signature'] == previous else 1
-            previous = last['signature']
-            if stable >= 3:
-                await outer.screenshot(path=str(destination), type='png', timeout=timeout*1000, scale='css')
-                after = await outer.evaluate(PAGE_STATE_JS)
-                if after.get('ready') and after.get('signature') == previous:
-                    with Image.open(destination) as image:
-                        pixels = list(image.size)
-                        image.verify()
-                    if abs(pixels[0]-last['width']) > 2 or abs(pixels[1]-last['height']) > 2:
-                        raise ValueError('CAPTURE_DIMENSION_MISMATCH')
-                    return {'bytes':destination.stat().st_size, 'sha256':digest(destination),
-                            'pixels':pixels, 'images':last['images']}
-                destination.unlink(missing_ok=True)
-                stable = 0
-        else:
-            stable = 0
+        last = await outer.evaluate(PAGE_SOURCES_JS)
+        sources = last['sources']
+        stable = stable+1 if sources == previous and not last['pending'] else 0
+        previous = sources
+        if sources and stable >= 2:
+            responses = []
+            for source in sources:
+                received = await response_index.read(source, deadline-time.monotonic())
+                if received is None:
+                    break
+                responses.append(received)
+            if len(responses) == len(sources):
+                after = await outer.evaluate(PAGE_SOURCES_JS)
+                if after != last:
+                    stable = 0
+                    continue
+                for index, received in enumerate(responses, 1):
+                    body = received['path'].read_bytes()
+                    path = cache / f'{number:06d}_{index:03d}.img'
+                    record = store_image(body, path, received['mime'])
+                    record['viewer_page'], record['image_index'] = number, index
+                    records.append(record)
+                    print(f'IMG_RECEIVED doc={doc_id} page={number} image={index}/{len(sources)} '
+                          f'http={received["status"]} mime={received["mime"]!r} '
+                          f'format={record["format"]} bytes={len(body)}', flush=True)
+                return {'images':records}
         await asyncio.sleep(.2)
-    raise TimeoutError(f'PAGE_NOT_READY: {number}: {last.get("reason", "unstable")}')
+    await check_deleted(page)
+    raise TimeoutError(f'IMG_NOT_RECEIVED: page={number} sources={len(last.get("sources", []))}')
+
+
+def valid_record(cache, record):
+    records = record.get('images', [])
+    return bool(records) and all(
+        Path(r.get('file', '')).name == r.get('file') and valid_page(cache / r['file'], r)
+        for r in records)
 
 
 async def save_viewer_pdf(context, item, destination: Path, work: Path,
                           output_name: str | None = None, *, timeout: float = 30):
-    """Capture one document; keep its tab until all page pixels are on disk."""
     document_id = str(item['document_id'])
     if not document_id.isdecimal():
         raise ValueError('INVALID_DOCUMENT_ID')
-    cache = work / 'viewer-pages' / document_id
+    cache = work / 'viewer-pages-img-v5' / document_id
     cache.mkdir(parents=True, exist_ok=True)
     checkpoint = cache / 'pages.json'
     page = await context.new_page()
-    result = {'document_id':document_id, 'status':'viewer_started', 'source':'viewer',
+    response_index = ImageResponseIndex(page, cache / '_responses')
+    result = {'document_id':document_id, 'status':'viewer_started', 'source':'browser_img_response',
               'local_file_name':output_name, 'captured_pages':0, 'expected_pages':0,
               'pdf_signature_valid':False, 'download_saved_on_pc':False, 'steps':[]}
     try:
-        # Only changes this worker's new tab, not the user's existing tabs.
-        await page.set_viewport_size({'width':1440, 'height':1800})
         try:
             await page.goto(item['original_url'], wait_until='domcontentloaded', timeout=30000)
         except Exception:
-            # A slow ad/navigation may time out while the document is already present.
-            await check_deleted(page)
             if not await page.locator(PAGE_SELECTOR).count():
                 raise
         await check_deleted(page)
-        parsed = urlparse(page.url)
-        if not re.match(r'^/(?:document|read)/' + re.escape(document_id) + r'(?:/|$)', parsed.path):
+        if not re.match(r'^/(?:document|read)/' + re.escape(document_id) + r'(?:/|$)', urlparse(page.url).path):
             raise ValueError('UNEXPECTED_DOCUMENT_REDIRECT')
         meta = await read_metadata(page, document_id, timeout)
         if output_name is None:
             try:
                 output_name = output_filename(item)
             except ValueError:
-                # One original queue row has no slug. Use only a same-document
-                # canonical URL observed on its loaded page, never guess a title.
                 output_name = output_filename({**item, 'original_url':meta['canonical']})
         if (Path(output_name).name != output_name or not output_name.startswith(document_id+'_')
                 or '/' in output_name or '\\' in output_name):
@@ -264,9 +370,8 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
         result['local_file_name'] = output_name
         total = meta['expected']
         result['expected_pages'] = total
-        print(f'VIEWER_OPEN doc={document_id} total={total}', flush=True)
-        identity = {'schema':SCHEMA, 'document_id':document_id, 'expected':total,
-                    'title':meta['title'], 'dimensions':meta['dimensions'], 'viewport':[1440,1800]}
+        print(f'VIEWER_OPEN doc={document_id} total={total} mode=img_response_only', flush=True)
+        identity = {'schema':SCHEMA, 'document_id':document_id, 'expected':total, 'title':meta['title']}
         state = {'identity':identity, 'pages':{}}
         if checkpoint.exists():
             try:
@@ -278,46 +383,68 @@ async def save_viewer_pdf(context, item, destination: Path, work: Path,
         atomic_json(checkpoint, state)
         paths = []
         for number in range(1, total+1):
-            await check_deleted(page)
             result['current_page'] = number
-            path = cache / f'{number:06d}.png'
             record = state['pages'].get(str(number), {})
-            if valid_page(path, record):
+            if valid_record(cache, record):
                 print(f'PAGE_REUSED doc={document_id} page={number}/{total}', flush=True)
             else:
-                temp = path.with_name(path.name+'.tmp')
-                try:
-                    record = await capture_page(page, number, temp, timeout)
-                    os.replace(temp, path)
-                finally:
-                    temp.unlink(missing_ok=True)
+                record = await capture_page(page, number, cache, timeout, response_index)
                 state['pages'][str(number)] = record
                 atomic_json(checkpoint, state)
-                print(f'PAGE_SAVED doc={document_id} page={number}/{total} bytes={record["bytes"]}', flush=True)
-            paths.append(path)
+                print(f'PAGE_SAVED doc={document_id} page={number}/{total} images={len(record["images"])}', flush=True)
+            paths.extend(cache / r['file'] for r in record['images'])
             result['captured_pages'] = number
-        await check_deleted(page)
         if (await page.evaluate(METADATA_JS))['expected'] != total:
             raise ValueError('PAGE_COUNT_CHANGED')
-        # All pixels are durable now; PDF assembly does not require the tab.
+        # Each received image becomes one PDF page. Multiple source images are
+        # retained in DOM order, never discarded or scored by display size.
+        result['expected_pdf_pages'] = len(paths)
+        if len(paths) != total:
+            print(f'PDF_IMAGE_COUNT doc={document_id} viewer_pages={total} images={len(paths)} '
+                  'layout=one_pdf_page_per_image', flush=True)
         await page.close()
-        print(f'PDF_BUILD doc={document_id} pages={total}', flush=True)
-        # Synchronous assembly intentionally keeps the worker occupied and ensures
-        # Ctrl+C cannot leave an untracked background thread publishing a PDF.
-        size = build_pdf(paths, target, total)
-        result.update(status='pdf_saved_on_pc', file_size_bytes=size, pdf_pages=total,
+        print(f'PDF_BUILD doc={document_id} pages={len(paths)}', flush=True)
+        size = build_pdf(paths, target, len(paths))
+        result.update(status='pdf_saved_on_pc', file_size_bytes=size, pdf_pages=len(paths),
                       pdf_signature_valid=True, download_saved_on_pc=True,
-                      steps=['viewer_pages_saved', 'pdf_page_count_verified', 'local_pdf_published'])
-        state['pdf'] = {'name':output_name, 'pages':total, 'bytes':size}
+                      steps=['img_responses_saved', 'pdf_page_count_verified', 'local_pdf_published'])
+        state['pdf'] = {'name':output_name, 'pages':len(paths), 'bytes':size}
         atomic_json(checkpoint, state)
-        print(f'PDF_SAVED doc={document_id} pages={total} bytes={size} file={output_name}', flush=True)
-    except DocumentDeleted:
-        result.update(status='document_deleted', final_url=page.url, steps=['deletion_notice_confirmed'])
-        print(f'SKIP_DELETED doc={document_id} | 삭제된 문서 - 다음 문서로 이동', flush=True)
+        print(f'PDF_SAVED doc={document_id} pages={len(paths)} bytes={size} file={output_name}', flush=True)
+    except DocumentDeletedError as exc:
+        result.update(status='document_deleted', error=str(exc), steps=['deletion_notice_confirmed'])
+        print(f'DOCUMENT_DELETED doc={document_id}', flush=True)
     except Exception as exc:
         result.update(status='viewer_failed', error=f'{type(exc).__name__}: {exc}'[:500])
         print(f'VIEWER_FAILED doc={document_id} page={result.get("current_page",0)} error={result["error"]}', flush=True)
     finally:
+        await response_index.close()
         if not page.is_closed():
-            await page.close()
+            try:
+                await page.close()
+            except Exception as exc:
+                print(f'VIEWER_TAB_CLOSE doc={document_id} error={type(exc).__name__}', flush=True)
     return result
+
+
+def run_interruptible(main):
+    """On Ctrl+C cancel once and await worker/tab cleanup before loop shutdown."""
+    async def runner():
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(main())
+        stopping = False
+        def stop(*_):
+            nonlocal stopping
+            if not stopping:
+                stopping = True
+                loop.call_soon_threadsafe(task.cancel)
+        old = signal.signal(signal.SIGINT, stop)
+        try:
+            await task
+        except asyncio.CancelledError:
+            if not stopping:
+                raise
+            print('STOPPED: 사용자 중지. 완료 PDF와 페이지 캐시는 유지됩니다.', flush=True)
+        finally:
+            signal.signal(signal.SIGINT, old)
+    asyncio.run(runner())

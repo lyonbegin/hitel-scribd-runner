@@ -21,8 +21,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install runtime dependencies
-        run: python -m pip install playwright==1.56.0 img2pdf==0.6.3 pypdf==6.21.4
-      - name: Test real Chrome rendering, PDF, resume and original filename format
+        run: python -m pip install playwright==1.56.0 img2pdf==0.6.3 pypdf==6.21.4 Pillow==13.0.0
+      - name: Test real Chrome IMG responses, byte formats, PDF order, resume and Ctrl+C
         shell: pwsh
         run: |
           $ErrorActionPreference='Stop'
@@ -58,7 +58,7 @@ jobs:
               assert len(rows)==len({r['document_id'] for r in rows})==7210
               (out/'download_queue.csv').write_bytes(data)
               # Preserve the exact Chrome launch behavior in the user-specified artifact.
-              (out/'1_Chrome_Start.ps1').write_bytes(z.read('1_Chrome_Start.ps1'))
+              (out/'1_Chrome_Start.ps1').write_bytes(pathlib.Path('ops/1_Chrome_Start.ps1').read_bytes())
           ps=pathlib.Path('ops/HITEL-Scribd-Start.ps1').read_text(encoding='utf-8-sig')
           engine=ps.split("$source = @'\n",1)[1].split("\n'@",1)[0]
           compile(engine,'engine.py','exec')
@@ -69,7 +69,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: HITEL-Scribd-PC-Viewer-PDF
+          name: HITEL-Scribd-Original-IMG-V5
           path: HITEL-Scribd-PC/
           if-no-files-found: error
           retention-days: 90

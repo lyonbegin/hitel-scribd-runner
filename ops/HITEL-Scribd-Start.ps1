@@ -1,4 +1,4 @@
-# HITEL: run interactively on the Windows PC. No credentials are collected.
+﻿# HITEL: run interactively on the Windows PC. No credentials are collected.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $env:PYTHONUTF8 = '1'
@@ -79,9 +79,9 @@ try {
         & $py @pyArgs -m venv $venv
         if ($LASTEXITCODE -ne 0) { throw 'Python 환경 생성 실패' }
     }
-    & $venvPy -c "import importlib.util,sys; sys.exit(0 if all(importlib.util.find_spec(n) for n in ('playwright','img2pdf','pypdf')) else 1)"
+    & $venvPy -c "import importlib.util,sys; from PIL import features; sys.exit(0 if all(importlib.util.find_spec(n) for n in ('playwright','img2pdf','pypdf')) and features.check('avif') else 1)"
     if ($LASTEXITCODE -ne 0) {
-        & $venvPy -m pip install --disable-pip-version-check playwright==1.56.0 img2pdf==0.6.3 pypdf==6.21.4
+        & $venvPy -m pip install --disable-pip-version-check playwright==1.56.0 img2pdf==0.6.3 pypdf==6.21.4 Pillow==13.0.0
         if ($LASTEXITCODE -ne 0) { throw 'PDF 실행 환경 설치 실패' }
     }
     $helper = $null
@@ -174,7 +174,7 @@ import asyncio,csv,json,re,sys,os,time
 from pathlib import Path
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright
-from scribd_viewer_pdf import save_viewer_pdf
+from scribd_viewer_pdf import save_viewer_pdf, run_interruptible
 
 queue, dest, work = map(Path, sys.argv[1:4])
 cdp = sys.argv[4]
@@ -232,14 +232,33 @@ async def run_worker_pool(pending, worker, limit=3):
     async def slot():
         for index,row in items:
             await worker(row,index)
-    await asyncio.gather(*(slot() for _ in range(min(limit,len(pending)))))
+    tasks=[asyncio.create_task(slot()) for _ in range(min(limit,len(pending)))]
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            if not task.done():task.cancel()
+        await asyncio.gather(*tasks,return_exceptions=True)
+
+def confirmed_deleted_ids():
+    latest={}
+    if log.exists():
+        with log.open(encoding="utf-8",errors="replace") as f:
+            for line in f:
+                try:
+                    r=json.loads(line)
+                    latest[str(r["document_id"])]=r
+                except (ValueError,KeyError,TypeError):continue
+    return {d for d,r in latest.items() if r.get("status")=="document_deleted" and r.get("error")=="DOCUMENT_DELETED: visible deletion notice"}
 
 async def main():
     rows=load()
     print(f"기존 PDF 검사 폴더: {dest}",flush=True)
     existing=existing_pdf_ids(dest,{r["document_id"] for r in rows})
-    pending=[r for r in rows if r["document_id"] not in existing]
-    skipped=len(rows)-len(pending)
+    deleted=(confirmed_deleted_ids() & {r["document_id"] for r in rows})-existing
+    pending=[r for r in rows if r["document_id"] not in existing and r["document_id"] not in deleted]
+    skipped=len(existing)
+    print(f"확인된 삭제 문서 제외 {len(deleted)}건 (일반 실패는 재시도 대상)",flush=True)
     print(f"전체 {len(rows)}건 / 기존 정상 PDF 제외 {skipped}건 / 남은 {len(pending)}건 / 탭 Worker 최대 3개 / 페이지 수집 후 자체 PDF 저장",flush=True)
     print("기존 파일은 그대로 유지합니다.",flush=True)
     print("Ctrl+C로 중지 후 재실행하면 저장된 페이지부터 이어갑니다.",flush=True)
@@ -248,9 +267,9 @@ async def main():
         browser=await p.chromium.connect_over_cdp(cdp,timeout=15000)
         if not browser.contexts:raise RuntimeError("Chrome 로그인 창을 확인하십시오.")
         ctx=browser.contexts[0]
-        ok=0;fail=0;deleted=0
+        ok=0;fail=0
         async def worker(r,index):
-            nonlocal ok,fail,deleted
+            nonlocal ok,fail
             started=time.monotonic()
             print(f"시작 {index}/{len(pending)} | 문서 {r['document_id']}",flush=True)
             try:
@@ -260,16 +279,16 @@ async def main():
             saved=(detail.get("status")=="pdf_saved_on_pc"
                    and detail.get("pdf_signature_valid") is True
                    and detail.get("expected_pages",0)>0
-                   and detail.get("pdf_pages")==detail.get("expected_pages"))
-            if detail.get("status")=="document_deleted":deleted+=1
-            elif saved:ok+=1
+                   and detail.get("captured_pages")==detail.get("expected_pages")
+                   and detail.get("pdf_pages")==detail.get("expected_pdf_pages",detail.get("expected_pages")))
+            if saved:ok+=1
             else:fail+=1
-            emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"skipped_deleted_count":deleted,"duration_seconds":round(time.monotonic()-started,2)})
-            print(f"진행 {ok+fail+deleted}/{len(pending)} | 저장 {ok} | 삭제 제외 {deleted} | 미완료 {fail}",flush=True)
+            emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"duration_seconds":round(time.monotonic()-started,2)})
+            print(f"진행 {ok+fail}/{len(pending)} | 저장 {ok} | 미완료 {fail}",flush=True)
         await run_worker_pool(pending,worker,limit=3)
-        print(f"이번 실행 완료: 저장 {ok}건, 삭제 제외 {deleted}건, 미완료 {fail}건.",flush=True)
+        print(f"이번 실행 완료: 저장 {ok}건, 미완료 {fail}건.",flush=True)
 if __name__=="__main__":
-    asyncio.run(main())
+    run_interruptible(main)
 '@
     [IO.File]::WriteAllText($engine,$source,(New-Object System.Text.UTF8Encoding($false)))
     Write-Host '[4/4] 화면 PDF 저장 실행' -ForegroundColor Green
