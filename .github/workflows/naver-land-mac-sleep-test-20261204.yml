@@ -1,0 +1,22 @@
+name: HITEL Mac sleep connectivity test
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-sleep-test-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check sleep assertions and CDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '[MAC_RUNNER_RESPONDED]'
+          pmset -g assertions | grep -E 'PreventUserIdleSystemSleep|PreventSystemSleep|PreventUserIdleDisplaySleep' || true
+          "$HOME/HITEL-NaverLand-mac/run_local.sh" probe --limit 1 --seconds 20
