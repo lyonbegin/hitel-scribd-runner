@@ -1,0 +1,66 @@
+name: Naver Land Mac offline AJAX host audit
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-ajax-host-audit-once-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Inspect existing saved response metadata without network requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re
+          from pathlib import Path
+          from collections import Counter
+          from urllib.parse import urlsplit
+          root=Path.home()/'HITEL-NaverLand'
+          journal=root/'ajax.jsonl'
+          out=root/'research-corpus-20261204'/'ajax-host-audit.json'
+          def kind(obj):
+              for z in (obj,obj.get('body'),obj.get('json'),obj.get('data'),obj.get('response')):
+                  if isinstance(z,dict):
+                      if isinstance(z.get('articleList'),list):return 'list'
+                      if isinstance(z.get('articleDetail'),dict):return 'detail'
+              return 'other'
+          counts=Counter(); keys=Counter(); missing=Counter(); methods=Counter()
+          def inspect(obj,source):
+              if not isinstance(obj,dict): return
+              keys.update(obj.keys())
+              k=kind(obj)
+              u=None
+              for d in (obj,obj.get('request'),obj.get('response'),obj.get('meta')):
+                  if isinstance(d,dict):
+                      for name in ('url','request_url','requestUrl','response_url','responseUrl','source_url'):
+                          v=d.get(name)
+                          if isinstance(v,str) and v.startswith(('http://','https://')):
+                              u=urlsplit(v);break
+                      if u:break
+              if not u:
+                  missing[(source,k)]+=1;return
+              path=re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path)
+              status=obj.get('status',obj.get('status_code','unknown'))
+              resource=obj.get('resource_type',obj.get('resourceType','unknown'))
+              counts[(source,k,u.hostname,path,str(status),str(resource))]+=1
+              methods[str(obj.get('method','unknown'))]+=1
+          if journal.exists():
+              for line in journal.open(encoding='utf-8-sig'):
+                  try:inspect(json.loads(line),'ajax.jsonl')
+                  except (ValueError,TypeError):pass
+          for f in sorted((root/'list-survey-20261204').glob('*.json')):
+              try:inspect(json.loads(f.read_text(encoding='utf-8-sig')),'list-survey')
+              except (OSError,ValueError,TypeError):pass
+          summary={'network_requests':0,'journal_exists':journal.exists(),'records_with_url':sum(counts.values()),'envelope_fields':dict(keys),'methods':dict(methods),'missing_url':[{'source':s,'kind':k,'count':v} for (s,k),v in sorted(missing.items())],'endpoint_counts':[{'source':s,'kind':k,'host':h,'path':p,'status':st,'resource_type':r,'count':v} for (s,k,h,p,st,r),v in sorted(counts.items())]}
+          out.parent.mkdir(parents=True,exist_ok=True)
+          out.write_text(json.dumps(summary,ensure_ascii=False,indent=2),encoding='utf-8')
+          print('AJAX_HOST_AUDIT '+json.dumps(summary,ensure_ascii=False),flush=True)
+          print('AUDIT_SAVED '+str(out),flush=True)
+          PY
