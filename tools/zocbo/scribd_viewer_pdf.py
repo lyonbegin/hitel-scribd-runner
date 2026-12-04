@@ -375,6 +375,7 @@ class EventEngine:
     async def save(self,item,destination,timeout=30):
         doc=str(item['document_id']);cache=self.work/'viewer-pages-img-v5'/doc;cache.mkdir(parents=True,exist_ok=True)
         checkpoint=cache/'pages.json'
+        state=None
         result={'document_id':doc,'source':'event_images_v8','status':'viewer_started','captured_pages':0,
                 'expected_pages':0,'pdf_signature_valid':False,'download_saved_on_pc':False,
                 'run_id':self.log.run_id,'pid':os.getpid(),'engine_version':VERSION}
@@ -448,8 +449,10 @@ class EventEngine:
         except TabSafetyError:raise
         except DocumentDeletedError as exc:result.update(status='document_deleted',error=str(exc))
         except asyncio.CancelledError:
+            if state is not None:atomic_json(checkpoint,state,durable=False)
             self.log.emit('DOCUMENT_CANCELLED',doc,page=result.get('current_page'));raise
         except Exception as exc:
+            if state is not None:atomic_json(checkpoint,state,durable=False)
             # Do not log signed resource URLs/cookies from HTTP exceptions.
             message=str(exc)[:350] if not isinstance(exc,httpx.HTTPError) else type(exc).__name__
             result.update(status='viewer_failed',error=type(exc).__name__+': '+message)
