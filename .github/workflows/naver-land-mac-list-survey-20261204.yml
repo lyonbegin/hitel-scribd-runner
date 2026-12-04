@@ -86,17 +86,7 @@ jobs:
               def options(label):
                   out(label,page.locator('select').evaluate_all("""es=>es.map(e=>({options:[...e.options].map(o=>({text:o.text.trim(),value:o.value})),selected:e.value}))"""))
               options('REGION_OPTIONS_INITIAL')
-              district=page.locator('a._dvsnItm:visible').filter(has_text=re.compile(r'^강서구
-              candidates=[x for x in before['scroll'] if x['rows']>0]
-              if len(candidates)==1:
-                  page.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
-                  page.wait_for_timeout(3000)
-                  ui('UI_AFTER_ONE_SCROLL')
-              else: out('SCROLL_NOT_TESTED',{'candidates':len(candidates)})
-              check()
-              out('OBSERVATION_END',{'json_responses':len(events),'list_responses':sum('id_count' in e for e in events),'denials':len(blocked)})
-          PY
-))
+              district=page.locator('a._dvsnItm:visible').filter(has_text=re.compile(r'^강서구$'))
               if district.count()==1:
                   district.click(timeout=5000)
                   page.wait_for_timeout(2000)
