@@ -21,7 +21,7 @@ jobs:
           import json,re
           from urllib.parse import urlsplit,parse_qsl
           from playwright.sync_api import sync_playwright
-          hosts={'new.land.naver.com','fin.land.naver.com'}
+          hosts={'land.naver.com','new.land.naver.com','fin.land.naver.com'}
           blocked=[]
           events=[]
           def out(tag,value):
@@ -78,8 +78,10 @@ jobs:
                   out(label,v)
                   return v
               ui('UI_BEFORE')
-              page.reload(wait_until='domcontentloaded',timeout=30000)
-              page.wait_for_timeout(3000)
+              nav=page.goto('https://land.naver.com/',wait_until='domcontentloaded',timeout=30000)
+              out('NAVIGATION',{'status':nav.status if nav else None,'host':urlsplit(page.url).hostname,'path':urlsplit(page.url).path})
+              if not nav or nav.status>=400: raise SystemExit('NAVIGATION_FAILED')
+              page.wait_for_timeout(5000)
               before=ui('UI_AFTER_RELOAD')
               candidates=[x for x in before['scroll'] if x['rows']>0]
               if len(candidates)==1:
