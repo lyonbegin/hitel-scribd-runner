@@ -203,7 +203,6 @@ async def visible(loc):
 def emit(obj):
     with log.open("a",encoding="utf-8") as f:
         f.write(json.dumps(obj,ensure_ascii=False)+"\n");f.flush()
-    print(json.dumps(obj,ensure_ascii=False),flush=True)
 def load():
     with queue.open(encoding="utf-8-sig",newline="") as f:rows=list(csv.DictReader(f))
     seen=set()
@@ -314,7 +313,6 @@ async def main():
                 async def worker(r,index):
                     nonlocal ok,fail,deleted_now
                     started=time.monotonic()
-                    print(f"시작 {index}/{len(pending)} | 문서 {r['document_id']}",flush=True)
                     detail=await engine.save(r,dest)
                     saved=(detail.get("status")=="pdf_saved_on_pc"
                            and detail.get("pdf_signature_valid") is True
@@ -325,7 +323,6 @@ async def main():
                     elif saved:ok+=1
                     else:fail+=1
                     emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"skipped_deleted_count":deleted_now,"duration_seconds":round(time.monotonic()-started,2)})
-                    print(f"전체 문서 {document_progress(ok+fail+deleted_now,len(pending))} | 저장 {ok} | 삭제 제외 {deleted_now} | 미완료 {fail}",flush=True)
                 # Two extra document tasks wait behind the three work tabs. As
                 # soon as one tab finishes image capture, the next document
                 # enters it while the previous document builds its PDF.

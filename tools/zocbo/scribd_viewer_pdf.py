@@ -9,7 +9,7 @@ from urllib.parse import urlparse, unquote
 import httpx
 from PIL import Image
 
-VERSION = '8.1'
+VERSION = '8.2'
 SCHEMA = 5
 PAGE_SELECTOR = '.outer_page[id^="outer_page_"]'
 
@@ -174,19 +174,74 @@ PAGE_EVENT_JS = """({number, timeoutMs}) => new Promise((resolve,reject) => {
 class TabSafetyError(RuntimeError):
     pass
 
+class TerminalDashboard:
+    def __init__(self,slots=3):
+        self.slots=slots;self.targets=[];self.rows={};self.rendered=False
+        self.last_render=0
+        self.enabled=sys.stdout.isatty()
+        if self.enabled and os.name=='nt':
+            try:
+                import ctypes
+                handle=ctypes.windll.kernel32.GetStdHandle(-11);mode=ctypes.c_uint()
+                if ctypes.windll.kernel32.GetConsoleMode(handle,ctypes.byref(mode)):
+                    ctypes.windll.kernel32.SetConsoleMode(handle,mode.value|4)
+            except Exception:pass
+    def update(self,stage,document_id,data):
+        if not self.enabled:return
+        if stage=='TAB_ASSIGNED':
+            target=data.get('target_id','')
+            if target not in self.targets and len(self.targets)<self.slots:self.targets.append(target)
+            self.rows[target]={'document_id':document_id,'name':document_id,'page':0,'total':0,'status':'열기'}
+        row=next((r for r in self.rows.values() if r['document_id']==document_id),None)
+        if row:
+            if stage=='DOCUMENT_NAME':row.update(name=data.get('file') or document_id,status='준비')
+            elif stage=='VIEWER_READY':row.update(total=int(data.get('total',0)),status='수신')
+            elif stage=='PAGE_SAVED':row.update(page=int(data.get('page',0)),total=int(data.get('total',0)),status='수신')
+            elif stage=='IMAGE_RETRY':row['status']='재시도'
+            elif stage=='IMAGE_FAILED':row['status']='이미지 실패'
+            elif stage=='PDF_BUILD':row['status']='PDF 생성'
+            elif stage=='PDF_SAVED':row.update(page=row['total'],status='완료')
+            elif stage=='DOCUMENT_END':
+                statuses={'pdf_saved_on_pc':'완료','document_deleted':'삭제 문서','viewer_failed':'실패'}
+                row['status']=statuses.get(data.get('status'),data.get('status') or '종료')
+        urgent=stage in ('TAB_BUDGET','TAB_ASSIGNED','DOCUMENT_NAME','VIEWER_READY','IMAGE_RETRY',
+                         'IMAGE_FAILED','PDF_SAVED','DOCUMENT_END','TAB_RESET_FAILED')
+        if urgent or (stage=='PAGE_SAVED' and time.monotonic()-self.last_render>=.5):
+            self.render()
+    def render(self):
+        lines=['현재 작업 중인 문서']
+        for index in range(self.slots):
+            row=self.rows.get(self.targets[index]) if index<len(self.targets) else None
+            if not row:
+                lines.append(f'{index+1} [--------------------] 대기 중')
+                continue
+            page=row['page'];total=row['total'];fraction=min(1,page/total) if total else 0
+            filled=int(fraction*20);bar='#'*filled+'-'*(20-filled)
+            lines.append(f"{index+1} [{bar}] {fraction:6.1%} {page:>4}/{total:<4} | {row['name']} | {row['status']}")
+        width=120
+        try:width=os.get_terminal_size().columns
+        except OSError:pass
+        if self.rendered:sys.stdout.write(f'\x1b[{len(lines)}A')
+        for line in lines:sys.stdout.write('\r\x1b[2K'+line[:max(20,width-1)]+'\n')
+        sys.stdout.flush();self.rendered=True;self.last_render=time.monotonic()
+
 class StageLog:
     def __init__(self, work):
         self.path=Path(work)/'viewer-events.jsonl'
         self.path.parent.mkdir(parents=True,exist_ok=True)
         self.run_id=uuid.uuid4().hex[:12]
         self.source_sha=digest(Path(__file__))
+        self.dashboard=TerminalDashboard(3)
     def emit(self, stage, document_id='', **data):
+        self.dashboard.update(stage,document_id,data)
+        logged={'DOCUMENT_START','DOCUMENT_END','DOCUMENT_CANCELLED','IMAGE_RETRY','IMAGE_FAILED',
+                'TAB_RESET_FAILED','POPUP_CLOSE_FAILED','TAB_STATE_CHANGED'}
+        if stage not in logged:return
         record={'utc':datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
                 'pid':os.getpid(),'run_id':self.run_id,'version':VERSION,
                 'source_sha256':self.source_sha,'stage':stage,'document_id':document_id,**data}
         with self.path.open('a',encoding='utf-8') as f:
             f.write(json.dumps(record,ensure_ascii=False)+'\n');f.flush()
-        print(json.dumps(record,ensure_ascii=False),flush=True)
 
 class SingleInstance:
     """OS-owned advisory lock; survives stale files but releases on process exit."""
@@ -394,6 +449,7 @@ class EventEngine:
                     try:name=output_filename(item)
                     except ValueError:name=output_filename({**item,'original_url':meta['canonical']})
                     target=Path(destination)/name;result['local_file_name']=name
+                    self.log.emit('DOCUMENT_NAME',doc,file=name)
                     if target.exists():raise FileExistsError('OUTPUT_EXISTS')
                     identity={'schema':SCHEMA,'document_id':doc,'expected':total,'title':meta['title']}
                     state={'identity':identity,'pages':{}}

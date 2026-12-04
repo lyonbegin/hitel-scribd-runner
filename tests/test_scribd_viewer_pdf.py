@@ -45,6 +45,27 @@ class LocalTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'ALREADY_RUNNING'):
                     with v.SingleInstance(d):pass
             with v.SingleInstance(d):pass
+    def test_terminal_dashboard_reuses_rows_and_detail_log_is_sparse(self):
+        with tempfile.TemporaryDirectory() as d:
+            log=v.StageLog(d);log.dashboard.enabled=False
+            log.emit('DOCUMENT_START','100')
+            log.emit('IMAGE_REQUEST','100',page=1,image=1)
+            log.emit('IMAGE_RECEIVED','100',page=1,image=1,bytes=10)
+            log.emit('PAGE_SAVED','100',page=1,total=20)
+            log.emit('DOCUMENT_END','100',status='pdf_saved_on_pc')
+            stages=[json.loads(line)['stage'] for line in log.path.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(stages,['DOCUMENT_START','DOCUMENT_END'])
+        output=io.StringIO()
+        with contextlib.redirect_stdout(output):
+            dashboard=v.TerminalDashboard(3);dashboard.enabled=True
+            dashboard.update('TAB_BUDGET','',{})
+            dashboard.update('TAB_ASSIGNED','100',{'target_id':'tab-a'})
+            dashboard.update('VIEWER_READY','100',{'total':20})
+            dashboard.update('PAGE_SAVED','100',{'page':10,'total':20})
+            dashboard.last_render=0;dashboard.update('PAGE_SAVED','100',{'page':11,'total':20})
+            dashboard.update('TAB_ASSIGNED','200',{'target_id':'tab-a'})
+        self.assertIn('\x1b[4A',output.getvalue())
+        self.assertIn('200',output.getvalue())
     def test_pdf_verification_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);paths=[]
