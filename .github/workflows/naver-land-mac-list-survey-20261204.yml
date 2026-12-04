@@ -92,7 +92,7 @@ jobs:
                   page.wait_for_timeout(500)
                   out('TRADE_INPUT_STATES',page.evaluate("""() => [...document.querySelectorAll('label.checkbox_label')].filter(e=>e.getClientRects().length&&/^(전체|매매|전세|월세|단기임대)$/.test(e.innerText.trim())).map(e=>{let x=e.control||e.querySelector('input')||e.parentElement.querySelector('input');return {name:e.innerText.trim(),checked:x?.checked??null,disabled:x?.disabled??null,cls:e.className,indicator:e.parentElement.className}})"""))
                   trade.click(timeout=5000)
-              area=page.locator('button.filter_btn_region:visible')
+              area=page.locator('a.filter_btn_region:visible')
               if area.count()==1:
                   area.click(timeout=5000)
                   page.wait_for_timeout(1000)
