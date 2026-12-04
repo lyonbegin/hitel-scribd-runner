@@ -65,16 +65,16 @@ jobs:
                           item={'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path),'status':200}
                           if isinstance(obj.get('articleList'),list):
                               item.update(kind='list',rows=len(obj['articleList']),isMoreData=obj.get('isMoreData'))
-                            q=parse_qs(u.query)
-                            item['filters']={k:q[k][0] for k in ('cortarNo','realEstateType','priceType','page','tradeType') if k in q}
-                            allowed={'articleNo','articleName','realEstateTypeName','realEstateTypeCode','tradeTypeName','tradeTypeCode','dealOrWarrantPrc','rentPrc','area1','area2','floorInfo','direction','articleConfirmYmd','buildingName'}
-                            structured.append({'kind':'list','metadata':item,'articleList':[{k:v for k,v in row.items() if k in allowed} for row in obj['articleList'] if isinstance(row,dict)]})
+                              q=parse_qs(u.query)
+                              item['filters']={k:q[k][0] for k in ('cortarNo','realEstateType','priceType','page','tradeType') if k in q}
+                              allowed={'articleNo','articleName','realEstateTypeName','realEstateTypeCode','tradeTypeName','tradeTypeCode','dealOrWarrantPrc','rentPrc','area1','area2','floorInfo','direction','articleConfirmYmd','buildingName'}
+                              structured.append({'kind':'list','metadata':item,'articleList':[{k:v for k,v in row.items() if k in allowed} for row in obj['articleList'] if isinstance(row,dict)]})
                           elif isinstance(obj.get('articleDetail'),dict):
                               item.update(kind='detail',field_count=len(obj['articleDetail']))
-                            d=obj['articleDetail']
-                            item['articleNo']=str(d.get('articleNo',''))
-                            allowed={'articleNo','articleName','realestateTypeName','realestateTypeCode','tradeTypeName','tradeTypeCode','floorLayerName','roomCount','bathroomCount','duplexYN','parkingCount','parkingPossibleYN','aptName','aptHouseholdCount','aptUseApproveYmd','aptConstructionCompanyName','aptParkingCount','moveInPossibleYmd','moveInTypeName','monthlyManagementCost','principalUse','lawUsage','buildingName'}
-                            structured.append({'kind':'detail','metadata':item,'articleDetail':{k:v for k,v in d.items() if k in allowed}})
+                              d=obj['articleDetail']
+                              item['articleNo']=str(d.get('articleNo',''))
+                              allowed={'articleNo','articleName','realestateTypeName','realestateTypeCode','tradeTypeName','tradeTypeCode','floorLayerName','roomCount','bathroomCount','duplexYN','parkingCount','parkingPossibleYN','aptName','aptHouseholdCount','aptUseApproveYmd','aptConstructionCompanyName','aptParkingCount','moveInPossibleYmd','moveInTypeName','monthlyManagementCost','principalUse','lawUsage','buildingName'}
+                              structured.append({'kind':'detail','metadata':item,'articleDetail':{k:v for k,v in d.items() if k in allowed}})
                           else:return
                           meta.append(item);emit('PUBLIC_UI_JSON',item)
                       except Exception:pass
