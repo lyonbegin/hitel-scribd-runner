@@ -77,50 +77,24 @@ jobs:
                   }""")
                   out(label,v)
                   return v
-              ui('UI_BEFORE')
-              nav=page.goto('https://land.naver.com/',wait_until='domcontentloaded',timeout=30000)
-              out('NAVIGATION',{'status':nav.status if nav else None,'host':urlsplit(page.url).hostname,'path':urlsplit(page.url).path})
-              if not nav or nav.status>=400: raise SystemExit('NAVIGATION_FAILED')
-              page.wait_for_timeout(5000)
-              before=ui('UI_AFTER_RELOAD')
-              def options(label):
-                  out(label,page.locator('select').evaluate_all("""es=>es.map(e=>({options:[...e.options].map(o=>({text:o.text.trim(),value:o.value})),selected:e.value}))"""))
-              options('REGION_OPTIONS_INITIAL')
-              district=page.locator('a._dvsnItm:visible').filter(has_text=re.compile(r'^강서구$'))
-              if district.count()==1:
-                  district.click(timeout=5000)
-                  page.wait_for_timeout(2000)
-                  ui('UI_DISTRICT')
-                  options('REGION_OPTIONS_DISTRICT')
-                  dong=page.locator('a._secItm:visible').filter(has_text=re.compile(r'^등촌동\s*\('))
-                  if dong.count()==1 and dong.is_visible():
-                      dong.click(timeout=5000)
-                      page.wait_for_timeout(2000)
-                      ui('UI_DONG')
-                      options('REGION_OPTIONS_DONG')
-                      go=page.get_by_role('link',name='확인 매물 보기',exact=True)
-                      if go.count()==1 and go.is_visible():
-                          href=go.get_attribute('href') or ''
-                          out('LIST_LINK',{'host':urlsplit(href).hostname,'path':urlsplit(href).path,'target':go.get_attribute('target')})
-                          old=list(page.context.pages)
-                          go.click(timeout=10000)
-                          page.wait_for_timeout(5000)
-                          new=[q for q in page.context.pages if q not in old and urlsplit(q.url).hostname in hosts]
-                          if len(new)==1:
-                              page=new[0]
-                              page.wait_for_load_state('domcontentloaded',timeout=20000)
-                              page.wait_for_timeout(2000)
-                          out('LIST_NAV',{'host':urlsplit(page.url).hostname,'path':urlsplit(page.url).path})
-                          before=ui('UI_LIST')
-                      else:out('LIST_LINK_UNAVAILABLE',{'count':go.count()})
-                  else:out('DONG_UNAVAILABLE',{'count':dong.count()})
-              else:out('DISTRICT_UNAVAILABLE',{'count':district.count()})
-              candidates=[x for x in before['scroll'] if x['rows']>0]
-              if len(candidates)==1:
-                  page.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
-                  page.wait_for_timeout(3000)
-                  ui('UI_AFTER_ONE_SCROLL')
-              else: out('SCROLL_NOT_TESTED',{'candidates':len(candidates)})
+              def controls(label):
+                  ui(label)
+                  out('ALL_RELEVANT_CONTROLS',page.evaluate("""() => [...document.querySelectorAll('button,a,[role=button],label,input')].filter(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden').map(e=>({tag:e.tagName,cls:typeof e.className==='string'?e.className.slice(0,120):'',text:(e.getAttribute('aria-label')||e.innerText||e.getAttribute('title')||'').trim().replace(/\\s+/g,' ').slice(0,80),pressed:e.getAttribute('aria-pressed'),checked:e.getAttribute('aria-checked'),title:e.getAttribute('title')})).filter(x=>x.text&&(/filter|lnb|list|article|marker|map|region/.test(x.cls)||/거래|매매|전세|월세|전체|목록|지역|매물/.test(x.text))).slice(0,100)"""))
+              controls('UI_MAP_CURRENT')
+              for name in ['빌라주택','원룸투룸','상가업무공장토지']:
+                  check()
+                  loc=page.locator('.lnb_item:visible').filter(has_text=re.compile('^'+name.replace('','')+'$'))
+                  if loc.count()!=1:
+                      loc=page.locator('.lnb_item:visible').filter(has_text=re.compile('\\s*'.join(list(name))))
+                  if loc.count()!=1:
+                      out('CATEGORY_UNAVAILABLE',{'name':name,'count':loc.count()})
+                      continue
+                  out('CATEGORY_BEGIN',{'name':name})
+                  loc.click(timeout=8000)
+                  page.wait_for_timeout(4000)
+                  check()
+                  controls('UI_CATEGORY')
+                  out('CATEGORY_END',{'name':name,'path':urlsplit(page.url).path})
               check()
               out('OBSERVATION_END',{'json_responses':len(events),'list_responses':sum('id_count' in e for e in events),'denials':len(blocked)})
           PY
