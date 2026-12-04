@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
+Write-Progress -Activity 'HITEL 저장 준비' -Status '목록 파일 확인' -PercentComplete 0
 $root = Join-Path $env:LOCALAPPDATA 'HITEL'
 $work = Join-Path $root 'ScribdPC'
 $profile = Join-Path $root 'ScribdCDPProfile'
@@ -80,6 +81,7 @@ try {
         elseif (Get-Command python -ErrorAction SilentlyContinue) { $py = 'python' }
         else { throw 'Python이 아직 확인되지 않습니다. 설치 후 이 파일을 다시 실행하십시오.' }
     }
+    Write-Progress -Activity 'HITEL 저장 준비' -Status 'Python 환경 확인' -PercentComplete 25
     Write-Host '[2/4] Python 실행 환경 확인 및 준비'
     $venv = Join-Path $work 'venv'
     $venvPy = Join-Path $venv 'Scripts\python.exe'
@@ -102,6 +104,7 @@ try {
     if ([IO.Path]::GetFullPath($helper) -ne [IO.Path]::GetFullPath($cachedHelper)) {
         Copy-Item -LiteralPath $helper -Destination $cachedHelper -Force
     }
+    Write-Progress -Activity 'HITEL 저장 준비' -Status 'Chrome 연결 확인' -PercentComplete 50
     Write-Host '[3/4] 이미 실행된 전용 Chrome에 연결합니다.'
     # Probe CDP via Python with proxies explicitly disabled. A GUI window alone
     # is not proof of a live DevTools endpoint.
@@ -175,6 +178,7 @@ except Exception as exc:
     Write-Host ''
     Write-Host '열어 둔 HITEL Chrome에서 Scribd 로그인이 완료되었는지 확인하십시오.' -ForegroundColor Yellow
     Write-Host '문서 화면을 순서대로 수집하여 기존 폴더에 PDF로 저장합니다.'
+    Write-Progress -Activity 'HITEL 저장 준비' -Completed
     Read-Host '문서 화면을 볼 수 있는 상태이면 Enter를 누르십시오'
     $engine = Join-Path $work 'download.py'
     $source = @'
@@ -216,25 +220,53 @@ def load():
         seen.add(d)
     if len(rows)!=7210:raise ValueError("목록 건수 불일치")
     return rows
+def document_progress(done, total):
+    fraction = done / total if total else 1
+    filled = int(fraction * 20)
+    return f"[{'#' * filled}{'-' * (20 - filled)}] {fraction:.1%} ({done}/{total})"
+
 def existing_pdf_candidates(folder, valid_ids):
-    # Index names without opening thousands of files before the first document.
-    candidates = {}
-    last_report = time.monotonic()
-    for index, path in enumerate(folder.rglob("*"), 1):
-        if time.monotonic() - last_report >= 3:
-            print(f"기존 파일 목록 확인 중 {index}개 | {path.parent}", flush=True)
-            last_report = time.monotonic()
-        if path.suffix.lower() in (".part", ".crdownload", ".tmp"):
-            continue
-        for name in [path.name, *reversed(path.relative_to(folder).parts[:-1])]:
-            suffix = re.search(r"[_-](\d+)(?:\s*\(\d+\))*\.pdf$", name, re.I)
-            prefix = re.match(r"^(\d+)(?:[_ .-]|$)", name)
-            match = next((m for m in (suffix, prefix) if m and m.group(1) in valid_ids), None)
-            if match:
-                if path.is_file():
-                    candidates.setdefault(match.group(1), []).append(path)
-                break
-    return candidates
+    import threading
+    scanned = 0
+    stopped = threading.Event()
+
+    def display():
+        tick = 0
+        while not stopped.is_set():
+            offset = tick % 32
+            pos = min(offset, 32 - offset)
+            print(f"\r기존 파일 확인 [{' ' * pos}####{' ' * (16 - pos)}] {scanned}개 항목", end="", flush=True)
+            tick += 1
+            stopped.wait(0.25)
+
+    def scan_names():
+        nonlocal scanned
+        # Index names without opening thousands of files before the first document.
+        candidates = {}
+        for index, path in enumerate(folder.rglob("*"), 1):
+            scanned = index
+            if path.suffix.lower() in (".part", ".crdownload", ".tmp"):
+                continue
+            for name in [path.name, *reversed(path.relative_to(folder).parts[:-1])]:
+                suffix = re.search(r"[_-](\d+)(?:\s*\(\d+\))*\.pdf$", name, re.I)
+                prefix = re.match(r"^(\d+)(?:[_ .-]|$)", name)
+                match = next((m for m in (suffix, prefix) if m and m.group(1) in valid_ids), None)
+                if match:
+                    if path.is_file():
+                        candidates.setdefault(match.group(1), []).append(path)
+                    break
+        return candidates
+
+    indicator = threading.Thread(target=display, daemon=True)
+    indicator.start()
+    try:
+        result = scan_names()
+    finally:
+        stopped.set()
+        indicator.join()
+        print(flush=True)
+    print(f"기존 파일 확인 완료 | {scanned}개 항목", flush=True)
+    return result
 
 def has_existing_pdf(paths):
     return any(pdf(path) for path in paths)
@@ -282,6 +314,7 @@ async def main():
         print(f"전체 {len(rows)}건 / 기존 파일 후보 {len(candidates)}건 / 삭제 제외 {len(rows)-len(pending)}건",flush=True)
         faulthandler.cancel_dump_traceback_later()
         print("V8 이벤트 저장: 전체 탭 한도 3개(기존 탭 포함), 이미지 수신 최대 2개, PDF 생성 최대 1개",flush=True)
+        print("전체 문서", document_progress(0,len(pending)),flush=True)
         if not pending:return
         async with async_playwright() as p:
             browser=await p.chromium.connect_over_cdp(cdp,timeout=15000)
@@ -296,8 +329,8 @@ async def main():
                     paths=candidates.get(r["document_id"])
                     if paths and await asyncio.to_thread(has_existing_pdf,paths):
                         existing_count+=1
-                        if existing_count % 100 == 0:
-                            print(f"기존 PDF 확인 {existing_count}건",flush=True)
+                        if existing_count % 100 == 0 or existing_count+ok+fail+deleted_now == len(pending):
+                            print(f"전체 문서 {document_progress(existing_count+ok+fail+deleted_now,len(pending))} | 기존 PDF 확인 {existing_count}건",flush=True)
                         return
                     started=time.monotonic()
                     print(f"시작 {index}/{len(pending)} | 문서 {r['document_id']}",flush=True)
@@ -311,7 +344,7 @@ async def main():
                     elif saved:ok+=1
                     else:fail+=1
                     emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"skipped_deleted_count":deleted_now,"duration_seconds":round(time.monotonic()-started,2)})
-                    print(f"진행 {existing_count+ok+fail+deleted_now}/{len(pending)} | 저장 {ok} | 삭제 제외 {deleted_now} | 미완료 {fail}",flush=True)
+                    print(f"전체 문서 {document_progress(existing_count+ok+fail+deleted_now,len(pending))} | 저장 {ok} | 삭제 제외 {deleted_now} | 미완료 {fail}",flush=True)
                 await run_worker_pool(pending,worker,limit=slots)
             finally:
                 await engine.close()
@@ -329,6 +362,7 @@ if __name__=="__main__":
     Write-Host ("오류 코드: " + $_.FullyQualifiedErrorId) -ForegroundColor Yellow
     if ($env:HITEL_CDP_SELFTEST -eq '1') { throw }
 } finally {
+    Write-Progress -Activity 'HITEL 저장 준비' -Completed
     if ($ownsMutex) { $launcherMutex.ReleaseMutex() }
     $launcherMutex.Dispose()
     Write-Host "PDF 저장 폴더: $downloads"
