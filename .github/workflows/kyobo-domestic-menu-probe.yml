@@ -1,0 +1,102 @@
+name: Kyobo domestic hierarchy and list limit probe
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-domestic-menu-probe.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Inspect menu controls and compare domestic listing totals
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from urllib.request import urlopen,Request
+          from urllib.robotparser import RobotFileParser
+          from playwright.sync_api import sync_playwright
+          host="store.kyobobook.co.kr";origin="https://"+host
+          home=Path.home()/"HITEL-Kyobo-mac";out=home/"structure-probe";out.mkdir(mode=0o700,exist_ok=True)
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(home/"chrome-9888") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids)
+          ua="CatalogStructureResearch/1.0";policy=RobotFileParser()
+          with urlopen(Request(origin+"/robots.txt",headers={"User-Agent":ua}),timeout=15) as r:
+              if r.status!=200:raise RuntimeError("ROBOTS_UNAVAILABLE")
+              policy.parse(r.read().decode("utf-8",errors="replace").splitlines())
+          def allowed(u):return urlsplit(u).hostname==host and urlsplit(u).scheme=="https" and policy.can_fetch(ua,u)
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False,separators=(",",":")),flush=True)
+          report={};denied=[];responses=[]
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
+              page=next((p for p in b.contexts[0].pages if urlsplit(p.url).hostname==host),None)
+              if page is None:raise RuntimeError("EXISTING_KYOBO_TAB_REQUIRED")
+              def watch(r):
+                  p=urlsplit(r.url)
+                  if p.hostname!=host:return
+                  if r.status in (401,403,429) and (r.request.resource_type=="document" or "/api/" in p.path):denied.append(r.status)
+                  if r.request.resource_type in ("xhr","fetch") and r.status==200 and r.request.method=="GET" and allowed(r.url):
+                      if re.search(r"category|class|menu|gnb|clst",p.path,re.I):responses.append(r)
+              page.on("response",watch)
+              def check():
+                  if denied:raise RuntimeError("ACCESS_RESTRICTED_"+str(denied[0]))
+                  if re.search(r"captcha|client challenge|access denied|자동입력 방지|비정상적인 접근|접근이 제한",page.title(),re.I):raise RuntimeError("CHALLENGE_STOP")
+              def go(u):
+                  if not allowed(u):raise RuntimeError("POLICY_DENIED")
+                  responses.clear()
+                  r=page.goto(u,wait_until="domcontentloaded",timeout=30000);page.wait_for_timeout(2300);check()
+                  if not r or r.status!=200 or urlsplit(page.url).hostname!=host:raise RuntimeError("NAVIGATION_FAILED")
+              def menu_snapshot():
+                  return page.locator("a,button,[role=button],[role=menuitem]").evaluate_all("""els=>els.filter(e=>e.getClientRects().length).map(e=>({tag:e.tagName,text:(e.innerText||e.getAttribute('aria-label')||'').trim().slice(0,100),cls:(e.className||'').toString().slice(0,100),href:e.tagName==='A'?e.getAttribute('href'):null,expanded:e.getAttribute('aria-expanded')})).filter(e=>e.text&&(/국내도서|소설|전체보기|전체메뉴|카테고리|분류|한국소설|외국소설|경제|경영/.test(e.text)||/breadcrumb|category|gnb|menu/i.test(e.cls))).slice(0,100)""")
+              def catalog():
+                  results=[]
+                  for r in responses:
+                      p=urlsplit(r.url);q=parse_qs(p.query)
+                      if p.path!="/api/gw/pdt/v2/category/all":continue
+                      try:d=r.json()["data"];rows=d["tabContents"]
+                      except Exception:continue
+                      if not isinstance(rows,list) or q.get("saleCmdtDvsnCode")!=["KOR"]:continue
+                      results.append({"code":q.get("saleCmdtClstCode"),"page":q.get("page"),"sort":q.get("sort"),"per":q.get("per"),"totalCount":d.get("totalCount"),"count":len(rows),"ids":[str(x.get("productInfo",{}).get("saleCmdtid","")) for x in rows],"product_category_sample":[str(x.get("productInfo",{}).get("saleCmdtClstCode","")) for x in rows[:5]]})
+                  return results
+              go(origin+"/category/domestic/01/all?page=1&sort=sel")
+              report["initial_menu"]=menu_snapshot();emit("MENU_CONTROLS",report["initial_menu"])
+              first=catalog();emit("NOVEL_PAGE1",first)
+              # Inspect the actual breadcrumb's controls before making one normal menu click.
+              crumbs=page.locator('[aria-label="breadcrumb" i], .breadcrumb, .breadcrumb_wrap, .breadcrumb_list')
+              dom=crumbs.evaluate_all("""els=>els.slice(0,5).map(e=>Array.from(e.querySelectorAll('button,a,[role=button]')).map(x=>({tag:x.tagName,text:(x.innerText||x.textContent||'').trim().slice(0,80),cls:x.className,expanded:x.getAttribute('aria-expanded'),visible:!!x.getClientRects().length})))""")
+              emit("BREADCRUMB_CONTROLS",dom)
+              clicked=False
+              for label in ("소설","전체","국내도서"):
+                  loc=crumbs.locator("button,[role=button]").filter(has_text=re.compile(r"^\s*"+label+r"\s*$"))
+                  for btn in loc.all()[:10]:
+                      if btn.is_visible():
+                          responses.clear();btn.click(timeout=4000);page.wait_for_timeout(1500);check();clicked=True;emit("MENU_CLICK",{"label":label});break
+                  if clicked:break
+              report["after_menu"]=menu_snapshot();emit("MENU_AFTER_CLICK",report["after_menu"])
+              emit("MENU_NETWORK",[{"path":urlsplit(r.url).path,"status":r.status} for r in responses])
+              # Click the actual last displayed page if available on the known list.
+              go(origin+"/category/domestic/01/all?page=1&sort=sel")
+              last=page.get_by_text("35",exact=True)
+              hit=False
+              for el in last.all()[:12]:
+                  if el.is_visible():
+                      tag=el.evaluate("(e)=>e.tagName")
+                      if tag in ("A","BUTTON"):responses.clear();el.click(timeout=5000);page.wait_for_timeout(2200);check();hit=True;break
+              emit("NOVEL_LAST_PAGE",{"visible_35_clicked":hit,"responses":catalog() if hit else []})
+              go(origin+"/category/domestic/13/all?page=1&sort=sel")
+              emit("ECONOMY_PAGE1",catalog())
+              report["economic_menu"]=menu_snapshot()
+              emit("ECONOMY_MENU",report["economic_menu"])
+              page.bring_to_front()
+          (out/"menu-probe.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          emit("MENU_PROBE_DONE",{"database_modified":False,"scope":"domestic"})
+          PY
