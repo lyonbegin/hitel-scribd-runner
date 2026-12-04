@@ -1,0 +1,98 @@
+name: HITEL Naver Place Mac two-page evidence
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-two-page-verify-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Compare two observed public hairshop list responses
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess,datetime
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"WRONG_PROFILE"
+          out=base/"place-survey-20261204";out.mkdir(mode=0o700,exist_ok=True)
+          prior=json.loads((out/"m16-page2.json").read_text(encoding="utf-8"))
+          assert prior["list_json_ids"]==70
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False,separators=(",",":")),flush=True)
+          blocked=[];observed=[];errors=[]
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              if len(pages)!=1:raise SystemExit("EXPECTED_ONE_MAP_TAB")
+              page=pages[0]
+              def frame():
+                  f=page.frame(name="searchIframe")
+                  if not f or urlsplit(f.url).hostname!="pcmap.place.naver.com" or urlsplit(f.url).path!="/hairshop/list":raise SystemExit("HAIRSHOP_FRAME_REQUIRED")
+                  q=parse_qs(urlsplit(f.url).query)
+                  if not any("등촌동" in s and "미용실" in s for s in q.get("query",[])+q.get("searchText",[])):raise SystemExit("OBSERVED_QUERY_REQUIRED")
+                  return f
+              def check():
+                  if blocked or any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):raise SystemExit("ACCESS_RESTRICTION")
+                  if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",frame().locator("body").inner_text(timeout=2000)):raise SystemExit("VISIBLE_RESTRICTION")
+              def response(r):
+                  if urlsplit(r.url).hostname in {"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com"} and r.request.resource_type in ("document","xhr","fetch") and r.status in (401,403,429):blocked.append(r.status)
+              def finished(req):
+                  if blocked or urlsplit(req.url).hostname!="pcmap-api.place.naver.com" or urlsplit(req.url).path!="/graphql" or req.method!="POST":return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      ops=req.post_data_json;data=r.json()
+                      ops=ops if isinstance(ops,list) else [ops];data=data if isinstance(data,list) else [data]
+                      if len(ops)!=len(data):return
+                      for op,item in zip(ops,data):
+                          if not isinstance(op,dict) or op.get("operationName")!="getPlaceListBeauty":continue
+                          inp=op.get("variables",{}).get("input",{})
+                          if not isinstance(inp,dict) or inp.get("start") not in (1,71):continue
+                          root=item.get("data",{}).get("placeList",{})
+                          group=root.get("businesses",{});rows=group.get("items",[])
+                          if not isinstance(rows,list):continue
+                          records=[]
+                          for x in rows:
+                              if not isinstance(x,dict):continue
+                              pid=x.get("id");name=x.get("name")
+                              if not re.fullmatch(r"[0-9]{4,20}",str(pid)) or not isinstance(name,str):continue
+                              # Minimize retained fields to public business identifiers and names.
+                              records.append({"id":str(pid),"name":name[:160]})
+                          observed.append({"operation":"getPlaceListBeauty","start":inp.get("start"),"display":inp.get("display"),"total":group.get("total"),"row_count":len(rows),"records":records,"observedAt":datetime.datetime.now(datetime.timezone.utc).isoformat()})
+                  except Exception as e:errors.append(type(e).__name__)
+              check();page.context.on("response",response);page.context.on("requestfinished",finished)
+              pages_out=[]
+              for label,start in [("1",1),("2",71)]:
+                  check()
+                  choices=[x for x in frame().get_by_role("button",name=label,exact=True).all() if x.is_visible()]
+                  if len(choices)!=1:raise SystemExit("PAGE_CONTROL_NOT_UNIQUE_"+label)
+                  observed.clear()
+                  choices[0].click(timeout=6000)
+                  result=None
+                  for _ in range(20):
+                      page.wait_for_timeout(500);check()
+                      result=next((x for x in observed if x["start"]==start),None)
+                      if result:break
+                  if result is None:
+                      emit("PAGE_RESPONSE_MISSING",{"page":label,"start":start});break
+                  pages_out.append(result)
+                  emit("PAGE_VERIFIED",{"page":label,"start":start,"display":result["display"],"total":result["total"],"rows":result["row_count"],"valid_ids":len({x["id"] for x in result["records"]}),"sample":result["records"][:2]})
+              check()
+              ids=[{r["id"] for r in p["records"]} for p in pages_out]
+              result={"pages":pages_out,"unique_ids":len(set.union(*ids)) if ids else 0,"overlap":len(ids[0]&ids[1]) if len(ids)==2 else None,"parse_errors":errors,"database_modified":False}
+              (out/"m16-two-page-public-sample.json").write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding="utf-8")
+              emit("TWO_PAGE_RESULT",{"pages":len(pages_out),"unique_ids":result["unique_ids"],"overlap":result["overlap"],"parse_errors":errors,"saved":"place-survey-20261204/m16-two-page-public-sample.json"})
+              if len(pages_out)!=2 or any(len(x)!=70 for x in ids):raise SystemExit("TWO_PAGE_EVIDENCE_INCOMPLETE")
+          PY
