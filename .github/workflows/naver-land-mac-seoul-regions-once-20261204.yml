@@ -1,0 +1,82 @@
+name: Seoul public legal-dong code verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-seoul-regions-once-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  regions:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Verify public Seoul district dropdowns and preserve region codes
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          hosts={'land.naver.com','new.land.naver.com','fin.land.naver.com'}
+          output=Path.home()/'HITEL-NaverLand'/'seoul-region-survey-20261204'
+          output.mkdir(parents=True,exist_ok=True)
+          def emit(tag,data):
+              print(tag+' '+json.dumps(data,ensure_ascii=False),flush=True)
+          def save(name,data):
+              dest=output/name
+              tmp=dest.with_suffix('.tmp')
+              tmp.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding='utf-8')
+              tmp.replace(dest)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+              tabs=[q for cx in b.contexts for q in cx.pages if urlsplit(q.url).hostname in hosts]
+              if len(tabs)!=1: raise SystemExit('ONE_NAVER_TAB_REQUIRED')
+              page=tabs[0]
+              denied=[]
+              def on_response(r):
+                  if urlsplit(r.url).hostname in hosts and r.status in (401,403,429):
+                      denied.append(r.status)
+              page.on('response',on_response)
+              def check():
+                  if denied:raise SystemExit('ACCESS_RESTRICTION_STOP')
+                  if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한',page.locator('body').inner_text(timeout=5000),re.I):raise SystemExit('CHALLENGE_STOP')
+              nav=page.goto('https://land.naver.com/',wait_until='domcontentloaded',timeout=30000)
+              if not nav or nav.status!=200: raise SystemExit('HOME_NOT_READY')
+              page.wait_for_timeout(2500)
+              check()
+              def opts():
+                  return page.locator('select.selectbox-source').evaluate_all("""es=>es.map(e=>({selected:e.value,options:[...e.options].map(o=>({name:o.text.trim(),code:o.value})).filter(o=>/^\\d{10}$/.test(o.code))}))""")
+              initial=opts()
+              if len(initial)<3 or initial[0]['selected']!='1100000000':raise SystemExit('SEOUL_SELECTION_NOT_VERIFIED')
+              districts=initial[1]['options']
+              if len(districts)!=25:raise SystemExit('SEOUL_DISTRICT_COUNT_NOT_25')
+              emit('SEOUL_DISTRICTS',{'count':len(districts),'districts':districts})
+              done=[]
+              for d in districts:
+                  check()
+                  link=page.locator('a._dvsnItm:visible').filter(has_text=re.compile('^'+re.escape(d['name'])+'$'))
+                  if link.count()!=1: raise SystemExit('DISTRICT_SELECTOR_NOT_UNIQUE:'+d['name'])
+                  with page.expect_response(lambda r: urlsplit(r.url).hostname=='land.naver.com' and urlsplit(r.url).path=='/childRegionList.naver',timeout=15000) as wait:
+                      link.click(timeout=5000)
+                  response=wait.value
+                  if response.status!=200:raise SystemExit('REGION_HTTP_'+str(response.status))
+                  body=response.json()
+                  page.wait_for_timeout(2000)
+                  check()
+                  actual=opts()
+                  if actual[1]['selected']!=d['code']:raise SystemExit('DISTRICT_MISMATCH:'+d['name'])
+                  dongs=actual[2]['options']
+                  if len(dongs)!=len(body.get('Region',[])):raise SystemExit('REGION_COUNT_MISMATCH:'+d['name'])
+                  if len({x['code'] for x in dongs})!=len(dongs) or any(not x['code'].startswith(d['code'][:5]) for x in dongs):raise SystemExit('REGION_CODE_MISMATCH:'+d['name'])
+                  entry={'district':d['name'],'district_code':d['code'],'count':len(dongs),'dongs':dongs}
+                  save(d['code']+'.json',{'region_options':entry,'response':body})
+                  done.append(entry)
+                  save('seoul_regions.json',{'city':'서울시','city_code':'1100000000','districts':done,'district_count':len(done),'dong_count':sum(z['count'] for z in done),'complete':len(done)==25})
+                  emit('DISTRICT_DONE',entry)
+              emit('SEOUL_COMPLETE',{'district_count':len(done),'dong_count':sum(d['count'] for d in done),'unique_codes':len({x['code'] for d in done for x in d['dongs']}),'saved_file':'~/HITEL-NaverLand/seoul-region-survey-20261204/seoul_regions.json'})
+          PY
