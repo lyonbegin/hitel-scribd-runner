@@ -16,5 +16,5 @@ jobs:
           set -euo pipefail
           for host in fin.land.naver.com new.land.naver.com; do
             echo "[ROOT_HOST] $host"
-            curl -sS -I --max-time 15 "https://$host/" | awk 'tolower($0) ~ /^http\// || tolower($0) ~ /^location:/ {gsub(/\r/,""); sub(/\?.*/,""); print}'
+            curl -sS -IL --max-redirs 5 --max-time 20 "https://$host/" | awk 'tolower($0) ~ /^http\// || tolower($0) ~ /^location:/ {gsub(/\r/,""); sub(/\?.*/,""); print}'
           done
