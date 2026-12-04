@@ -44,7 +44,7 @@ jobs:
                   for h in sorted(hosts):
                       u='https://'+h+'/robots.txt'
                       try:
-                          r=cx.request.get(u,timeout=10000,max_redirects=0)
+                          r=cx.request.get(u,timeout=10000,max_redirects=5)
                           if r.status!=200: 
                               emit('ROBOTS_STATUS',{'host':h,'status':r.status})
                               continue
@@ -53,7 +53,7 @@ jobs:
                           parser.parse(body.splitlines())
                           policy[h]=parser
                           save(h+'-robots.json',{'url':u,'status':r.status,'text':body})
-                          emit('ROBOTS_STATUS',{'host':h,'status':200,'root_allowed':parser.can_fetch('*','https://'+h+'/')})
+                          emit('ROBOTS_STATUS',{'host':h,'status':200,'final_url':r.url,'root_allowed':parser.can_fetch('*','https://'+h+'/'),'directives':body[:2000]})
                       except Exception as e: emit('ROBOTS_ERROR',{'host':h,'type':type(e).__name__})
                   blocked=[]
                   def route(r):
@@ -75,31 +75,14 @@ jobs:
                       if urlsplit(pg.url).hostname not in hosts: raise RuntimeError('UNEXPECTED_HOST')
                       s=pg.locator('body').inner_text(timeout=8000)
                       if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',s,re.I): raise RuntimeError('RESTRICTED_PAGE_STOP')
-                  u='https://land.naver.com/'
-                  if 'land.naver.com' not in policy or not policy['land.naver.com'].can_fetch('*',u): raise RuntimeError('ROBOTS_HOME_NOT_VERIFIED')
+                  u='https://fin.land.naver.com/'
+                  if 'fin.land.naver.com' not in policy or not policy['fin.land.naver.com'].can_fetch('*',u): raise RuntimeError('ROBOTS_HOME_NOT_VERIFIED')
                   nav=pg.goto(u,wait_until='domcontentloaded',timeout=30000)
-                  pg.wait_for_timeout(2500)
-                  check()
-                  d=pg.locator('a._dvsnItm:visible').filter(has_text=re.compile(r'^강서구$'))
-                  if d.count()!=1: raise RuntimeError('DISTRICT_NOT_UNIQUE')
-                  d.click()
-                  pg.wait_for_timeout(2000)
-                  check()
-                  dong=pg.locator('a._secItm:visible').filter(has_text=re.compile(r'^염창동\s*\('))
-                  if dong.count()!=1: raise RuntimeError('DONG_NOT_UNIQUE')
-                  dong.click()
-                  pg.wait_for_timeout(2000)
-                  check()
-                  link=pg.get_by_role('link',name='확인 매물 보기',exact=True)
-                  if link.count()!=1: raise RuntimeError('LIST_LINK_NOT_UNIQUE')
-                  prior=list(cx.pages)
-                  link.click(timeout=10000)
                   pg.wait_for_timeout(4500)
-                  new=[q for q in cx.pages if q not in prior]
-                  if len(new)==1: pg=new[0]
-                  pg.wait_for_load_state('domcontentloaded',timeout=20000)
-                  pg.wait_for_timeout(2500)
                   check()
+                  emit('GUEST_HOME',{'host':urlsplit(pg.url).hostname,'path':urlsplit(pg.url).path,'title':pg.title()})
+                  controls=pg.locator('button:visible,a:visible,[role=button]:visible').evaluate_all("""es=>es.map(e=>({text:(e.innerText||e.getAttribute('aria-label')||'').trim().slice(0,55),cls:typeof e.className==='string'?e.className.slice(0,80):''})).filter(x=>/매물|아파트|빌라|원룸|상가|지역|검색|서울/.test(x.text)).slice(0,60)""")
+                  emit('GUEST_CONTROLS',controls)
                   def rows():
                       return pg.locator('a.item_link:visible').evaluate_all("""es=>es.map(e=>({text:e.innerText, href:e.getAttribute('href')}))""")
                   listing=rows()
@@ -113,14 +96,14 @@ jobs:
                   emit('VISIBLE_LIST',{'count':len(listing),'host':urlsplit(pg.url).hostname})
                   if not listing: raise RuntimeError('NO_VISIBLE_LIST')
                   timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
-                  save('list-visible.json',{'captured_at':timestamp,'guest':True,'region_code':'1150010100','visible_rows':listing})
+                  save('list-visible.json',{'captured_at':timestamp,'guest':True,'region_code':None,'visible_rows':listing})
                   pg.locator('a.item_link:visible').first.click(timeout=10000)
                   pg.wait_for_timeout(3500)
                   check()
                   # Retain only rendered text; never inspect hidden nodes, masked originals,
                   # raw network bodies, authentication-only controls or call/reveal buttons.
                   visible=pg.locator('body').inner_text(timeout=10000)
-                  save('detail-visible.json',{'captured_at':timestamp,'guest':True,'region_code':'1150010100','url':pg.url,'rendered_text':visible})
+                  save('detail-visible.json',{'captured_at':timestamp,'guest':True,'region_code':None,'url':pg.url,'rendered_text':visible})
                   emit('VISIBLE_DETAIL',{'rendered_chars':len(visible),'masked_token_count':len(re.findall(r'[*＊•●]+',visible)),'phone_pattern_count':len(re.findall(r'\b0\d{1,2}[- ]\d{3,4}[- ]\d{4}\b',visible)),'saved':True})
                   emit('GUEST_PILOT_COMPLETE',{'local_dir':str(root),'raw_payloads_saved':False,'credentials_used':False,'rows':len(listing)})
               finally:
