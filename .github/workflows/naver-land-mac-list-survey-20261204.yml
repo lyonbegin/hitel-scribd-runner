@@ -24,7 +24,6 @@ jobs:
           hosts={'land.naver.com','new.land.naver.com','fin.land.naver.com'}
           blocked=[]
           events=[]
-          ids_by_page={}
           def out(tag,value):
               print(tag+' '+json.dumps(value,ensure_ascii=False),flush=True)
           with sync_playwright() as p:
@@ -57,15 +56,9 @@ jobs:
                           if isinstance(rows,list):
                               data['count']=len(rows)
                               data['isMoreData']=body.get('isMoreData')
-                              ids={str(x.get('articleNo')) for x in rows if isinstance(x,dict) and x.get('articleNo')}
-                              data['id_count']=len(ids)
-                              if u.path=='/api/articles':
-                                  q=dict(parse_qsl(u.query,keep_blank_values=True))
-                                  page_no=q.get('page','unknown')
-                                  ids_by_page.setdefault(page_no,set()).update(ids)
-                                  data['filters']={k:q.get(k) for k in ('page','cortarNo','realEstateType','priceType','sameAddressGroup','showArticle') if k in q}
-                                  data['mapExposedCount']=body.get('mapExposedCount')
-                                  data['nonMapExposedIncluded']=body.get('nonMapExposedIncluded')
+                              data['id_count']=len({str(x.get('articleNo')) for x in rows if isinstance(x,dict) and x.get('articleNo')})
+                              q=dict(parse_qsl(u.query))
+                              data['filters']={k:q.get(k) for k in ('page','cortarNo','realEstateType','priceType') if k in q}
                           for k,v in body.items():
                               if isinstance(v,list) and k!='articleList':data.setdefault('array_sizes',{})[k]=len(v)
                       elif isinstance(body,list):data['array_count']=len(body)
@@ -86,25 +79,59 @@ jobs:
                   }""")
                   out(label,v)
                   return v
-              area=page.locator('a.filter_btn_region:visible')
-              if page.locator('.area_select_item:visible').count()==0:
-                  if area.count()!=1: raise SystemExit('REGION_CONTROL_NOT_PRESENT')
-                  area.click(timeout=5000)
-                  page.wait_for_timeout(500)
-              for name in ['서울시','강서구','염창동']:
-                  check()
-                  options=page.locator('.area_select_item:visible')
-                  out('AREA_OPTIONS',{'target':name,'items':options.all_inner_texts()[:40]})
-                  x=options.filter(has_text=re.compile('^'+name+'(?:\\s|$)'))
-                  if x.count()!=1:
-                      out('AREA_TARGET_UNAVAILABLE',{'target':name,'matches':x.count()})
-                      break
-                  x.click(timeout=5000)
+              ui('UI_BEFORE')
+              nav=page.goto('https://land.naver.com/',wait_until='domcontentloaded',timeout=30000)
+              out('NAVIGATION',{'status':nav.status if nav else None,'host':urlsplit(page.url).hostname,'path':urlsplit(page.url).path})
+              if not nav or nav.status>=400: raise SystemExit('NAVIGATION_FAILED')
+              page.wait_for_timeout(5000)
+              before=ui('UI_AFTER_RELOAD')
+              def options(label):
+                  out(label,page.locator('select').evaluate_all("""es=>es.map(e=>({options:[...e.options].map(o=>({text:o.text.trim(),value:o.value})),selected:e.value}))"""))
+              options('REGION_OPTIONS_INITIAL')
+              district=page.locator('a._dvsnItm:visible').filter(has_text=re.compile(r'^강서구$'))
+              if district.count()==1:
+                  district.click(timeout=5000)
                   page.wait_for_timeout(2000)
-                  out('AREA_SELECTED',{'name':name,'path':urlsplit(page.url).path})
-              else:
-                  page.wait_for_timeout(2000)
-                  out('NEIGHBOR_CHANGED',{'path':urlsplit(page.url).path,'row_count':page.locator('a.item_link').count()})
+                  ui('UI_DISTRICT')
+                  options('REGION_OPTIONS_DISTRICT')
+                  dong=page.locator('a._secItm:visible').filter(has_text=re.compile(r'^염창동\s*\('))
+                  if dong.count()==1 and dong.is_visible():
+                      dong.click(timeout=5000)
+                      page.wait_for_timeout(2000)
+                      ui('UI_DONG')
+                      options('REGION_OPTIONS_DONG')
+                      go=page.get_by_role('link',name='확인 매물 보기',exact=True)
+                      if go.count()==1 and go.is_visible():
+                          href=go.get_attribute('href') or ''
+                          out('LIST_LINK',{'host':urlsplit(href).hostname,'path':urlsplit(href).path,'target':go.get_attribute('target')})
+                          old=list(page.context.pages)
+                          go.click(timeout=10000)
+                          page.wait_for_timeout(5000)
+                          new=[q for q in page.context.pages if q not in old and urlsplit(q.url).hostname in hosts]
+                          if len(new)==1:
+                              page=new[0]
+                              page.wait_for_load_state('domcontentloaded',timeout=20000)
+                              page.wait_for_timeout(2000)
+                          out('LIST_NAV',{'host':urlsplit(page.url).hostname,'path':urlsplit(page.url).path})
+                          before=ui('UI_LIST')
+                          offices=page.locator('.lnb_item:visible').filter(has_text=re.compile(r'^상가업무공장토지$'))
+                          if offices.count()!=1:
+                              offices=page.locator('.lnb_item:visible').filter(has_text=re.compile(r'상가\s*업무\s*공장\s*토지'))
+                          if offices.count()==1:
+                              offices.click(timeout=5000)
+                              page.wait_for_timeout(4000)
+                              check()
+                              out('NEIGHBOR_OFFICES',{'path':urlsplit(page.url).path,'rows':page.locator('a.item_link').count()})
+                              before=ui('UI_NEIGHBOR_OFFICES')
+                      else:out('LIST_LINK_UNAVAILABLE',{'count':go.count()})
+                  else:out('DONG_UNAVAILABLE',{'count':dong.count()})
+              else:out('DISTRICT_UNAVAILABLE',{'count':district.count()})
+              candidates=[x for x in before['scroll'] if x['rows']>0]
+              if len(candidates)==1:
+                  page.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
+                  page.wait_for_timeout(3000)
+                  ui('UI_AFTER_ONE_SCROLL')
+              else: out('SCROLL_NOT_TESTED',{'candidates':len(candidates)})
               check()
               out('OBSERVATION_END',{'json_responses':len(events),'list_responses':sum('id_count' in e for e in events),'denials':len(blocked)})
           PY
