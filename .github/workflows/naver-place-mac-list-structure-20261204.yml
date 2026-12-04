@@ -1,0 +1,124 @@
+name: HITEL Naver Place Mac list structure M15
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-list-structure-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Observe one normal search and its rendered result frame
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import collections,json,re,time,subprocess
+          from pathlib import Path
+          from urllib.parse import quote,urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          profile=base/"chrome-profile"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          if not any("--user-data-dir="+str(profile) in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids):
+              raise SystemExit("DEDICATED_PROFILE_NOT_CONFIRMED")
+          hosts={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          blocked=[]; finished=[]; documents=[]; report={}
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False,separators=(",",":")),flush=True)
+          def loc(u):
+              p=urlsplit(u)
+              return {"host":p.hostname,"path":p.path,"query_keys":sorted(parse_qs(p.query))}
+          def allowed(u):return urlsplit(u).hostname in hosts
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              if len(pages)!=1:raise SystemExit("EXPECTED_ONE_MAP_TAB")
+              page=pages[0]
+              def observe(r):
+                  if not allowed(r.url):return
+                  if r.request.resource_type not in ("document","xhr","fetch"):return
+                  if r.status in (401,403,429):blocked.append(r.status)
+                  if r.request.resource_type=="document":documents.append({**loc(r.url),"status":r.status})
+              def done(req):
+                  if allowed(req.url) and req.resource_type in ("xhr","fetch"):finished.append(req)
+              page.context.on("response",observe)
+              page.context.on("requestfinished",done)
+              query="서울 강서구 등촌동 미용실"
+              emit("SEARCH_BEGIN",{"query":query,"port":9555})
+              r=page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=35000)
+              frame=None
+              for _ in range(24):
+                  if blocked:break
+                  page.wait_for_timeout(500)
+                  if any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):blocked.append("challenge");break
+                  frame=page.frame(name="searchIframe")
+                  if frame:
+                      try:
+                          txt=frame.locator("body").inner_text(timeout=1000)
+                          if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",txt):blocked.append("visible_restriction");break
+                          if len(txt)>150:break
+                      except Exception:pass
+              if blocked:raise SystemExit("ACCESS_RESTRICTION")
+              if not frame or not allowed(frame.url):raise SystemExit("SEARCH_FRAME_MISSING")
+              report["documents"]=documents
+              emit("FRAME_DOCUMENT",{"main_status":r.status if r else None,"frame":loc(frame.url),"documents":documents})
+              dom=frame.evaluate("""() => {
+                const visible=e=>!!e.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
+                const clean=t=>(t||'').trim().replace(/\\s+/g,' ').slice(0,90);
+                const items=[...document.querySelectorAll('li')].filter(visible);
+                const links=[...document.querySelectorAll('a,button,[role=button]')].filter(visible);
+                const controls=links.filter(e=>{const t=clean(e.innerText)+' '+(e.getAttribute('aria-label')||'')+' '+(e.title||'');return /다음|이전|페이지|더보기|정렬|거리순|리뷰순|관련도순|필터|카테고리/.test(t)||/^[1-9][0-9]?$/.test(clean(e.innerText))}).slice(0,25).map(e=>({tag:e.tagName,label:clean(e.innerText),aria:e.getAttribute('aria-label'),title:e.title,role:e.getAttribute('role')}));
+                const groups={}; for(const e of items){const k=String(e.className).slice(0,100);groups[k]=(groups[k]||0)+1}
+                const publicLinks=links.filter(e=>e.tagName==='A' && /\\/(place|hairshop|restaurant|hospital)\\/[0-9]+/.test(e.getAttribute('href')||'')).slice(0,5).map(e=>({path:new URL(e.href,location.href).pathname,label:clean(e.innerText)}));
+                const names=[...document.querySelectorAll('a.place_bluelink')].filter(visible).slice(0,5).map(e=>clean(e.innerText));
+                return {visible_li:items.length,li_classes:groups,visible_controls:controls,public_place_links:publicLinks,place_link_labels:names,script_types:[...document.querySelectorAll('script[type="application/json"]')].map(e=>({id:e.id,bytes:e.textContent.length})).slice(0,10)};
+              }""")
+              report["dom"]=dom;emit("LIST_DOM",dom)
+              page.wait_for_timeout(1200)
+              if blocked:raise SystemExit("ACCESS_RESTRICTION")
+              endpoint_counts=collections.Counter();roots=collections.Counter();records={};json_count=0;shapes=[]
+              def list_rows(v):
+                  if isinstance(v,list):return [x for x in v if isinstance(x,dict)]
+                  if not isinstance(v,dict):return []
+                  for k in ("businesses","restaurants","items","places","list","results"):
+                      if k in v:
+                          out=list_rows(v[k])
+                          if out:return out
+                  return []
+              for req in finished:
+                  try:
+                      res=req.response()
+                      if not res:continue
+                      endpoint_counts[(urlsplit(req.url).hostname,urlsplit(req.url).path,res.status)]+=1
+                      if res.status!=200 or "json" not in res.headers.get("content-type","").lower():continue
+                      if int(res.headers.get("content-length","0") or "0")>2000000:continue
+                      data=res.json();json_count+=1
+                      for item in data if isinstance(data,list) else [data]:
+                          if not isinstance(item,dict):continue
+                          d=item.get("data",item)
+                          if not isinstance(d,dict):continue
+                          for k,v in d.items():
+                              roots[k]+=1
+                              if k not in ("placeList","restaurants","openingRestaurants","businesses","places","items","results"):continue
+                              rows=list_rows(v)
+                              ids=[]
+                              for x in rows:
+                                  i=x.get("id") or x.get("placeId")
+                                  n=x.get("name") or x.get("placeName")
+                                  if re.fullmatch(r"[0-9]{4,20}",str(i)) and isinstance(n,str):
+                                      ids.append(str(i));records[str(i)]={"id":str(i),"name":n[:100],"root":k}
+                              shapes.append({"root":k,"path":urlsplit(req.url).path,"rows":len(rows),"valid_ids":len(set(ids))})
+                  except Exception:continue
+              report["json"]={"count":json_count,"roots":dict(roots),"endpoints":[{"host":h,"path":p,"status":s,"count":n} for (h,p,s),n in endpoint_counts.items()],"list_shapes":shapes,"list_ids":len(records),"samples":list(records.values())[:3]}
+              emit("NETWORK_LIST",report["json"])
+              out=base/"place-survey-20261204";out.mkdir(mode=0o700,exist_ok=True)
+              (out/"m15-list-structure.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+              emit("SAVED",{"file":"place-survey-20261204/m15-list-structure.json","database_modified":False})
+              if not records:raise SystemExit("LIST_JSON_NOT_CONFIRMED")
+          PY
