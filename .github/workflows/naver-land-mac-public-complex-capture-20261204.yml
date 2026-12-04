@@ -93,16 +93,7 @@ jobs:
                   emit('OVERLAY_CONTROLS',controls)
                   overlay=pg.locator('.dimmed[aria-hidden="false"]:visible')
                   if overlay.count():
-                      close=pg.locator('button:visible,a:visible,[role=button]:visible').filter(has_text=re.compile(r'^\s*(닫기|나중에 보기|건너뛰기)\s*
-                  pg.wait_for_timeout(3000);check()
-                  # Store only rendered text; no hidden fields or unmasking.
-                  rendered=pg.locator('body').inner_text(timeout=5000)
-                  save('detail-123207.json',{'guest':True,'timestamp':stamp,'rendered_text':rendered,'json_metadata':meta})
-                  emit('DETAIL_SAVED',{'text_chars':len(rendered),'file':str(root/'detail-123207.json')})
-                  emit('PUBLIC_CAPTURE_COMPLETE',{'list_rows':len(rows),'detail_pages':1,'json_metadata':len(meta)})
-              finally:cx.close()
-          PY
-))
+                      close=pg.locator('button:visible,a:visible,[role=button]:visible').filter(has_text=re.compile(r'^\s*(닫기|나중에 보기|건너뛰기)\s*$'))
                       aria=pg.locator('button[aria-label="닫기"]:visible,button[title="닫기"]:visible')
                       if close.count()==1:close.click(timeout=5000)
                       elif aria.count()==1:aria.click(timeout=5000)
