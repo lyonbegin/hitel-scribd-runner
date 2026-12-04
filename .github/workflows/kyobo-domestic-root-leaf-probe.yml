@@ -1,0 +1,120 @@
+name: Kyobo Mac domestic root and leaf count probe
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-domestic-root-leaf-probe.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Observe domestic root and two verified leaf categories
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess,time
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs,urljoin
+          from urllib.request import urlopen,Request
+          from urllib.robotparser import RobotFileParser
+          from playwright.sync_api import sync_playwright
+          host="store.kyobobook.co.kr";origin="https://"+host
+          base=Path.home()/"HITEL-Kyobo-mac";out=base/"structure-probe";out.mkdir(mode=0o700,exist_ok=True)
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-9888") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids)
+          ua="CatalogStructureResearch/1.0";policy=RobotFileParser()
+          with urlopen(Request(origin+"/robots.txt",headers={"User-Agent":ua}),timeout=15) as r:
+              if r.status!=200:raise RuntimeError("ROBOTS_UNAVAILABLE")
+              policy.parse(r.read().decode("utf-8",errors="replace").splitlines())
+          def allowed(u):return urlsplit(u).hostname==host and urlsplit(u).scheme=="https" and policy.can_fetch(ua,u)
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False,separators=(",",":")),flush=True)
+          report={};denied=[];responses=[]
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
+              page=next((p for p in b.contexts[0].pages if urlsplit(p.url).hostname==host),None)
+              if page is None:raise RuntimeError("EXISTING_KYOBO_TAB_REQUIRED")
+              def watch(r):
+                  p=urlsplit(r.url)
+                  if p.hostname!=host:return
+                  if r.status in (401,403,429) and (r.request.resource_type=="document" or "/api/" in p.path):denied.append(r.status)
+                  if r.request.resource_type in ("xhr","fetch") and r.status==200 and allowed(r.url) and re.search(r"category|class|menu|gnb|clst",p.path,re.I):responses.append(r)
+              page.on("response",watch)
+              def check():
+                  if denied:raise RuntimeError("ACCESS_RESTRICTED_"+str(denied[0]))
+                  if re.search(r"captcha|client challenge|access denied|자동입력 방지|비정상적인 접근|접근이 제한",page.title(),re.I):raise RuntimeError("CHALLENGE_STOP")
+              def wait(ms=2000):page.wait_for_timeout(ms);check()
+              def go(u):
+                  if not allowed(u):raise RuntimeError("POLICY_DENIED")
+                  responses.clear();r=page.goto(u,wait_until="domcontentloaded",timeout=30000);wait()
+                  if not r or r.status!=200 or urlsplit(page.url).hostname!=host:raise RuntimeError("NAVIGATION_FAILED")
+              def links():
+                  arr=page.locator('a[href*="/category/domestic"]').evaluate_all("""els=>els.map(a=>({url:a.href,label:(a.innerText||a.textContent||'').trim().slice(0,100),visible:!!a.getClientRects().length,cls:(a.className||'').toString().slice(0,100)}))""")
+                  seen={}
+                  for a in arr:
+                      p=urlsplit(a["url"]);m=re.fullmatch(r"/category/domestic/([0-9A-Za-z]+)/(home|all)",p.path)
+                      if p.hostname!=host or not m or not a["label"] or re.fullmatch(r"\d+|다음 페이지|이전 페이지",a["label"]):continue
+                      key=(m[1],m[2],a["label"]);seen[key]={"code":m[1],"type":m[2],"label":a["label"],"path":p.path,"visible":a["visible"],"class":a["cls"]}
+                  return list(seen.values())
+              def list_reports():
+                  result=[]
+                  for r in responses:
+                      p=urlsplit(r.url);q=parse_qs(p.query)
+                      if p.path!="/api/gw/pdt/v2/category/all":continue
+                      try:d=r.json()["data"];rows=d["tabContents"]
+                      except Exception:continue
+                      if q.get("saleCmdtDvsnCode")!=["KOR"] or not isinstance(rows,list):continue
+                      result.append({"code":q.get("saleCmdtClstCode"),"page":q.get("page"),"sort":q.get("sort"),"per":q.get("per"),"totalCount":d.get("totalCount"),"count":len(rows),"sample":[{"id":x.get("productInfo",{}).get("saleCmdtid"),"title":x.get("productInfo",{}).get("cmdtName"),"category":x.get("productInfo",{}).get("saleCmdtClstCode")} for x in rows[:3]]})
+                  return result
+              def observe_list(code,num,timeout=10000):
+                  for _ in range(timeout//500):
+                      check()
+                      matches=[x for x in list_reports() if x["code"]==[code] and x["page"]==[str(num)]]
+                      if matches:return matches
+                      wait(500)
+                  return []
+              go(origin+"/category/domestic")
+              top=links()
+              emit("DOMESTIC_ROOT",{"title":page.title(),"path":urlsplit(page.url).path,"links":len(top),"top_codes":sorted({x["code"] for x in top if len(x["code"])==2}),"top_categories":[x for x in top if len(x["code"])==2 and x["type"]=="home"]})
+              report["domestic_root"]=top
+              go(origin+"/category/domestic/0101/all")
+              discovered=links();report["child_links"]=discovered
+              for code in ("010101","010103"):
+                  candidates=[x for x in discovered if x["code"]==code and x["type"]=="home" and x["visible"]]
+                  if not candidates:emit("LEAF_SKIPPED",{"code":code,"reason":"no observed link"});continue
+                  u=origin+candidates[0]["path"]
+                  go(u)
+                  emit("LEAF_NAVIGATION",{"code":code,"path":urlsplit(page.url).path,"title":page.title(),"labels":links()[:15]})
+                  sort=page.get_by_text("판매량순",exact=True)
+                  sales=[x for x in observe_list(code,1,3000) if x["sort"]==["sel"]]
+                  if not sales and sort.count() and sort.first.is_visible():
+                      responses.clear();sort.first.click(timeout=5000);wait()
+                      sales=[x for x in observe_list(code,1,8000) if x["sort"]==["sel"]]
+                  emit("LEAF_SALES",{"code":code,"responses":sales})
+                  report[code]=sales
+                  if sales:
+                      a=sales[-1];total=a["totalCount"];per=int(a["per"][0])
+                      if isinstance(total,int) and 0<total<=700:
+                          last=(total+per-1)//per
+                          loc=page.get_by_text(str(last),exact=True)
+                          link=None
+                          for x in loc.all()[:20]:
+                              if x.is_visible() and x.evaluate("e=>e.tagName") in ("A","BUTTON"):
+                                  if x.evaluate("e=>e.tagName")=="A" and not allowed(urljoin(page.url,x.get_attribute("href") or "")):continue
+                                  link=x;break
+                          if last==1:emit("LEAF_END",{"code":code,"last":1,"count":a["count"],"totalCount":total})
+                          elif link is not None:
+                              responses.clear();link.click(timeout=5000);wait()
+                              end=observe_list(code,last,8000)
+                              emit("LEAF_END",{"code":code,"last":last,"expected_count":total-(last-1)*per,"responses":end});report[code+"_end"]=end
+                          else:emit("LEAF_END",{"code":code,"last":last,"status":"last_link_not_visible"})
+              page.bring_to_front()
+          (out/"domestic-root-leaf-probe.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+          emit("ROOT_LEAF_DONE",{"scope":"domestic","database_modified":False})
+          PY
