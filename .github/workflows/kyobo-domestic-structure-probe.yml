@@ -1,0 +1,160 @@
+name: Kyobo domestic Mac structure probe
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-domestic-structure-probe.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Inspect actual domestic categories and catalog responses without DB modification
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,time,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs,urljoin
+          from urllib.request import urlopen,Request
+          from urllib.robotparser import RobotFileParser
+          from playwright.sync_api import sync_playwright
+          home=Path.home()/"HITEL-Kyobo-mac"
+          out=home/"structure-probe";out.mkdir(mode=0o700,exist_ok=True)
+          origin="https://store.kyobobook.co.kr";host=urlsplit(origin).hostname
+          ua="CatalogStructureResearch/1.0";policy=RobotFileParser()
+          with urlopen(Request(origin+"/robots.txt",headers={"User-Agent":ua}),timeout=15) as r:
+              if r.status!=200:raise RuntimeError("ROBOTS_UNAVAILABLE")
+              policy.parse(r.read().decode("utf-8",errors="replace").splitlines())
+          def allowed(u):return urlsplit(u).scheme=="https" and urlsplit(u).hostname==host and policy.can_fetch(ua,u)
+          def route(u):
+              p=urlsplit(u)
+              if p.hostname==host and re.fullmatch(r"/category/domestic/[0-9A-Za-z]+/all",p.path):return origin+p.path
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False,separators=(",",":")),flush=True)
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(home/"chrome-9888") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids)
+          with urlopen("http://127.0.0.1:9888/json/version",timeout=5) as r:emit("MAC_CDP",{"browser":json.load(r)["Browser"],"runner":"HITEL-Kyobo-Mac"})
+          inventory={};results=[];network=[];stop=[]
+          secret=re.compile(r"token|cookie|secret|password|session|email|phone|member|account|user|authorization|tracking|customer",re.I)
+          def shape(x,depth=0):
+              if depth>=4:return type(x).__name__
+              if isinstance(x,dict):return {k:shape(v,depth+1) for k,v in x.items() if not secret.search(k)}
+              if isinstance(x,list):return {"length":len(x),"item":shape(x[0],depth+1) if x else None}
+              return type(x).__name__
+          def numeric_fields(x,path="$",depth=0):
+              if depth>4 or not isinstance(x,dict):return {}
+              result={}
+              for k,v in x.items():
+                  if secret.search(k):continue
+                  p=path+"."+k
+                  if isinstance(v,(int,float,bool)) and re.search("total|count|page|more|last|size|per",k,re.I):result[p]=v
+                  elif isinstance(v,dict):result.update(numeric_fields(v,p,depth+1))
+              return result
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
+              ctx=b.contexts[0]
+              page=next((p for p in ctx.pages if urlsplit(p.url).hostname==host or p.url=="about:blank"),None) or ctx.new_page()
+              page.bring_to_front()
+              captured=[]
+              def on_response(r):
+                  p=urlsplit(r.url)
+                  if p.hostname!=host:return
+                  if r.status in (401,403,429) and (r.request.resource_type=="document" or "/api/" in p.path):stop.append(r.status)
+                  if r.request.resource_type in ("xhr","fetch") and ("/category" in p.path or "/menu" in p.path):
+                      captured.append(r)
+              page.on("response",on_response)
+              def check():
+                  if stop:raise RuntimeError("ACCESS_RESTRICTED_"+str(stop[0]))
+                  if re.search(r"captcha|client challenge|access denied|자동입력 방지|비정상적인 접근|접근이 제한",page.title(),re.I):raise RuntimeError("CHALLENGE_STOP")
+              def visit(url):
+                  if not allowed(url):raise RuntimeError("POLICY_DENIED")
+                  captured.clear()
+                  r=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+                  page.wait_for_timeout(2500);check()
+                  if not r or r.status!=200 or urlsplit(page.url).hostname!=host:raise RuntimeError("NAVIGATION_FAILED")
+                  emit("PAGE",{"path":urlsplit(page.url).path,"status":r.status,"title":page.title()[:150]})
+              def inspect_links():
+                  links=page.locator("a[href]").evaluate_all("""els=>els.map(a=>({url:a.href,label:(a.innerText||a.textContent||'').trim(),visible:!!(a.offsetWidth||a.offsetHeight||a.getClientRects().length)}))""")
+                  found={}
+                  for a in links:
+                      u=route(a["url"]);label=a["label"]
+                      if not u or not label:continue
+                      item=found.setdefault(u,{"url":u,"labels":[],"visible":False})
+                      if label[:100] not in item["labels"]:item["labels"].append(label[:100])
+                      item["visible"]|=a["visible"]
+                      inventory[u]=item
+                  crumbs=page.locator('[aria-label="breadcrumb" i], .breadcrumb, .breadcrumb_wrap, .breadcrumb_list').all_inner_texts()
+                  emit("CATEGORY_LINKS",{"count":len(found),"visible":sum(a["visible"] for a in found.values()),"sample":list(found.values())[:35],"breadcrumbs":[x[:500] for x in crumbs[:4]]})
+                  return found
+              def inspect_responses(phase,code=None,n=None):
+                  ids=[];matched=None
+                  for r in list(captured):
+                      p=urlsplit(r.url);q=parse_qs(p.query)
+                      if r.status!=200 or not allowed(r.url) or r.request.method!="GET":continue
+                      if "json" not in r.headers.get("content-type","").lower():continue
+                      # Only retain public catalog/category structure, no accounts or credentials.
+                      try:d=r.json()
+                      except Exception:continue
+                      if not isinstance(d,dict):continue
+                      item={"phase":phase,"path":p.path,"status":r.status,"query_keys":sorted(q),"schema":shape(d),"numeric_fields":numeric_fields(d)}
+                      network.append(item)
+                      if p.path=="/api/gw/pdt/v2/category/all":
+                          rows=d.get("data",{}).get("tabContents")
+                          if not isinstance(rows,list):continue
+                          meta={k:q.get(k,[]) for k in ("page","per","sort","saleCmdtClstCode","saleCmdtDvsnCode","soldOutExcludeYn")}
+                          sample=[{"title":str(x.get("productInfo",{}).get("cmdtName",""))[:200],"id":str(x.get("productInfo",{}).get("saleCmdtid",""))[:100],"category":str(x.get("productInfo",{}).get("saleCmdtClstCode",""))[:50]} for x in rows if isinstance(x,dict)]
+                          report={"phase":phase,"path":p.path,"params":meta,"count":len(rows),"numeric_fields":item["numeric_fields"],"sample":sample[:3],"product_keys":sorted({k for x in rows if isinstance(x,dict) for k in (x.get("productInfo") or {}) if not secret.search(k)})}
+                          emit("CATALOG_JSON",report)
+                          if (code is None or q.get("saleCmdtClstCode")==[code]) and (n is None or q.get("page")==[str(n)]) and q.get("saleCmdtDvsnCode")==["KOR"]:
+                              matched=report;ids=[x["id"] for x in sample if x["id"]]
+                              # Save metadata-only sample rows locally for later field review.
+                              (out/(phase+".json")).write_text(json.dumps({"report":report,"rows":sample},ensure_ascii=False,indent=2),encoding="utf-8")
+                      else:
+                          emit("CATEGORY_RESPONSE",{"phase":phase,"path":p.path,"keys":list(d),"data_keys":list(d.get("data",{}))[:40] if isinstance(d.get("data"),dict) else [],"numeric_fields":item["numeric_fields"]})
+                  return matched,ids
+              seed=origin+"/category/domestic/01/all"
+              visit(seed);links=inspect_links();inspect_responses("initial")
+              # Use the visible sort control, not a guessed internal API request.
+              captured.clear()
+              loc=page.get_by_text("판매량순",exact=True)
+              if loc.count() and loc.first.is_visible():
+                  loc.first.click(timeout=5000);page.wait_for_timeout(2500);check()
+                  emit("SORT_CLICK",{"label":"판매량순","path":urlsplit(page.url).path})
+              else:emit("SORT_CONTROL",{"status":"not_visible"})
+              first,ids1=inspect_responses("sales_page1","01",1)
+              # A previously verified public page URL is a fallback only for observing page 2.
+              captured.clear()
+              next_link=page.locator('a[href*="page=2"]').filter(has_text=re.compile(r"^\s*2\s*$"))
+              if next_link.count() and next_link.first.is_visible():
+                  next_link.first.click(timeout=5000);page.wait_for_timeout(2500);check();emit("PAGE2_ACTION",{"method":"visible_link"})
+              else:
+                  visit(seed+"?page=2&sort=sel");emit("PAGE2_ACTION",{"method":"verified_public_page_url"})
+              second,ids2=inspect_responses("sales_page2","01",2)
+              emit("PAGE_COMPARISON",{"page1":len(ids1),"page2":len(ids2),"same_ids":len(set(ids1)&set(ids2)),"both_verified":bool(first and second and first["params"]["sort"]==["sel"] and second["params"]["sort"]==["sel"])})
+              # Select one observed child through an ordinary visible link, using the observed route only.
+              children=[a for u,a in links.items() if u.split("/")[-2].startswith("01") and u.split("/")[-2]!="01" and a["visible"]]
+              if children:
+                  child=children[0];u=child["url"]
+                  if allowed(u):
+                      captured.clear()
+                      link=page.locator("a[href]").filter(has_text=child["labels"][0])
+                      chosen=None
+                      for l in link.all()[:30]:
+                          if l.is_visible() and route(urljoin(page.url,l.get_attribute("href") or ""))==u:chosen=l;break
+                      if chosen:
+                          chosen.click(timeout=5000);page.wait_for_timeout(2500);check();method="visible_child_link"
+                      else:visit(u);method="observed_child_url"
+                      emit("CHILD_ACTION",{"method":method,"target":child,"landed":urlsplit(page.url).path})
+                      inspect_links();inspect_responses("child",u.split("/")[-2])
+              else:emit("CHILD_ACTION",{"status":"no_visible_child_link"})
+              page.bring_to_front()
+          (out/"inventory.json").write_text(json.dumps(list(inventory.values()),ensure_ascii=False,indent=2),encoding="utf-8")
+          (out/"network_schema.json").write_text(json.dumps(network,ensure_ascii=False,indent=2),encoding="utf-8")
+          emit("PROBE_DONE",{"domestic_routes_observed":len(inventory),"network_schema_count":len(network),"database_modified":False,"other_services_visited":False})
+          PY
