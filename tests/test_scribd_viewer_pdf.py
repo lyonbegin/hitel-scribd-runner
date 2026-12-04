@@ -1,4 +1,6 @@
 import ast, asyncio, collections, contextlib, io, json, os, sys, tempfile, threading, unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -66,6 +68,21 @@ class LocalTests(unittest.TestCase):
             dashboard.update('TAB_ASSIGNED','200',{'target_id':'tab-a'})
         self.assertIn('\x1b[4A',output.getvalue())
         self.assertIn('200',output.getvalue())
+    def test_closed_worker_tab_is_replaced_and_returned_to_pool(self):
+        async def scenario():
+            with tempfile.TemporaryDirectory() as d:
+                closed=Mock();closed.is_closed.return_value=True
+                replacement=Mock();replacement.is_closed.return_value=False;replacement.on=Mock()
+                context=SimpleNamespace(new_page=AsyncMock(return_value=replacement),pages=[])
+                pool=v.TabPool(context,d,SimpleNamespace(emit=Mock()),limit=1)
+                pool.pages['closed']={'page':closed,'doc':''};pool.queue.put_nowait(('closed',closed))
+                pool.target_id=AsyncMock(return_value='replacement')
+                async with pool.lease('123') as page:self.assertIs(page,replacement)
+                self.assertEqual(pool.queue.qsize(),1)
+                target,page=pool.queue.get_nowait()
+                self.assertEqual(target,'replacement');self.assertIs(page,replacement)
+                self.assertIsNone(pool.fatal)
+        asyncio.run(scenario())
     def test_pdf_verification_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);paths=[]

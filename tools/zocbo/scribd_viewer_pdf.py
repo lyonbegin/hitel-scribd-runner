@@ -9,7 +9,7 @@ from urllib.parse import urlparse, unquote
 import httpx
 from PIL import Image
 
-VERSION = '8.2'
+VERSION = '8.3'
 SCHEMA = 5
 PAGE_SELECTOR = '.outer_page[id^="outer_page_"]'
 
@@ -171,6 +171,13 @@ PAGE_EVENT_JS = """({number, timeoutMs}) => new Promise((resolve,reject) => {
   }
 })"""
 
+PAGE_RELEASE_JS = """number => {
+  const outer=document.getElementById('outer_page_'+number);
+  const root=outer?.querySelector('.newpage');
+  if(root)root.remove();
+  return true;
+}"""
+
 class TabSafetyError(RuntimeError):
     pass
 
@@ -235,7 +242,7 @@ class StageLog:
     def emit(self, stage, document_id='', **data):
         self.dashboard.update(stage,document_id,data)
         logged={'DOCUMENT_START','DOCUMENT_END','DOCUMENT_CANCELLED','IMAGE_RETRY','IMAGE_FAILED',
-                'TAB_RESET_FAILED','POPUP_CLOSE_FAILED','TAB_STATE_CHANGED'}
+                'TAB_RESET_FAILED','POPUP_CLOSE_FAILED','TAB_STATE_CHANGED','TAB_REPLACED','TAB_REPLACE_FAILED'}
         if stage not in logged:return
         record={'utc':datetime.now(timezone.utc).isoformat(timespec='milliseconds'),
                 'pid':os.getpid(),'run_id':self.run_id,'version':VERSION,
@@ -298,6 +305,19 @@ class TabPool:
                 self.log.emit('POPUP_CLOSE_FAILED',error=type(exc).__name__)
         task=asyncio.create_task(close_popup());self.popup_tasks.add(task)
         task.add_done_callback(self.popup_tasks.discard)
+    async def open_worker(self):
+        page=await bounded(self.context.new_page(),10,'TAB_OPEN')
+        try:tid=await self.target_id(page)
+        except BaseException:
+            await bounded(page.close(),5,'UNREGISTERED_TAB_CLOSE');raise
+        page.on('popup',self.popup)
+        self.pages[tid]={'page':page,'doc':''};self.persist()
+        return tid,page
+    async def replace_worker(self,tid,doc):
+        self.pages.pop(tid,None);self.persist()
+        new_tid,new_page=await self.open_worker()
+        self.log.emit('TAB_REPLACED',doc,old_target=tid,new_target=new_tid)
+        return new_tid,new_page
     async def start(self):
         # Recover only target IDs registered by this saver, and only if the user
         # has not navigated them to another document/site.
@@ -325,28 +345,28 @@ class TabPool:
         self.log.emit('TAB_BUDGET',existing_tabs=existing,worker_tabs=capacity,total_tabs_after=existing+capacity)
         try:
             for _ in range(capacity):
-                page=await bounded(self.context.new_page(),10,'TAB_OPEN')
-                try:tid=await self.target_id(page)
-                except BaseException:
-                    await bounded(page.close(),5,'UNREGISTERED_TAB_CLOSE');raise
-                page.on('popup',self.popup)
-                self.pages[tid]={'page':page,'doc':''};self.persist();self.queue.put_nowait((tid,page))
+                tid,page=await self.open_worker();self.queue.put_nowait((tid,page))
         except BaseException:
             await self.close();raise
         return len(self.pages)
     @contextlib.asynccontextmanager
     async def lease(self,doc):
         if self.fatal:raise TabSafetyError(self.fatal)
-        tid,page=await bounded(self.queue.get(),60,'TAB_SLOT')
+        tid,page=await self.queue.get()
+        if page.is_closed():
+            tid,page=await self.replace_worker(tid,doc)
         try:
-            if page.is_closed():
-                self.fatal='TAB_STATE_CHANGED: 작업 탭이 닫혔습니다.';raise TabSafetyError(self.fatal)
             self.pages[tid]['doc']=doc;self.persist();self.log.emit('TAB_ASSIGNED',doc,target_id=tid)
             yield page
         finally:
-            # The next lease navigates directly to its document. Keep the last
-            # document ID registered for crash recovery until then.
-            self.queue.put_nowait((tid, page))
+            if page.is_closed():
+                try:tid,page=await self.replace_worker(tid,doc)
+                except Exception as exc:
+                    self.log.emit('TAB_REPLACE_FAILED',doc,error=type(exc).__name__)
+                    if not any(not row['page'].is_closed() for row in self.pages.values()):
+                        self.fatal='TAB_REPLACE_FAILED';raise TabSafetyError(self.fatal) from None
+                    page=None
+            if page is not None:self.queue.put_nowait((tid,page))
     async def close(self):
         failures=[]
         if self.popup_tasks:
@@ -384,7 +404,8 @@ class EventEngine:
     def __init__(self,context,work,limit=3):
         self.context=context;self.work=Path(work);self.log=StageLog(work);self.pool=TabPool(context,work,self.log,limit)
         self.images=asyncio.Semaphore(8);self.pdf=asyncio.Semaphore(1)
-        self.processes=ProcessPoolExecutor(max_workers=2,mp_context=multiprocessing.get_context('spawn'))
+        self.processes=ProcessPoolExecutor(max_workers=2,mp_context=multiprocessing.get_context('spawn'),
+                                           max_tasks_per_child=100)
         self.client=httpx.AsyncClient(timeout=httpx.Timeout(15,connect=10),follow_redirects=True,
                                      limits=httpx.Limits(max_connections=8,max_keepalive_connections=8))
     async def start(self):return await self.pool.start()
@@ -463,9 +484,11 @@ class EventEngine:
                     self.log.emit('VIEWER_READY',doc,total=total,reused=len(valid))
                     for number in range(1,total+1):
                         result['current_page']=number
+                        release_page=False
                         if number in valid:
                             record=state['pages'][str(number)];self.log.emit('PAGE_REUSED',doc,page=number,total=total)
                         else:
+                            release_page=True
                             self.log.emit('PAGE_LOAD_REQUEST',doc,page=number,total=total)
                             data=await bounded(page.evaluate(PAGE_EVENT_JS,{'number':number,'timeoutMs':int(timeout*1000)}),timeout+2,'PAGE_LOAD')
                             if data.get('deleted'):raise DocumentDeletedError('DOCUMENT_DELETED: visible deletion notice')
@@ -482,6 +505,7 @@ class EventEngine:
                             layout=record.get('layout')
                             if len(record['images'])>1 and not layout:
                                 data=await bounded(page.evaluate(PAGE_EVENT_JS,{'number':number,'timeoutMs':int(timeout*1000)}),timeout+2,'PAGE_LAYOUT')
+                                release_page=True
                                 layout=record['layout']=data.get('layout')
                             page_record=await self.cpu_job({'kind':'page','cache':str(cache),'number':number,
                                                             'images':record['images'],'layout':layout},60)
@@ -490,6 +514,9 @@ class EventEngine:
                         result['captured_pages']=number
                         if number%5==0 or number==total:
                             atomic_json(checkpoint,state,durable=False)
+                        if release_page:
+                            with contextlib.suppress(Exception):
+                                await bounded(page.evaluate(PAGE_RELEASE_JS,number),2,'PAGE_RELEASE')
                     if await bounded(page.evaluate(DELETION_JS),5,'DELETION_CHECK'):raise DocumentDeletedError('DOCUMENT_DELETED: visible deletion notice')
                 # Release the tab before PDF assembly.
                 result['expected_pdf_pages']=len(paths)
