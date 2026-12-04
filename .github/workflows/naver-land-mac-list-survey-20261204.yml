@@ -1,0 +1,92 @@
+name: Naver Land Mac list-only observation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-list-survey-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Observe normal browser UI and list-response metadata only
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re
+          from urllib.parse import urlsplit,parse_qsl
+          from playwright.sync_api import sync_playwright
+          hosts={'new.land.naver.com','fin.land.naver.com'}
+          blocked=[]
+          events=[]
+          def out(tag,value):
+              print(tag+' '+json.dumps(value,ensure_ascii=False),flush=True)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+              pages=[q for c in b.contexts for q in c.pages if urlsplit(q.url).hostname in hosts]
+              if len(pages)!=1: raise SystemExit('ONE_NAVER_TAB_REQUIRED')
+              page=pages[0]
+              def check():
+                  if blocked: raise SystemExit('ACCESS_RESTRICTION_STOP')
+                  if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한',page.locator('body').inner_text(timeout=5000),re.I): raise SystemExit('CHALLENGE_STOP')
+              def response(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in hosts or r.request.resource_type not in ('xhr','fetch'):return
+                  if r.status in (401,403,429):
+                      blocked.append(r.status)
+                      out('DENIAL',{'path':u.path,'status':r.status})
+              def finished(req):
+                  if blocked:return
+                  u=urlsplit(req.url)
+                  if u.hostname not in hosts or req.resource_type not in ('xhr','fetch'):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or 'json' not in r.headers.get('content-type','').lower(): return
+                      if int(r.headers.get('content-length','0') or '0')>2000000:return
+                      body=r.json()
+                      data={'path':u.path,'query_keys':sorted(set(k for k,v in parse_qsl(u.query))),'status':r.status}
+                      if isinstance(body,dict):
+                          data['keys']=list(body)[:20]
+                          rows=body.get('articleList')
+                          if isinstance(rows,list):
+                              data['count']=len(rows)
+                              data['isMoreData']=body.get('isMoreData')
+                              data['id_count']=len({str(x.get('articleNo')) for x in rows if isinstance(x,dict) and x.get('articleNo')})
+                          for k,v in body.items():
+                              if isinstance(v,list) and k!='articleList':data.setdefault('array_sizes',{})[k]=len(v)
+                      elif isinstance(body,list):data['array_count']=len(body)
+                      events.append(data)
+                      out('JSON_META',data)
+                  except Exception: pass
+              out('CONNECTED',{'tabs':len(pages),'path':urlsplit(page.url).path})
+              check()
+              page.on('response',response)
+              page.on('requestfinished',finished)
+              def ui(label):
+                  check()
+                  v=page.evaluate("""() => {
+                    const vis=e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+                    const controls=[...document.querySelectorAll('button,select,input,[role=button],[role=checkbox],label,a')].filter(vis).map(e=>({tag:e.tagName,id:e.id||'',cl:typeof e.className==='string'?e.className.slice(0,100):'',text:(e.getAttribute('aria-label')||e.innerText||e.getAttribute('placeholder')||'').trim().replace(/\s+/g,' ').slice(0,70),checked:e.checked??e.getAttribute('aria-checked'),pressed:e.getAttribute('aria-pressed')})).filter(x=>/지역|서울|강서|등촌|아파트|빌라|연립|오피스텔|주택|원룸|상가|사무실|토지|공장|창고|매매|전세|월세|전체|매물|더보기/.test(x.text)).slice(0,100);
+                    const scroll=[...document.querySelectorAll('div,ul,section')].filter(e=>vis(e)&& e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)).map(e=>({tag:e.tagName,id:e.id||'',cl:typeof e.className==='string'?e.className.slice(0,120):'',h:e.clientHeight,sh:e.scrollHeight,top:e.scrollTop,rows:e.querySelectorAll('a.item_link').length})).slice(0,15);
+                    return {controls,scroll,visibleListingLinks:document.querySelectorAll('a.item_link').length};
+                  }""")
+                  out(label,v)
+                  return v
+              ui('UI_BEFORE')
+              page.reload(wait_until='domcontentloaded',timeout=30000)
+              page.wait_for_timeout(3000)
+              before=ui('UI_AFTER_RELOAD')
+              candidates=[x for x in before['scroll'] if x['rows']>0]
+              if len(candidates)==1:
+                  page.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
+                  page.wait_for_timeout(3000)
+                  ui('UI_AFTER_ONE_SCROLL')
+              else: out('SCROLL_NOT_TESTED',{'candidates':len(candidates)})
+              check()
+              out('OBSERVATION_END',{'json_responses':len(events),'list_responses':sum('id_count' in e for e in events),'denials':len(blocked)})
+          PY
