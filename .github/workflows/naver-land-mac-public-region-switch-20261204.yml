@@ -130,7 +130,24 @@ jobs:
                       pg.wait_for_timeout(1000);check()
                       if any(x['kind']=='list' and x['metadata'].get('filters',{}).get('cortarNo')=='1150010100' for x in structured[before:]):break
                   found=[x for x in structured[before:] if x['kind']=='list' and x['metadata'].get('filters',{}).get('cortarNo')=='1150010100']
-                  if not found:raise RuntimeError('REGION_CODE_NOT_CONFIRMED')
+                  if not found:
+                      check()
+                      u=urlsplit(pg.url)
+                      controls=pg.locator('button:visible,a:visible,[role=button]:visible').evaluate_all("""es=>es.map(e=>({text:(e.innerText||e.getAttribute('aria-label')||'').trim().replace(/\s+/g,' ').slice(0,70),cls:typeof e.className==='string'?e.className.slice(0,100):''})).filter(x=>/염창동|지역|매물보기|매물 보기|지도|목록/.test(x.text)&&!x.cls.includes('item_link')&&x.text.length<65).slice(0,30)""")
+                      emit('REGION_AFTER_SELECTION',{'path':u.path,'map_position':parse_qs(u.query).get('ms'),'controls':controls})
+                      region_visible=any('염창동' in x['text'] for x in controls)
+                      if region_visible:
+                          houses=pg.locator('.lnb_item:visible').filter(has_text=re.compile(r'^빌라주택$'))
+                          if houses.count()==1:
+                              houses.click(timeout=5000);pg.wait_for_timeout(3000);check()
+                              office=pg.locator('.lnb_item:visible').filter(has_text=re.compile(r'^상가업무공장토지$'))
+                              if office.count()==1:
+                                  before=len(structured);office.click(timeout=5000)
+                                  for _ in range(10):
+                                      pg.wait_for_timeout(1000);check()
+                                      found=[x for x in structured[before:] if x['kind']=='list' and x['metadata'].get('filters',{}).get('cortarNo')=='1150010100']
+                                      if found:break
+                      if not found:raise RuntimeError('REGION_CODE_NOT_CONFIRMED')
                   entry=found[-1]
                   visible=pg.locator('a.item_link:visible').evaluate_all("es=>es.map(e=>({text:e.innerText}))")
                   save('region-1150010100-offices-page-1.json',{'guest':True,'public_projection':entry,'visible_rows':visible})
