@@ -24,6 +24,7 @@ jobs:
           hosts={'land.naver.com','new.land.naver.com','fin.land.naver.com'}
           blocked=[]
           events=[]
+          ids_by_page={}
           def out(tag,value):
               print(tag+' '+json.dumps(value,ensure_ascii=False),flush=True)
           with sync_playwright() as p:
@@ -56,7 +57,23 @@ jobs:
                           if isinstance(rows,list):
                               data['count']=len(rows)
                               data['isMoreData']=body.get('isMoreData')
-                              data['id_count']=len({str(x.get('articleNo')) for x in rows if isinstance(x,dict) and x.get('articleNo')})
+                              ids={str(x.get('articleNo')) for x in rows if isinstance(x,dict) and x.get('articleNo')}
+                              data['id_count']=len(ids)
+                              if u.path=='/api/articles':
+                                  q=dict(parse_qsl(u.query,keep_blank_values=True))
+                                  page_no=q.get('page','unknown')
+                                  ids_by_page.setdefault(page_no,set()).update(ids)
+                                  data['filters']={k:q.get(k) for k in ('page','cortarNo','realEstateType','priceType','sameAddressGroup','showArticle') if k in q}
+                                  data['mapExposedCount']=body.get('mapExposedCount')
+                                  data['nonMapExposedIncluded']=body.get('nonMapExposedIncluded')
+                                  from pathlib import Path
+                                  dst=Path.home()/'HITEL-NaverLand'/'list-survey-20261204'
+                                  dst.mkdir(parents=True,exist_ok=True)
+                                  if re.fullmatch(r'[0-9]+',page_no):
+                                      temp=dst/('office-page-'+page_no+'.json.tmp')
+                                      temp.write_text(json.dumps(body,ensure_ascii=False),encoding='utf-8')
+                                      temp.replace(dst/('office-page-'+page_no+'.json'))
+                                      data['sample_saved']=True
                           for k,v in body.items():
                               if isinstance(v,list) and k!='articleList':data.setdefault('array_sizes',{})[k]=len(v)
                       elif isinstance(body,list):data['array_count']=len(body)
@@ -77,24 +94,28 @@ jobs:
                   }""")
                   out(label,v)
                   return v
-              def controls(label):
-                  ui(label)
-                  out('ALL_RELEVANT_CONTROLS',page.evaluate("""() => [...document.querySelectorAll('button,a,[role=button],label,input')].filter(e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden').map(e=>({tag:e.tagName,cls:typeof e.className==='string'?e.className.slice(0,120):'',text:(e.getAttribute('aria-label')||e.innerText||e.getAttribute('title')||'').trim().replace(/\\s+/g,' ').slice(0,80),pressed:e.getAttribute('aria-pressed'),checked:e.getAttribute('aria-checked'),title:e.getAttribute('title')})).filter(x=>x.text&&(/filter|lnb|list|article|marker|map|region/.test(x.cls)||/거래|매매|전세|월세|전체|목록|지역|매물/.test(x.text))).slice(0,100)"""))
-              controls('UI_MAP_CURRENT')
-              for name in ['빌라주택','원룸투룸','상가업무공장토지']:
-                  check()
-                  loc=page.locator('.lnb_item:visible').filter(has_text=re.compile('^'+name.replace('','')+'$'))
-                  if loc.count()!=1:
-                      loc=page.locator('.lnb_item:visible').filter(has_text=re.compile('\\s*'.join(list(name))))
-                  if loc.count()!=1:
-                      out('CATEGORY_UNAVAILABLE',{'name':name,'count':loc.count()})
-                      continue
-                  out('CATEGORY_BEGIN',{'name':name})
-                  loc.click(timeout=8000)
-                  page.wait_for_timeout(4000)
-                  check()
-                  controls('UI_CATEGORY')
-                  out('CATEGORY_END',{'name':name,'path':urlsplit(page.url).path})
+              out('FILTERS',page.locator('.filter_type:visible').evaluate_all("""es=>es.map(e=>({name:e.innerText.trim(),pressed:e.getAttribute('aria-pressed')}))"""))
+              page.reload(wait_until='domcontentloaded',timeout=30000)
+              page.wait_for_timeout(4000)
+              check()
+              sc=page.locator('.item_list.item_list--article:visible')
+              if sc.count()!=1: raise SystemExit('LIST_CONTAINER_NOT_UNIQUE')
+              def scstate():
+                  return sc.evaluate("""e=>({top:e.scrollTop,height:e.clientHeight,scrollHeight:e.scrollHeight,rows:e.querySelectorAll('a.item_link').length})""")
+              out('SCROLL_BEFORE',scstate())
+              sc.evaluate('e=>e.scrollTo(0,e.scrollHeight)')
+              page.wait_for_timeout(4000)
+              check()
+              out('SCROLL_AFTER',scstate())
+              if len(ids_by_page)>1:
+                  keys=list(ids_by_page)
+                  out('LIST_COMPARISON',{'pages':keys,'counts':{k:len(v) for k,v in ids_by_page.items()},'overlap_first_last':len(ids_by_page[keys[0]]&ids_by_page[keys[-1]])})
+              trade=page.get_by_role('button',name='거래방식',exact=True)
+              if trade.count()==1 and trade.is_visible():
+                  trade.click(timeout=5000)
+                  page.wait_for_timeout(500)
+                  out('TRADE_OPTIONS',page.evaluate("""() => [...document.querySelectorAll('button,label,input,[role=checkbox]')].filter(e=>e.getClientRects().length).map(e=>({name:(e.innerText||e.getAttribute('aria-label')||'').trim(),checked:e.checked??e.getAttribute('aria-checked'),pressed:e.getAttribute('aria-pressed'),cls:typeof e.className==='string'?e.className:''})).filter(x=>/^(전체|매매|전세|월세|단기임대)$/.test(x.name)).slice(0,20)"""))
+                  trade.click(timeout=5000)
               check()
               out('OBSERVATION_END',{'json_responses':len(events),'list_responses':sum('id_count' in e for e in events),'denials':len(blocked)})
           PY
