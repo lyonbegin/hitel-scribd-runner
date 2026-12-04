@@ -1,0 +1,20 @@
+name: Naver Land Mac domain redirect check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-domain-redirect-check-20261204.yml]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check root redirect headers only
+        shell: bash
+        run: |
+          set -euo pipefail
+          for host in fin.land.naver.com new.land.naver.com; do
+            echo "[ROOT_HOST] $host"
+            curl -sS -I --max-time 15 "https://$host/" | awk 'tolower($0) ~ /^http\// || tolower($0) ~ /^location:/ {gsub(/\r/,""); sub(/\?.*/,""); print}'
+          done
