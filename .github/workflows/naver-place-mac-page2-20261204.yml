@@ -1,0 +1,115 @@
+name: HITEL Naver Place Mac page 2 M16
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-page2-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  probe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Click the observed second-page control and verify list response
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,collections,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"WRONG_PROFILE"
+          hosts={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com"}
+          blocked=[];finished=[];documents=[]
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False,separators=(",",":")),flush=True)
+          def check(page):
+              if blocked or any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):raise SystemExit("ACCESS_RESTRICTION")
+          def snapshot(frame):
+              return frame.evaluate("""() => {
+                const rows=[...document.querySelectorAll('li.p0FrU.hpMQd')].filter(e=>e.getClientRects().length);
+                const labels=rows.map(e=>{const a=e.querySelector('a');return ((a?.innerText||e.innerText.split('\\n')[0]||'').trim().split('\\n')[0]).slice(0,80)});
+                const ids=rows.map(e=>[e.getAttribute('data-place-id'),e.getAttribute('data-id'),...Array.from(e.querySelectorAll('a[href]')).map(a=>(a.getAttribute('href')||'').match(/\\/(?:place|hairshop)\\/(\\d+)/)?.[1])].find(x=>x&&/^\\d+$/.test(x))||null);
+                return {count:rows.length,labels,ids,selected:[...document.querySelectorAll('a[aria-current],button[aria-current]')].map(a=>a.innerText.trim()).slice(0,8)};
+              }""")
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              if len(pages)!=1:raise SystemExit("EXPECTED_ONE_MAP_TAB")
+              page=pages[0];frame=page.frame(name="searchIframe")
+              if not frame or urlsplit(frame.url).hostname!="pcmap.place.naver.com" or urlsplit(frame.url).path!="/hairshop/list":raise SystemExit("M15_HAIRSHOP_FRAME_REQUIRED")
+              q=parse_qs(urlsplit(frame.url).query)
+              if not any("등촌동" in s and "미용실" in s for s in q.get("query",[])+q.get("searchText",[])):raise SystemExit("M15_QUERY_REQUIRED")
+              if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",frame.locator("body").inner_text(timeout=3000)):raise SystemExit("VISIBLE_RESTRICTION")
+              before=snapshot(frame);emit("PAGE1_DOM",{"count":before["count"],"sample_labels":before["labels"][:3],"id_count":sum(bool(x) for x in before["ids"])})
+              if not before["count"]:raise SystemExit("PAGE1_ROWS_MISSING")
+              def observe(r):
+                  if urlsplit(r.url).hostname not in hosts or r.request.resource_type not in ("document","xhr","fetch"):return
+                  if r.status in (401,403,429):blocked.append(r.status)
+                  if r.request.resource_type=="document":documents.append({"host":urlsplit(r.url).hostname,"path":urlsplit(r.url).path,"status":r.status})
+              def done(req):
+                  if urlsplit(req.url).hostname in hosts and req.resource_type in ("xhr","fetch"):finished.append(req)
+              page.context.on("response",observe);page.context.on("requestfinished",done)
+              candidates=[x for x in frame.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
+              if len(candidates)!=1:raise SystemExit("PAGE2_CONTROL_NOT_UNIQUE")
+              candidates[0].click(timeout=6000);emit("PAGE2_CLICK",{"label":"2"})
+              after=before
+              for _ in range(24):
+                  page.wait_for_timeout(500);check(page)
+                  frame=page.frame(name="searchIframe")
+                  if not frame:continue
+                  try:
+                      after=snapshot(frame)
+                      if after["count"] and after["labels"]!=before["labels"]:break
+                  except Exception:continue
+              page.wait_for_timeout(1000);check(page)
+              if not frame or re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",frame.locator("body").inner_text(timeout=3000)):raise SystemExit("VISIBLE_RESTRICTION")
+              records={};roots=collections.Counter();ops=[];paths=collections.Counter();counts=[]
+              for req in finished:
+                  try:
+                      r=req.response()
+                      if not r:continue
+                      u=urlsplit(req.url);paths[(u.hostname,u.path,r.status)]+=1
+                      if r.status!=200 or "json" not in r.headers.get("content-type","").lower():continue
+                      if int(r.headers.get("content-length","0") or "0")>2000000:continue
+                      data=r.json()
+                      if u.path=="/graphql" and req.method=="POST":
+                          payload=req.post_data_json
+                          for op in payload if isinstance(payload,list) else [payload]:
+                              if not isinstance(op,dict):continue
+                              v=op.get("variables",{});i=v.get("input",{}) if isinstance(v,dict) else {}
+                              ops.append({"operation":op.get("operationName"),"start":i.get("start"),"display":i.get("display"),"variable_keys":sorted(v) if isinstance(v,dict) else []})
+                      for item in data if isinstance(data,list) else [data]:
+                          if not isinstance(item,dict):continue
+                          d=item.get("data",{})
+                          if not isinstance(d,dict):continue
+                          for k,v in d.items():
+                              roots[k]+=1
+                              if k not in ("placeList","restaurants","openingRestaurants") or not isinstance(v,dict):continue
+                              group=v.get("businesses",v)
+                              rows=group.get("items",[]) if isinstance(group,dict) else []
+                              if not isinstance(rows,list):continue
+                              valid=0
+                              for x in rows:
+                                  if not isinstance(x,dict):continue
+                                  pid=x.get("id") or x.get("placeId");name=x.get("name") or x.get("placeName")
+                                  if re.fullmatch(r"[0-9]{4,20}",str(pid)) and isinstance(name,str):
+                                      records[str(pid)]={"id":str(pid),"name":name[:100],"root":k};valid+=1
+                              counts.append({"root":k,"returned_rows":len(rows),"valid_rows":valid,"total":group.get("total") if isinstance(group,dict) else None})
+                  except Exception:continue
+              changed=bool(after["count"] and after["labels"]!=before["labels"])
+              overlap=len(set(before["labels"])&set(after["labels"]))
+              report={"page1_count":before["count"],"page2_count":after["count"],"display_changed":changed,"label_overlap":overlap,"page2_samples":after["labels"][:3],"page2_dom_id_count":sum(bool(x) for x in after["ids"]),"list_json_ids":len(records),"json_samples":list(records.values())[:3],"list_counts":counts,"graphql_operations":ops,"roots":dict(roots),"documents":documents,"endpoints":[{"host":h,"path":p,"status":s,"count":n} for (h,p,s),n in paths.items()]}
+              emit("PAGE2_RESULT",report)
+              out=base/"place-survey-20261204";out.mkdir(mode=0o700,exist_ok=True)
+              (out/"m16-page2.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+              emit("SAVED",{"file":"place-survey-20261204/m16-page2.json","database_modified":False})
+              if not changed:raise SystemExit("PAGE_CHANGE_NOT_VERIFIED")
+              if not records:raise SystemExit("PAGE2_JSON_LIST_NOT_OBSERVED")
+          PY
