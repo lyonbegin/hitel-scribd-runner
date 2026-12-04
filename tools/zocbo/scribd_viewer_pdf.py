@@ -279,16 +279,9 @@ class TabPool:
             self.pages[tid]['doc']=doc;self.persist();self.log.emit('TAB_ASSIGNED',doc,target_id=tid)
             yield page
         finally:
-            # Navigation destroys pending JS observers/promises without waiting
-            # on a stalled global callback. Never create a replacement if reset fails.
-            try:
-                if not page.is_closed():await bounded(page.goto('about:blank',wait_until='commit',timeout=5000),7,'TAB_RESET')
-                else:raise TabSafetyError('TAB_CLOSED_EXTERNALLY')
-                self.pages[tid]['doc']='';self.persist();self.queue.put_nowait((tid,page))
-            except Exception as exc:
-                self.fatal='TAB_RESET_FAILED';self.log.emit('TAB_RESET_FAILED',doc,error=type(exc).__name__)
-                with contextlib.suppress(Exception):await self.force_close(page,tid)
-                raise TabSafetyError(self.fatal) from None
+            # The next lease navigates directly to its document. Keep the last
+            # document ID registered for crash recovery until then.
+            self.queue.put_nowait((tid, page))
     async def close(self):
         failures=[]
         if self.popup_tasks:
@@ -411,7 +404,7 @@ class EventEngine:
                         paths.extend(str(cache/r['file']) for r in record['images'])
                         result['captured_pages']=number
                     if await bounded(page.evaluate(DELETION_JS),5,'DELETION_CHECK'):raise DocumentDeletedError('DOCUMENT_DELETED: visible deletion notice')
-                # Tab is reset/reused before PDF assembly; no new tab is created.
+                # Release the tab before PDF assembly.
                 result['expected_pdf_pages']=len(paths)
                 self.log.emit('PDF_SLOT_WAIT',doc,images=len(paths))
                 async with asyncio.timeout(240):
