@@ -1,0 +1,63 @@
+name: Naver Land Mac public queue checkpoint
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-public-queue-checkpoint-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Checkpoint all-region queue from existing verified guest captures
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,datetime,os
+          from pathlib import Path
+          from collections import Counter
+          home=Path.home()/'HITEL-NaverLand'
+          base=home/'public-capture-20261204'
+          queue=home/'seoul-capture-20261204'/'tasks.json'
+          tasklist=json.loads(queue.read_text())['tasks']
+          bykey={}
+          for folder in (base/'category-pages',base/'regions'/'1150010300'):
+              if not folder.exists():continue
+              for path in folder.glob('*/page-*.json'):
+                  try:
+                      obj=json.loads(path.read_text())
+                      if obj.get('guest') is not True:continue
+                      pr=obj['public_projection'];m=pr['metadata'];f=m['filters']
+                      code=f['cortarNo'];page=int(f['page']);category=obj['category']
+                      if not re.fullmatch(r'11\d{8}',code):continue
+                      bykey.setdefault((code,category),{})[page]=pr
+                  except (OSError,ValueError,KeyError,TypeError):continue
+          counts=Counter();captured=[]
+          for t in tasklist:
+              key=(t['cortarNo'],t['category'])
+              data=bykey.get(key,{})
+              if not data:
+                  t['capture_status']='pending';counts['pending']+=1;continue
+              nums=sorted(data)
+              ids=[];trade=Counter()
+              for n in nums:
+                  for row in data[n]['articleList']:
+                      v=str(row.get('articleNo',''))
+                      if v:ids.append(v)
+                      trade[str(row.get('tradeTypeName',row.get('tradeTypeCode','unknown')))]+=1
+              continuous=nums==list(range(1,nums[-1]+1))
+              terminal=continuous and data[nums[-1]]['metadata'].get('isMoreData') is False
+              status='list_terminal_observed' if terminal else 'list_partial'
+              t.update(capture_status=status,guest=True,observed_pages=nums,unique_articles=len(set(ids)),row_count=len(ids),duplicate_rows=len(ids)-len(set(ids)),observed_trade_counts=dict(trade),full_trade_selection_verified=False,detail_coverage_verified=False)
+              counts[status]+=1;captured.append({'region':key[0],'category':key[1],'pages':len(nums),'unique':len(set(ids)),'status':status,'trade_counts':dict(trade)})
+          out={'created_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'network_requests':0,'task_count':len(tasklist),'status_counts':dict(counts),'observations':captured,'tasks':tasklist}
+          dst=base/'seoul-public-queue-checkpoint.json';tmp=dst.with_suffix('.tmp')
+          tmp.write_text(json.dumps(out,ensure_ascii=False,indent=2));os.chmod(tmp,0o600);tmp.replace(dst)
+          print('QUEUE_CHECKPOINT '+json.dumps({k:v for k,v in out.items() if k!='tasks'},ensure_ascii=False),flush=True)
+          print('QUEUE_FILE '+str(dst),flush=True)
+          PY
