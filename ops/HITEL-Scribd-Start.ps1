@@ -200,10 +200,6 @@ log=work/"download-results.jsonl"
 async def visible(loc):
     try:return await loc.count()>0 and await loc.first.is_visible()
     except Exception:return False
-def pdf(p):
-    try:
-        with p.open("rb") as f:return f.read(5)==b"%PDF-"
-    except OSError:return False
 def emit(obj):
     with log.open("a",encoding="utf-8") as f:
         f.write(json.dumps(obj,ensure_ascii=False)+"\n");f.flush()
@@ -225,7 +221,7 @@ def document_progress(done, total):
     filled = int(fraction * 20)
     return f"[{'#' * filled}{'-' * (20 - filled)}] {fraction:.1%} ({done}/{total})"
 
-def existing_pdf_candidates(folder, valid_ids):
+def existing_pdf_ids(folder, valid_ids):
     import threading
     scanned = 0
     stopped = threading.Event()
@@ -241,21 +237,20 @@ def existing_pdf_candidates(folder, valid_ids):
 
     def scan_names():
         nonlocal scanned
-        # Index names without opening thousands of files before the first document.
-        candidates = {}
+        # Compare only document IDs parsed from names. Do not open PDF files.
+        existing = set()
         for index, path in enumerate(folder.rglob("*"), 1):
             scanned = index
-            if path.suffix.lower() in (".part", ".crdownload", ".tmp"):
+            if not path.is_file() or path.suffix.lower() != ".pdf":
                 continue
             for name in [path.name, *reversed(path.relative_to(folder).parts[:-1])]:
                 suffix = re.search(r"[_-](\d+)(?:\s*\(\d+\))*\.pdf$", name, re.I)
                 prefix = re.match(r"^(\d+)(?:[_ .-]|$)", name)
                 match = next((m for m in (suffix, prefix) if m and m.group(1) in valid_ids), None)
                 if match:
-                    if path.is_file():
-                        candidates.setdefault(match.group(1), []).append(path)
+                    existing.add(match.group(1))
                     break
-        return candidates
+        return existing
 
     indicator = threading.Thread(target=display, daemon=True)
     indicator.start()
@@ -265,11 +260,8 @@ def existing_pdf_candidates(folder, valid_ids):
         stopped.set()
         indicator.join()
         print(flush=True)
-    print(f"기존 파일 확인 완료 | {scanned}개 항목", flush=True)
+    print(f"기존 파일 확인 완료 | {scanned}개 항목 / 저장 문서 {len(result)}건", flush=True)
     return result
-
-def has_existing_pdf(paths):
-    return any(pdf(path) for path in paths)
 
 async def run_worker_pool(pending, worker, limit=3):
     # One consumer per slot; after its current item finishes, immediately
@@ -303,15 +295,11 @@ async def main():
         print("문서 목록 검증 중", flush=True)
         rows=load()
         print(f"기존 파일 이름 확인 중 | {dest}", flush=True)
-        candidates=existing_pdf_candidates(dest,{r["document_id"] for r in rows})
+        existing=existing_pdf_ids(dest,{r["document_id"] for r in rows})
         print("삭제 문서 기록 확인 중", flush=True)
-        deleted=confirmed_deleted_ids()
-        pending=[r for r in rows if r["document_id"] not in deleted]
-        # Start the first missing documents immediately, then continue in CSV order.
-        first=[r for r in pending if r["document_id"] not in candidates][:3]
-        first_ids={r["document_id"] for r in first}
-        pending=first+[r for r in pending if r["document_id"] not in first_ids]
-        print(f"전체 {len(rows)}건 / 기존 파일 후보 {len(candidates)}건 / 삭제 제외 {len(rows)-len(pending)}건",flush=True)
+        deleted=confirmed_deleted_ids()-existing
+        pending=[r for r in rows if r["document_id"] not in existing and r["document_id"] not in deleted]
+        print(f"전체 {len(rows)}건 / 기존 PDF {len(existing)}건 / 삭제 제외 {len(deleted)}건 / 남은 {len(pending)}건",flush=True)
         faulthandler.cancel_dump_traceback_later()
         print("V8 이벤트 저장: 전체 탭 한도 3개(기존 탭 포함), 이미지 수신 최대 2개, PDF 생성 최대 1개",flush=True)
         print("전체 문서", document_progress(0,len(pending)),flush=True)
@@ -323,15 +311,8 @@ async def main():
             ok=fail=deleted_now=0
             try:
                 slots=await engine.start()
-                existing_count=0
                 async def worker(r,index):
-                    nonlocal ok,fail,deleted_now,existing_count
-                    paths=candidates.get(r["document_id"])
-                    if paths and await asyncio.to_thread(has_existing_pdf,paths):
-                        existing_count+=1
-                        if existing_count % 100 == 0 or existing_count+ok+fail+deleted_now == len(pending):
-                            print(f"전체 문서 {document_progress(existing_count+ok+fail+deleted_now,len(pending))} | 기존 PDF 확인 {existing_count}건",flush=True)
-                        return
+                    nonlocal ok,fail,deleted_now
                     started=time.monotonic()
                     print(f"시작 {index}/{len(pending)} | 문서 {r['document_id']}",flush=True)
                     detail=await engine.save(r,dest)
@@ -344,7 +325,7 @@ async def main():
                     elif saved:ok+=1
                     else:fail+=1
                     emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"skipped_deleted_count":deleted_now,"duration_seconds":round(time.monotonic()-started,2)})
-                    print(f"전체 문서 {document_progress(existing_count+ok+fail+deleted_now,len(pending))} | 저장 {ok} | 삭제 제외 {deleted_now} | 미완료 {fail}",flush=True)
+                    print(f"전체 문서 {document_progress(ok+fail+deleted_now,len(pending))} | 저장 {ok} | 삭제 제외 {deleted_now} | 미완료 {fail}",flush=True)
                 await run_worker_pool(pending,worker,limit=slots)
             finally:
                 await engine.close()
