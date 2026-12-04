@@ -83,6 +83,50 @@ jobs:
               if not nav or nav.status>=400: raise SystemExit('NAVIGATION_FAILED')
               page.wait_for_timeout(5000)
               before=ui('UI_AFTER_RELOAD')
+              def options(label):
+                  out(label,page.locator('select').evaluate_all("""es=>es.map(e=>({options:[...e.options].map(o=>({text:o.text.trim(),value:o.value})),selected:e.value}))"""))
+              options('REGION_OPTIONS_INITIAL')
+              district=page.locator('a._dvsnItm:visible').filter(has_text=re.compile(r'^강서구
+              candidates=[x for x in before['scroll'] if x['rows']>0]
+              if len(candidates)==1:
+                  page.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
+                  page.wait_for_timeout(3000)
+                  ui('UI_AFTER_ONE_SCROLL')
+              else: out('SCROLL_NOT_TESTED',{'candidates':len(candidates)})
+              check()
+              out('OBSERVATION_END',{'json_responses':len(events),'list_responses':sum('id_count' in e for e in events),'denials':len(blocked)})
+          PY
+))
+              if district.count()==1:
+                  district.click(timeout=5000)
+                  page.wait_for_timeout(2000)
+                  ui('UI_DISTRICT')
+                  options('REGION_OPTIONS_DISTRICT')
+                  dong=page.get_by_role('link',name='등촌동',exact=True)
+                  if dong.count()==1 and dong.is_visible():
+                      dong.click(timeout=5000)
+                      page.wait_for_timeout(2000)
+                      ui('UI_DONG')
+                      options('REGION_OPTIONS_DONG')
+                      go=page.get_by_role('link',name='확인 매물 보기',exact=True)
+                      if go.count()==1 and go.is_visible():
+                          href=go.get_attribute('href') or ''
+                          out('LIST_LINK',{'path':urlsplit(href).path,'target':go.get_attribute('target')})
+                          old=list(page.context.pages)
+                          go.click(timeout=10000)
+                          page.wait_for_timeout(5000)
+                          new=[q for q in page.context.pages if q not in old and urlsplit(q.url).hostname in hosts]
+                          if len(new)==1:
+                              page=new[0]
+                              page.on('response',response)
+                              page.on('requestfinished',finished)
+                              page.wait_for_load_state('domcontentloaded',timeout=20000)
+                              page.wait_for_timeout(2000)
+                          out('LIST_NAV',{'host':urlsplit(page.url).hostname,'path':urlsplit(page.url).path})
+                          before=ui('UI_LIST')
+                      else:out('LIST_LINK_UNAVAILABLE',{'count':go.count()})
+                  else:out('DONG_UNAVAILABLE',{'count':dong.count()})
+              else:out('DISTRICT_UNAVAILABLE',{'count':district.count()})
               candidates=[x for x in before['scroll'] if x['rows']>0]
               if len(candidates)==1:
                   page.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
