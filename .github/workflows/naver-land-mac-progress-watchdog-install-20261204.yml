@@ -1,0 +1,106 @@
+name: Naver Land Mac progress watchdog installation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-progress-watchdog-install-20261204.yml]
+permissions: {}
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install read-only local progress watchdog and verify heartbeat
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$HOME/HITEL-NaverLand/public-capture-20261204"
+          PY="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          mkdir -p "$ROOT" "$HOME/Library/LaunchAgents"
+          cat > "$ROOT/progress_watchdog.py" <<'PYTHON_SOURCE'
+          #!/usr/bin/env python3
+          import json,time,os,datetime,sys
+          from pathlib import Path
+          from collections import Counter
+          from subprocess import run,PIPE,DEVNULL
+          ROOT=Path.home()/'HITEL-NaverLand'/'public-capture-20261204'
+          STATUS=ROOT/'progress-watchdog.json'
+          EVENTS=ROOT/'progress-watchdog-events.jsonl'
+          cache={}
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def write(path,obj):
+              p=path.with_suffix('.tmp')
+              p.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf-8')
+              os.chmod(p,0o600);p.replace(path)
+          def record(obj):
+              fd=os.open(str(EVENTS),os.O_WRONLY|os.O_APPEND|os.O_CREAT,0o600)
+              with os.fdopen(fd,'a',encoding='utf-8') as f:f.write(json.dumps(obj,ensure_ascii=False)+'\n')
+          def scan():
+              pages={}
+              for parent in (ROOT/'category-pages',ROOT/'regions'):
+                  for p in parent.rglob('page-*.json'):
+                      try:
+                          stat=p.stat();sig=(stat.st_mtime_ns,stat.st_size)
+                          if p not in cache or cache[p][0]!=sig:
+                              data=json.loads(p.read_text())
+                              if data.get('guest') is not True:continue
+                              pr=data['public_projection'];m=pr['metadata'];f=m['filters']
+                              cache[p]=(sig,(f['cortarNo'],data['category'],int(f['page']),m.get('isMoreData'),[str(x['articleNo']) for x in pr['articleList'] if x.get('articleNo')],dict(Counter(str(x.get('tradeTypeName',x.get('tradeTypeCode','unknown'))) for x in pr['articleList'])),stat.st_mtime))
+                          x=cache[p][1];key=x[:3]
+                          if key not in pages or pages[key][-1]<x[-1]:pages[key]=x
+                      except (OSError,ValueError,KeyError,TypeError):continue
+              groups={};allids=set()
+              for (code,cat,seq),x in sorted(pages.items()):
+                  g=groups.setdefault((code,cat),{'pages':[],'ids':set(),'rows':0,'last_page_more':None,'trade_counts':Counter(),'mtime':0})
+                  g['pages'].append(seq);g['ids'].update(x[4]);g['rows']+=len(x[4]);g['last_page_more']=x[3];g['trade_counts'].update(x[5]);g['mtime']=max(g['mtime'],x[-1]);allids.update(x[4])
+              observations=[]
+              for (code,cat),g in groups.items():
+                  seq=g['pages'];complete=seq==list(range(1,max(seq)+1)) and g['last_page_more'] is False
+                  observations.append({'region':code,'category':cat,'pages':len(seq),'last_page':max(seq),'rows':g['rows'],'unique_articles':len(g['ids']),'list_terminal_observed':complete,'more':g['last_page_more'],'trade_counts':dict(g['trade_counts'])})
+              detail_files=[p for p in ROOT.glob('detail-*.json') if p.stem.split('-')[-1].isdigit() and len(p.stem.split('-')[-1])>=7]
+              stamp=max((x[-1] for x in pages.values()),default=0)
+              return {'region_task_capacity':1868,'observed_category_tasks':len(groups),'terminal_category_tasks':sum(x['list_terminal_observed'] for x in observations),'list_pages':len(pages),'rows':sum(x['rows'] for x in observations),'unique_articles_cross_category':len(allids),'separate_detail_files':len(detail_files),'last_page_write_utc':datetime.datetime.fromtimestamp(stamp,datetime.timezone.utc).isoformat() if stamp else None,'observations':observations}
+          def main():
+              ROOT.mkdir(mode=0o700,parents=True,exist_ok=True)
+              last=None
+              while True:
+                  try:
+                      s=scan();changed=s!=last
+                      if changed:record({'time':now(),'event':'CAPTURE_PROGRESS_CHANGED','summary':s});last=s
+                      runner=run(['pgrep','-f','[r]unner_watchdog.py'],stdout=DEVNULL,stderr=DEVNULL).returncode==0
+                      write(STATUS,{'heartbeat_utc':now(),'pid':os.getpid(),'runner_watchdog_process_found':runner,'network_requests':0,'auto_retry_site_requests':False,'progress':s})
+                      if '--once' in sys.argv:print(json.dumps(s,ensure_ascii=False));return
+                  except Exception as e:
+                      record({'time':now(),'event':'WATCHDOG_ERROR','type':type(e).__name__})
+                      if '--once' in sys.argv:raise
+                  time.sleep(15)
+          if __name__=='__main__':main()
+          PYTHON_SOURCE
+          chmod 700 "$ROOT/progress_watchdog.py"
+          "$PY" "$ROOT/progress_watchdog.py" --once
+          LABEL="com.hitel.naverland.progress-watchdog"
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          "$PY" - "$PLIST" "$PY" "$ROOT" "$LABEL" <<'PLIST_SOURCE'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:]
+          d={'Label':label,'ProgramArguments':[py,str(Path(root)/'progress_watchdog.py')],'RunAtLoad':True,'KeepAlive':True,'ThrottleInterval':15,'StandardOutPath':str(Path(root)/'progress-watchdog.stdout.log'),'StandardErrorPath':str(Path(root)/'progress-watchdog.stderr.log')}
+          with open(path,'wb') as f:plistlib.dump(d,f)
+          PLIST_SOURCE
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+            launchctl kickstart -k "$DOMAIN/$LABEL"
+          else
+            launchctl bootstrap "$DOMAIN" "$PLIST"
+          fi
+          sleep 17
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code' || true
+          "$PY" - "$ROOT/progress-watchdog.json" <<'VERIFY'
+          import json,sys,datetime
+          from pathlib import Path
+          obj=json.loads(Path(sys.argv[1]).read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(obj['heartbeat_utc'])).total_seconds()
+          assert 0<=age<=30,(age,obj['heartbeat_utc'])
+          print('WATCHDOG_LIVE '+json.dumps({'heartbeat_age_seconds':age,'pid':obj['pid'],'runner_watchdog_process_found':obj['runner_watchdog_process_found'],'progress':obj['progress']},ensure_ascii=False))
+          VERIFY
