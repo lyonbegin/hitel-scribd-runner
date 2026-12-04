@@ -1,13 +1,15 @@
 """V8: viewer page-load events -> bounded streamed image downloads -> local PDF."""
 from __future__ import annotations
 import asyncio, contextlib, hashlib, json, os, re, signal, sys, time, uuid
+import multiprocessing
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse, unquote
 import httpx
 from PIL import Image
 
-VERSION = '8.0'
+VERSION = '8.1'
 SCHEMA = 5
 PAGE_SELECTOR = '.outer_page[id^="outer_page_"]'
 
@@ -54,12 +56,13 @@ def output_filename(item: dict) -> str:
     suggested = document_id + '-' + unquote(match.group(1)) + '.pdf'
     return legacy_filename(document_id, suggested)
 
-def atomic_json(path: Path, value):
+def atomic_json(path: Path, value, durable=True):
     temp = path.with_name(path.name + '.tmp')
     with temp.open('w', encoding='utf-8') as f:
         json.dump(value, f, ensure_ascii=False, indent=2)
         f.flush()
-        os.fsync(f.fileno())
+        if durable:
+            os.fsync(f.fileno())
     os.replace(temp, path)
 
 def digest(path: Path) -> str:
@@ -141,7 +144,16 @@ PAGE_EVENT_JS = """({number, timeoutMs}) => new Promise((resolve,reject) => {
       if(urls.some(u=>!u))return;
       const sources=urls.map(u=>new URL(u,document.baseURI).href);
       if(sources.some(u=>!/^https?:\\/\\//.test(u)))return finish(null,Error('UNSUPPORTED_IMAGE_URL'));
-      finish({sources});
+      const width=Math.round(root.offsetWidth || outer.clientWidth || root.getBoundingClientRect().width);
+      const height=Math.round(root.offsetHeight || outer.clientHeight || root.getBoundingClientRect().height);
+      const items=images.map(img=>{
+        const style=getComputedStyle(img);
+        const clip=(style.clip||'').match(/rect\\(([^,]+),\\s*([^,]+),\\s*([^,]+),\\s*([^\\)]+)\\)/);
+        const value=v=>v==='auto' ? null : Number.parseFloat(v);
+        return {left:img.offsetLeft,top:img.offsetTop,width:img.offsetWidth,height:img.offsetHeight,
+                clip:clip ? clip.slice(1).map(value) : null};
+      });
+      finish({sources,layout:{width,height,items}});
     }catch(error){finish(null,error)}
   }
   observer=new MutationObserver(check);
@@ -201,7 +213,7 @@ async def bounded(awaitable, seconds, stage):
     except TimeoutError:raise TimeoutError(stage+'_TIMEOUT') from None
 
 class TabPool:
-    """Reuses at most three owned tabs; existing user tabs also consume capacity."""
+    """Keeps exactly three owned work tabs and reassigns each one immediately."""
     def __init__(self,context,work,log,limit=3):
         self.context=context;self.work=Path(work);self.log=log;self.limit=limit
         self.registry=self.work/'viewer-tabs.json';self.pages={};self.queue=asyncio.Queue();self.fatal=None;self.popup_tasks=set()
@@ -254,12 +266,10 @@ class TabPool:
                 doc=old_by_id[tid];path=urlparse(page.url).path
                 if page.url=='about:blank' or (doc and re.match(r'^/(?:document|read)/'+re.escape(doc)+r'(?:/|$)',path) and urlparse(page.url).hostname in ('scribd.com','www.scribd.com')):
                     await self.force_close(page,tid);self.log.emit('STALE_TAB_CLOSED',doc,target_id=tid)
-        existing=len(self.context.pages);capacity=max(0,self.limit-existing)
-        self.log.emit('TAB_BUDGET',existing_tabs=existing,worker_tabs=capacity,total_limit=self.limit)
-        if not capacity:raise TabSafetyError('TAB_CAPACITY: 기존 탭이 3개 이상입니다. 불필요한 탭을 닫고 다시 실행하십시오.')
+        existing=len(self.context.pages);capacity=self.limit
+        self.log.emit('TAB_BUDGET',existing_tabs=existing,worker_tabs=capacity,total_tabs_after=existing+capacity)
         try:
             for _ in range(capacity):
-                if len(self.context.pages)>=self.limit:break
                 page=await bounded(self.context.new_page(),10,'TAB_OPEN')
                 try:tid=await self.target_id(page)
                 except BaseException:
@@ -274,8 +284,8 @@ class TabPool:
         if self.fatal:raise TabSafetyError(self.fatal)
         tid,page=await bounded(self.queue.get(),60,'TAB_SLOT')
         try:
-            if page.is_closed() or len(self.context.pages)>self.limit:
-                self.fatal='TAB_STATE_CHANGED: 탭 한도를 확인하고 다시 실행하십시오.';raise TabSafetyError(self.fatal)
+            if page.is_closed():
+                self.fatal='TAB_STATE_CHANGED: 작업 탭이 닫혔습니다.';raise TabSafetyError(self.fatal)
             self.pages[tid]['doc']=doc;self.persist();self.log.emit('TAB_ASSIGNED',doc,target_id=tid)
             yield page
         finally:
@@ -318,13 +328,20 @@ async def run_child(job, directory, timeout):
 class EventEngine:
     def __init__(self,context,work,limit=3):
         self.context=context;self.work=Path(work);self.log=StageLog(work);self.pool=TabPool(context,work,self.log,limit)
-        self.images=asyncio.Semaphore(2);self.pdf=asyncio.Semaphore(1)
+        self.images=asyncio.Semaphore(8);self.pdf=asyncio.Semaphore(1)
+        self.processes=ProcessPoolExecutor(max_workers=2,mp_context=multiprocessing.get_context('spawn'))
         self.client=httpx.AsyncClient(timeout=httpx.Timeout(15,connect=10),follow_redirects=True,
-                                     limits=httpx.Limits(max_connections=2,max_keepalive_connections=2))
+                                     limits=httpx.Limits(max_connections=8,max_keepalive_connections=8))
     async def start(self):return await self.pool.start()
     async def close(self):
-        try:await self.pool.close()
-        finally:await bounded(self.client.aclose(),5,'HTTP_CLOSE')
+        try:
+            await self.pool.close()
+        finally:
+            try:await bounded(self.client.aclose(),5,'HTTP_CLOSE')
+            finally:self.processes.shutdown(wait=True,cancel_futures=True)
+    async def cpu_job(self,job,timeout):
+        future=asyncio.get_running_loop().run_in_executor(self.processes,child_job,job)
+        return await bounded(future,timeout,'CPU_'+job['kind'].upper())
     async def image(self,page,url,cache,number,index,doc):
         if urlparse(url).scheme not in ('http','https'):raise ValueError('INVALID_IMAGE_URL')
         path=cache/f'{number:06d}_{index:03d}.source';temp=path.with_suffix('.source.part')
@@ -343,11 +360,10 @@ class EventEngine:
                             with temp.open('wb') as f:
                                 async for chunk in response.aiter_bytes(65536):
                                     f.write(chunk);size+=len(chunk)
-                                f.flush();os.fsync(f.fileno())
                             if not size:raise ValueError('EMPTY_IMAGE')
                         os.replace(temp,path)
                         self.log.emit('IMAGE_RECEIVED',doc,page=number,image=index,bytes=size,attempt=attempt)
-                        record=await run_child({'kind':'image','source':str(path),'dest':str(cache/f'{number:06d}_{index:03d}.img')},cache,45)
+                        record=await self.cpu_job({'kind':'image','source':str(path),'dest':str(cache/f'{number:06d}_{index:03d}.img')},45)
                         record.update(viewer_page=number,image_index=index)
                         return record
             except (asyncio.CancelledError,PermissionError):raise
@@ -385,7 +401,7 @@ class EventEngine:
                         if old.get('identity')==identity:state=old
                     atomic_json(checkpoint,state)
                     self.log.emit('CACHE_CHECK',doc,total=total)
-                    checked=await run_child({'kind':'cache','cache':str(cache),'state':str(checkpoint)},cache,60)
+                    checked=await self.cpu_job({'kind':'cache','cache':str(cache),'state':str(checkpoint)},60)
                     valid=set(checked['valid']);paths=[]
                     self.log.emit('VIEWER_READY',doc,total=total,reused=len(valid))
                     for number in range(1,total+1):
@@ -398,11 +414,25 @@ class EventEngine:
                             if data.get('deleted'):raise DocumentDeletedError('DOCUMENT_DELETED: visible deletion notice')
                             self.log.emit('PAGE_SOURCES_READY',doc,page=number,images=len(data['sources']))
                             records=[]
-                            for i,url in enumerate(data['sources'],1):records.append(await self.image(page,url,cache,number,i,doc))
-                            record={'images':records};state['pages'][str(number)]=record;atomic_json(checkpoint,state)
+                            sources=list(enumerate(data['sources'],1))
+                            for offset in range(0,len(sources),6):
+                                records.extend(await asyncio.gather(*(self.image(page,url,cache,number,i,doc)
+                                                                      for i,url in sources[offset:offset+6])))
+                            record={'images':records,'layout':data.get('layout')};state['pages'][str(number)]=record
                             self.log.emit('PAGE_SAVED',doc,page=number,total=total,images=len(records))
-                        paths.extend(str(cache/r['file']) for r in record['images'])
+                        page_record=record.get('page')
+                        if not page_record or not valid_page(cache/page_record.get('file',''),page_record):
+                            layout=record.get('layout')
+                            if len(record['images'])>1 and not layout:
+                                data=await bounded(page.evaluate(PAGE_EVENT_JS,{'number':number,'timeoutMs':int(timeout*1000)}),timeout+2,'PAGE_LAYOUT')
+                                layout=record['layout']=data.get('layout')
+                            page_record=await self.cpu_job({'kind':'page','cache':str(cache),'number':number,
+                                                            'images':record['images'],'layout':layout},60)
+                            record['page']=page_record
+                        paths.append(str(cache/page_record['file']))
                         result['captured_pages']=number
+                        if number%5==0 or number==total:
+                            atomic_json(checkpoint,state,durable=False)
                     if await bounded(page.evaluate(DELETION_JS),5,'DELETION_CHECK'):raise DocumentDeletedError('DOCUMENT_DELETED: visible deletion notice')
                 # Release the tab before PDF assembly.
                 result['expected_pdf_pages']=len(paths)
@@ -410,7 +440,7 @@ class EventEngine:
                 async with asyncio.timeout(240):
                     async with self.pdf:
                         self.log.emit('PDF_BUILD',doc,images=len(paths))
-                        built=await run_child({'kind':'pdf','paths':paths,'target':str(target)},cache,180)
+                        built=await self.cpu_job({'kind':'pdf','paths':paths,'target':str(target)},180)
                 result.update(status='pdf_saved_on_pc',pdf_pages=built['pages'],file_size_bytes=built['bytes'],
                               pdf_signature_valid=True,download_saved_on_pc=True,steps=['image_streams_saved','pdf_verified'])
                 state['pdf']={'name':name,**built};atomic_json(checkpoint,state)
@@ -446,6 +476,45 @@ def child_job(job):
             os.replace(temp,dest)
             return {'file':dest.name,'bytes':dest.stat().st_size,'sha256':digest(dest),'pixels':pixels,'format':fmt,
                     'original_file':source.name,'original_bytes':source.stat().st_size,'original_sha256':digest(source),'source':'event_http_stream'}
+        finally:temp.unlink(missing_ok=True)
+    if kind=='page':
+        import shutil
+        cache=Path(job['cache']);number=int(job['number']);records=job['images']
+        dest=cache/f'{number:06d}.page';temp=dest.with_name(dest.name+'.part')
+        if not records:raise ValueError('PAGE_IMAGES_EMPTY')
+        try:
+            if len(records)==1:
+                source=cache/records[0]['file']
+                try:os.link(source,temp)
+                except OSError:shutil.copyfile(source,temp)
+                fmt=records[0]['format'];pixels=records[0]['pixels']
+            else:
+                layout=job.get('layout') or {};items=layout.get('items') or []
+                if len(items)!=len(records):raise ValueError('PAGE_LAYOUT_MISMATCH')
+                width=int(layout.get('width') or max(i['left']+i['width'] for i in items))
+                height=int(layout.get('height') or max(i['top']+i['height'] for i in items))
+                if width<=0 or height<=0 or width*height>100_000_000:raise ValueError('PAGE_LAYOUT_INVALID')
+                canvas=Image.new('RGB',(width,height),'white')
+                for record,item in zip(records,items):
+                    with Image.open(cache/record['file']) as opened:
+                        image=opened.convert('RGBA')
+                    target=(max(1,int(item['width'])),max(1,int(item['height'])))
+                    if image.size!=target:image=image.resize(target,Image.Resampling.LANCZOS)
+                    clip=item.get('clip')
+                    if clip:
+                        top,right,bottom,left=clip
+                        top=0 if top is None else max(0,int(top));left=0 if left is None else max(0,int(left))
+                        right=image.width if right is None else min(image.width,int(right))
+                        bottom=image.height if bottom is None else min(image.height,int(bottom))
+                    else:top,left,right,bottom=0,0,image.width,image.height
+                    if right<=left or bottom<=top:continue
+                    image=image.crop((left,top,right,bottom))
+                    x=int(item['left'])+left;y=int(item['top'])+top
+                    canvas.paste(image,(x,y),image)
+                canvas.save(temp,format='JPEG',quality=95,subsampling=0)
+                fmt='JPEG';pixels=[width,height]
+            os.replace(temp,dest)
+            return {'file':dest.name,'bytes':dest.stat().st_size,'sha256':digest(dest),'pixels':pixels,'format':fmt}
         finally:temp.unlink(missing_ok=True)
     if kind=='pdf':
         import img2pdf

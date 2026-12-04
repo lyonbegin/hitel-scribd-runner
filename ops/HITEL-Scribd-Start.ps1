@@ -301,7 +301,7 @@ async def main():
         pending=[r for r in rows if r["document_id"] not in existing and r["document_id"] not in deleted]
         print(f"전체 {len(rows)}건 / 기존 PDF {len(existing)}건 / 삭제 제외 {len(deleted)}건 / 남은 {len(pending)}건",flush=True)
         faulthandler.cancel_dump_traceback_later()
-        print("V8 이벤트 저장: 전체 탭 한도 3개(기존 탭 포함), 이미지 수신 최대 2개, PDF 생성 최대 1개",flush=True)
+        print("V8.1 이벤트 저장: 작업 탭 3개, 문서 파이프라인 5개, 이미지 수신 최대 8개, PDF 생성 최대 1개",flush=True)
         print("전체 문서", document_progress(0,len(pending)),flush=True)
         if not pending:return
         async with async_playwright() as p:
@@ -326,7 +326,10 @@ async def main():
                     else:fail+=1
                     emit({**detail,"document_id":r["document_id"],"decision":r["download_decision"],"success":ok,"failed":fail,"skipped_deleted_count":deleted_now,"duration_seconds":round(time.monotonic()-started,2)})
                     print(f"전체 문서 {document_progress(ok+fail+deleted_now,len(pending))} | 저장 {ok} | 삭제 제외 {deleted_now} | 미완료 {fail}",flush=True)
-                await run_worker_pool(pending,worker,limit=slots)
+                # Two extra document tasks wait behind the three work tabs. As
+                # soon as one tab finishes image capture, the next document
+                # enters it while the previous document builds its PDF.
+                await run_worker_pool(pending,worker,limit=slots+2)
             finally:
                 await engine.close()
             print(f"이번 실행 완료: 저장 {ok}건, 삭제 제외 {deleted_now}건, 미완료 {fail}건.",flush=True)

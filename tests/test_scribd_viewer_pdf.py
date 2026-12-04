@@ -1,4 +1,4 @@
-import asyncio, collections, contextlib, io, json, os, sys, tempfile, threading, unittest
+import ast, asyncio, collections, contextlib, io, json, os, sys, tempfile, threading, unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
@@ -20,6 +20,25 @@ class LocalTests(unittest.TestCase):
         self.assertIn("$downloads = 'D:\\Scribd'",ps)
         self.assertIn('SingleInstance(work)',engine)
         self.assertIn('System.Threading.Mutex',ps)
+        self.assertIn('limit=slots+2',engine)
+    def test_document_pipeline_refills_without_batch_barrier(self):
+        ps=(ROOT/'ops/HITEL-Scribd-Start.ps1').read_text(encoding='utf-8-sig')
+        source=ps.split("$source = @'\n",1)[1].split("\n'@",1)[0]
+        function=next(n for n in ast.parse(source).body if getattr(n,'name','')=='run_worker_pool')
+        namespace={'asyncio':asyncio};exec(compile(ast.Module([function],[]),'runner','exec'),namespace)
+        async def scenario():
+            release=asyncio.Event();started=[]
+            async def worker(row,index):
+                started.append(index)
+                if index==1:return
+                await release.wait()
+            task=asyncio.create_task(namespace['run_worker_pool'](list(range(6)),worker,limit=5))
+            for _ in range(100):
+                if 6 in started:break
+                await asyncio.sleep(.001)
+            self.assertIn(6,started)
+            release.set();await task
+        asyncio.run(scenario())
     def test_single_instance(self):
         with tempfile.TemporaryDirectory() as d:
             with v.SingleInstance(d):
@@ -102,13 +121,13 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
     async def save(self,doc='123',timeout=3):return await self.engine.save(self.row(doc),self.dest,timeout)
     async def test_event_load_http_retry_pdf_and_tab_budget(self):
         self.fail_once=True
-        self.assertEqual(self.slots,2);self.assertEqual(len(self.ctx.pages),3)
-        results=await asyncio.gather(self.save('123'),self.save('124'))
+        self.assertEqual(self.slots,3);self.assertEqual(len(self.ctx.pages),4)
+        results=await asyncio.gather(self.save('123'),self.save('124'),self.save('125'))
         self.assertTrue(all(r['status']=='pdf_saved_on_pc' for r in results),results)
         self.assertEqual(self.counts['/image/123/2.png'],2)
-        self.assertEqual(len(self.ctx.pages),3)
+        self.assertEqual(len(self.ctx.pages),4)
         self.assertEqual(self.user.url,'about:blank')
-        for doc in ['123','124']:
+        for doc in ['123','124','125']:
             pdf=PdfReader(str(self.dest/f'{doc}_{doc}-sample.pdf'))
             self.assertEqual(len(pdf.pages),3)
             self.assertEqual([p.images[0].image.convert('RGB').getpixel((0,0)) for p in pdf.pages],[(255,0,0),(0,128,0),(0,0,255)])
@@ -132,16 +151,25 @@ class BrowserTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):await asyncio.wait_for(task,10)
         self.assertFalse(list(self.dest.glob('*.pdf')))
-        self.assertEqual(self.engine.pool.queue.qsize(),2)
-        self.assertEqual(len(self.ctx.pages),3)
-    async def test_three_existing_tabs_refuses_another_pool(self):
-        other=v.EventEngine(self.ctx,self.root/'other')
-        try:
-            with self.assertRaises(v.TabSafetyError):await other.start()
-            self.assertEqual(len(self.ctx.pages),3)
-        finally:await other.close()
+        self.assertEqual(self.engine.pool.queue.qsize(),3)
+        self.assertEqual(len(self.ctx.pages),4)
 
 class ChildTests(unittest.IsolatedAsyncioTestCase):
+    async def test_multiple_images_are_composed_as_one_viewer_page(self):
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d);records=[]
+            for index,color in enumerate(['red','blue'],1):
+                path=d/f'{index}.img';Image.new('RGB',(50,100),color).save(path,format='PNG')
+                records.append({'file':path.name,'format':'PNG','pixels':[50,100]})
+            layout={'width':100,'height':100,'items':[
+                {'left':0,'top':0,'width':50,'height':100,'clip':None},
+                {'left':50,'top':0,'width':50,'height':100,'clip':None}]}
+            result=v.child_job({'kind':'page','cache':str(d),'number':1,'images':records,'layout':layout})
+            with Image.open(d/result['file']) as page:
+                self.assertEqual(page.size,(100,100))
+                self.assertGreater(page.convert('RGB').getpixel((10,50))[0],200)
+                self.assertGreater(page.convert('RGB').getpixel((90,50))[2],200)
+
     async def test_child_conversion_pdf_and_deadline(self):
         with tempfile.TemporaryDirectory() as d:
             d=Path(d);src=d/'a.source';Image.new('RGB',(80,100),'red').save(src,format='WEBP')
