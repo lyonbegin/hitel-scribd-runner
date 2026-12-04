@@ -1,0 +1,100 @@
+name: Naver Land Mac original public listing capture
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-public-complex-capture-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  capture:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Verify existing public listing route in empty guest context
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,os,datetime
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          host='new.land.naver.com'
+          root=Path.home()/'HITEL-NaverLand'/'public-capture-20261204'
+          root.mkdir(mode=0o700,parents=True,exist_ok=True)
+          os.chmod(root,0o700)
+          def emit(tag,v):print(tag+' '+json.dumps(v,ensure_ascii=False),flush=True)
+          def save(name,v):
+              dest=root/name;tmp=dest.with_suffix('.tmp')
+              tmp.write_text(json.dumps(v,ensure_ascii=False,indent=2),encoding='utf-8')
+              os.chmod(tmp,0o600);tmp.replace(dest)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+              cx=b.new_context()
+              try:
+                  if cx.cookies():raise RuntimeError('NOT_EMPTY_GUEST_CONTEXT')
+                  emit('GUEST_START',{'cookies':0,'login_used':False})
+                  # Only previously observed, ordinary public listing navigation; no private API replay.
+                  # Block navigation to any other Naver Land host and do not access its APIs.
+                  def route(r):
+                      u=urlsplit(r.request.url)
+                      if u.hostname in ('fin.land.naver.com','land.naver.com','m.land.naver.com'):
+                          r.abort();return
+                      if r.request.is_navigation_request() and u.hostname!=host:
+                          r.abort();return
+                      r.continue_()
+                  cx.route('**/*',route)
+                  denied=[];meta=[]
+                  def response(r):
+                      u=urlsplit(r.url)
+                      if u.hostname!=host:return
+                      if r.status in (401,403,429):
+                          denied.append({'status':r.status,'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path),'type':r.request.resource_type})
+                          emit('DENIED',denied[-1])
+                  def finished(req):
+                      u=urlsplit(req.url)
+                      if u.hostname!=host or req.resource_type not in ('xhr','fetch'):return
+                      try:
+                          r=req.response()
+                          if not r or r.status!=200 or 'json' not in r.headers.get('content-type','').lower():return
+                          obj=r.json()
+                          if not isinstance(obj,dict):return
+                          item={'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path),'status':200}
+                          if isinstance(obj.get('articleList'),list):
+                              item.update(kind='list',rows=len(obj['articleList']),isMoreData=obj.get('isMoreData'))
+                          elif isinstance(obj.get('articleDetail'),dict):
+                              item.update(kind='detail',field_count=len(obj['articleDetail']))
+                          else:return
+                          meta.append(item);emit('PUBLIC_UI_JSON',item)
+                      except Exception:pass
+                  cx.on('response',response);cx.on('requestfinished',finished)
+                  pg=cx.new_page()
+                  url='https://new.land.naver.com/complexes/123207?ms=37.529658,126.840461,17&a=APT:ABYG:JGC:PRE&e=RETAIL'
+                  nav=pg.goto(url,wait_until='domcontentloaded',timeout=30000)
+                  emit('NAVIGATION',{'status':nav.status if nav else None,'host':urlsplit(pg.url).hostname,'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',urlsplit(pg.url).path)})
+                  def check():
+                      if denied:raise RuntimeError('ACCESS_DENIED_STOP')
+                      if urlsplit(pg.url).hostname!=host or urlsplit(pg.url).path=='/404':raise RuntimeError('PUBLIC_PAGE_UNAVAILABLE')
+                      if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',pg.locator('body').inner_text(timeout=5000),re.I):raise RuntimeError('ACCESS_RESTRICTION_STOP')
+                  if not nav or nav.status>=400:raise RuntimeError('NAVIGATION_FAILED')
+                  for i in range(12):
+                      pg.wait_for_timeout(1000);check()
+                      if pg.locator('a.item_link:visible').count():break
+                  check()
+                  rows=pg.locator('a.item_link:visible').evaluate_all("es=>es.map(e=>({text:e.innerText}))")
+                  if not rows:raise RuntimeError('NO_PUBLIC_LIST_VISIBLE')
+                  stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+                  save('list-123207.json',{'guest':True,'timestamp':stamp,'visible_rows':rows,'json_metadata':meta})
+                  emit('LIST_SAVED',{'rows':len(rows),'file':str(root/'list-123207.json')})
+                  pg.locator('a.item_link:visible').first.click(timeout=5000)
+                  pg.wait_for_timeout(3000);check()
+                  # Store only rendered text; no hidden fields or unmasking.
+                  rendered=pg.locator('body').inner_text(timeout=5000)
+                  save('detail-123207.json',{'guest':True,'timestamp':stamp,'rendered_text':rendered,'json_metadata':meta})
+                  emit('DETAIL_SAVED',{'text_chars':len(rendered),'file':str(root/'detail-123207.json')})
+                  emit('PUBLIC_CAPTURE_COMPLETE',{'list_rows':len(rows),'detail_pages':1,'json_metadata':len(meta)})
+              finally:cx.close()
+          PY
