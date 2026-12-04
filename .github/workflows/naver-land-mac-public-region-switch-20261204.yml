@@ -1,0 +1,139 @@
+name: Naver Land Mac public region switch capture
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-public-region-switch-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  capture:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Verify existing public listing route in empty guest context
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,os,datetime
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          host='new.land.naver.com'
+          root=Path.home()/'HITEL-NaverLand'/'public-capture-20261204'
+          root.mkdir(mode=0o700,parents=True,exist_ok=True)
+          os.chmod(root,0o700)
+          def emit(tag,v):print(tag+' '+json.dumps(v,ensure_ascii=False),flush=True)
+          def save(name,v):
+              dest=root/name;tmp=dest.with_suffix('.tmp')
+              tmp.write_text(json.dumps(v,ensure_ascii=False,indent=2),encoding='utf-8')
+              os.chmod(tmp,0o600);tmp.replace(dest)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+              cx=b.new_context()
+              try:
+                  if cx.cookies():raise RuntimeError('NOT_EMPTY_GUEST_CONTEXT')
+                  emit('GUEST_START',{'cookies':0,'login_used':False})
+                  # Only previously observed, ordinary public listing navigation; no private API replay.
+                  # Block navigation to any other Naver Land host and do not access its APIs.
+                  def route(r):
+                      u=urlsplit(r.request.url)
+                      if u.hostname in ('fin.land.naver.com','land.naver.com','m.land.naver.com'):
+                          r.abort();return
+                      if r.request.is_navigation_request() and u.hostname!=host:
+                          r.abort();return
+                      r.continue_()
+                  cx.route('**/*',route)
+                  denied=[];meta=[];structured=[]
+                  def response(r):
+                      u=urlsplit(r.url)
+                      if u.hostname!=host:return
+                      if r.status in (401,403,429):
+                          denied.append({'status':r.status,'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path),'type':r.request.resource_type})
+                          emit('DENIED',denied[-1])
+                  def finished(req):
+                      u=urlsplit(req.url)
+                      if u.hostname!=host or req.resource_type not in ('xhr','fetch'):return
+                      try:
+                          r=req.response()
+                          if not r or r.status!=200 or 'json' not in r.headers.get('content-type','').lower():return
+                          obj=r.json()
+                          if not isinstance(obj,dict):return
+                          item={'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path),'status':200}
+                          if isinstance(obj.get('articleList'),list):
+                              item.update(kind='list',rows=len(obj['articleList']),isMoreData=obj.get('isMoreData'))
+                              q=parse_qs(u.query)
+                              item['filters']={k:q[k][0] for k in ('cortarNo','realEstateType','priceType','page','tradeType') if k in q}
+                              allowed={'articleNo','articleName','realEstateTypeName','realEstateTypeCode','tradeTypeName','tradeTypeCode','dealOrWarrantPrc','rentPrc','area1','area2','floorInfo','direction','articleConfirmYmd','buildingName'}
+                              structured.append({'kind':'list','metadata':item,'articleList':[{k:v for k,v in row.items() if k in allowed} for row in obj['articleList'] if isinstance(row,dict)]})
+                          elif isinstance(obj.get('articleDetail'),dict):
+                              item.update(kind='detail',field_count=len(obj['articleDetail']))
+                              d=obj['articleDetail']
+                              item['articleNo']=str(d.get('articleNo',''))
+                              allowed={'articleNo','articleName','realestateTypeName','realestateTypeCode','tradeTypeName','tradeTypeCode','floorLayerName','roomCount','bathroomCount','duplexYN','parkingCount','parkingPossibleYN','aptName','aptHouseholdCount','aptUseApproveYmd','aptConstructionCompanyName','aptParkingCount','moveInPossibleYmd','moveInTypeName','monthlyManagementCost','principalUse','lawUsage','buildingName'}
+                              structured.append({'kind':'detail','metadata':item,'articleDetail':{k:v for k,v in d.items() if k in allowed}})
+                          else:return
+                          meta.append(item);emit('PUBLIC_UI_JSON',item)
+                      except Exception:pass
+                  cx.on('response',response);cx.on('requestfinished',finished)
+                  pg=cx.new_page()
+                  url='https://new.land.naver.com/complexes/123207?ms=37.529658,126.840461,17&a=APT:ABYG:JGC:PRE&e=RETAIL'
+                  nav=pg.goto(url,wait_until='domcontentloaded',timeout=30000)
+                  emit('NAVIGATION',{'status':nav.status if nav else None,'host':urlsplit(pg.url).hostname,'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',urlsplit(pg.url).path)})
+                  def check():
+                      if denied:raise RuntimeError('ACCESS_DENIED_STOP')
+                      if urlsplit(pg.url).hostname!=host or urlsplit(pg.url).path=='/404':raise RuntimeError('PUBLIC_PAGE_UNAVAILABLE')
+                      if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',pg.locator('body').inner_text(timeout=5000),re.I):raise RuntimeError('ACCESS_RESTRICTION_STOP')
+                  if not nav or nav.status>=400:raise RuntimeError('NAVIGATION_FAILED')
+                  for i in range(12):
+                      pg.wait_for_timeout(1000);check()
+                      if pg.locator('a.item_link:visible').count():break
+                  check()
+                  rows=pg.locator('a.item_link:visible').evaluate_all("es=>es.map(e=>({text:e.innerText}))")
+                  if not rows:raise RuntimeError('NO_PUBLIC_LIST_VISIBLE')
+                  stamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+                  save('list-123207.json',{'guest':True,'timestamp':stamp,'visible_rows':rows,'json_metadata':meta})
+                  emit('LIST_SAVED',{'rows':len(rows),'file':str(root/'list-123207.json')})
+                  controls=pg.locator('button:visible,a:visible,[role=button]:visible').evaluate_all("""es=>es.map(e=>({text:(e.innerText||'').trim(),aria:e.getAttribute('aria-label')||'',title:e.title||'',cls:typeof e.className==='string'?e.className:''})).filter(x=>/닫기|close|나중에|다시 보지|오늘 하루|건너뛰기|팝업|popup|modal|layer/i.test([x.text,x.aria,x.title,x.cls].join(' '))).map(x=>({text:x.text.slice(0,80),aria:x.aria.slice(0,80),title:x.title.slice(0,80),cls:x.cls.slice(0,150)})).slice(0,35)""")
+                  emit('OVERLAY_CONTROLS',controls)
+                  overlay=pg.locator('.dimmed[aria-hidden="false"]:visible')
+                  if overlay.count():
+                      close=pg.locator('button:visible,a:visible,[role=button]:visible').filter(has_text=re.compile(r'^\s*(닫기|나중에 보기|건너뛰기)\s*$'))
+                      aria=pg.locator('button[aria-label="닫기"]:visible,button[title="닫기"]:visible')
+                      if close.count()==1:close.click(timeout=5000)
+                      elif aria.count()==1:aria.click(timeout=5000)
+                      else:raise RuntimeError('OPTIONAL_OVERLAY_CLOSE_NOT_IDENTIFIED')
+                      pg.wait_for_timeout(1000);check()
+                  office=pg.locator('.lnb_item:visible').filter(has_text=re.compile(r'^상가업무공장토지$'))
+                  if office.count()!=1:raise RuntimeError('OFFICE_CONTROL_NOT_UNIQUE')
+                  office.click(timeout=5000);pg.wait_for_timeout(2000);check()
+                  search=pg.locator('button.button_capsule:visible')
+                  if search.count()!=1:raise RuntimeError('REGION_SEARCH_CONTROL_NOT_UNIQUE')
+                  search.click(timeout=5000);pg.wait_for_timeout(1000);check()
+                  inputs=pg.locator('input:visible').evaluate_all("""es=>es.map(e=>({placeholder:e.placeholder,aria:e.getAttribute('aria-label'),type:e.type,cls:e.className}))""")
+                  emit('REGION_SEARCH_INPUTS',inputs)
+                  search_input=pg.locator('input:visible[placeholder*="지역"],input:visible[placeholder*="단지"],input:visible[placeholder*="검색"]')
+                  if search_input.count()!=1:
+                      search_input=pg.locator('input:visible[type="text"],input:visible[type="search"]')
+                  if search_input.count()!=1:raise RuntimeError('REGION_INPUT_NOT_UNIQUE')
+                  search_input.fill('염창동')
+                  pg.wait_for_timeout(2500);check()
+                  choices=pg.locator('a:visible,button:visible,[role=option]:visible,[role=button]:visible').evaluate_all("""es=>es.map(e=>({text:(e.innerText||'').trim().replace(/\s+/g,' ').slice(0,120),cls:typeof e.className==='string'?e.className.slice(0,100):''})).filter(x=>/염창동/.test(x.text)&&!x.cls.includes('item_link')).slice(0,25)""")
+                  emit('REGION_CHOICES',choices)
+                  exact=pg.locator('a:visible,button:visible,[role=option]:visible,[role=button]:visible').filter(has_text=re.compile(r'^\s*(서울(특별시|시)?\s+)?(강서구\s+)?염창동\s*$'))
+                  if exact.count()!=1:raise RuntimeError('REGION_RESULT_NOT_UNIQUE')
+                  before=len(structured);exact.click(timeout=5000)
+                  for _ in range(12):
+                      pg.wait_for_timeout(1000);check()
+                      if any(x['kind']=='list' and x['metadata'].get('filters',{}).get('cortarNo')=='1150010100' for x in structured[before:]):break
+                  found=[x for x in structured[before:] if x['kind']=='list' and x['metadata'].get('filters',{}).get('cortarNo')=='1150010100']
+                  if not found:raise RuntimeError('REGION_CODE_NOT_CONFIRMED')
+                  entry=found[-1]
+                  visible=pg.locator('a.item_link:visible').evaluate_all("es=>es.map(e=>({text:e.innerText}))")
+                  save('region-1150010100-offices-page-1.json',{'guest':True,'public_projection':entry,'visible_rows':visible})
+                  emit('REGION_SWITCH_COMPLETE',{'cortarNo':'1150010100','rows':entry['metadata']['rows'],'visible_rows':len(visible)})
+              finally:cx.close()
+          PY
