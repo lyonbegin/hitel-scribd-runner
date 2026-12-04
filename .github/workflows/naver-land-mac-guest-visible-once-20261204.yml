@@ -1,0 +1,128 @@
+name: Naver Land Mac anonymous visible-data pilot
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-guest-visible-once-20261204.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  guest:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Verify anonymous public page and preserve rendered values locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,os,datetime
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.robotparser import RobotFileParser
+          from playwright.sync_api import sync_playwright
+          hosts={'land.naver.com','new.land.naver.com','fin.land.naver.com'}
+          root=Path.home()/'HITEL-NaverLand'/'guest-visible-20261204'
+          root.mkdir(mode=0o700,parents=True,exist_ok=True)
+          os.chmod(root,0o700)
+          def emit(tag,obj): print(tag+' '+json.dumps(obj,ensure_ascii=False),flush=True)
+          def save(name,obj):
+              p=root/name
+              t=p.with_suffix('.tmp')
+              t.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf-8')
+              os.chmod(t,0o600)
+              t.replace(p)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+              cx=b.new_context()
+              try:
+                  assert not cx.cookies(), 'GUEST_CONTEXT_NOT_EMPTY'
+                  emit('GUEST_CONTEXT',{'initial_cookies':0,'existing_profile_used':False})
+                  policy={}
+                  for h in sorted(hosts):
+                      u='https://'+h+'/robots.txt'
+                      try:
+                          r=cx.request.get(u,timeout=10000,max_redirects=0)
+                          if r.status!=200: 
+                              emit('ROBOTS_STATUS',{'host':h,'status':r.status})
+                              continue
+                          body=r.text()
+                          parser=RobotFileParser(u)
+                          parser.parse(body.splitlines())
+                          policy[h]=parser
+                          save(h+'-robots.json',{'url':u,'status':r.status,'text':body})
+                          emit('ROBOTS_STATUS',{'host':h,'status':200,'root_allowed':parser.can_fetch('*','https://'+h+'/')})
+                      except Exception as e: emit('ROBOTS_ERROR',{'host':h,'type':type(e).__name__})
+                  blocked=[]
+                  def route(r):
+                      u=urlsplit(r.request.url)
+                      if u.hostname in hosts and (u.hostname not in policy or not policy[u.hostname].can_fetch('*',r.request.url)):
+                          blocked.append('ROBOTS_PATH_NOT_ALLOWED')
+                          r.abort()
+                          return
+                      r.continue_()
+                  cx.route('**/*',route)
+                  def response(r):
+                      u=urlsplit(r.url)
+                      if u.hostname in hosts and r.status in (401,403,429):
+                          blocked.append('HTTP_'+str(r.status))
+                  cx.on('response',response)
+                  pg=cx.new_page()
+                  def check():
+                      if blocked: raise RuntimeError(blocked[0])
+                      if urlsplit(pg.url).hostname not in hosts: raise RuntimeError('UNEXPECTED_HOST')
+                      s=pg.locator('body').inner_text(timeout=8000)
+                      if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',s,re.I): raise RuntimeError('RESTRICTED_PAGE_STOP')
+                  u='https://land.naver.com/'
+                  if 'land.naver.com' not in policy or not policy['land.naver.com'].can_fetch('*',u): raise RuntimeError('ROBOTS_HOME_NOT_VERIFIED')
+                  nav=pg.goto(u,wait_until='domcontentloaded',timeout=30000)
+                  pg.wait_for_timeout(2500)
+                  check()
+                  d=pg.locator('a._dvsnItm:visible').filter(has_text=re.compile(r'^강서구$'))
+                  if d.count()!=1: raise RuntimeError('DISTRICT_NOT_UNIQUE')
+                  d.click()
+                  pg.wait_for_timeout(2000)
+                  check()
+                  dong=pg.locator('a._secItm:visible').filter(has_text=re.compile(r'^염창동\s*\('))
+                  if dong.count()!=1: raise RuntimeError('DONG_NOT_UNIQUE')
+                  dong.click()
+                  pg.wait_for_timeout(2000)
+                  check()
+                  link=pg.get_by_role('link',name='확인 매물 보기',exact=True)
+                  if link.count()!=1: raise RuntimeError('LIST_LINK_NOT_UNIQUE')
+                  prior=list(cx.pages)
+                  link.click(timeout=10000)
+                  pg.wait_for_timeout(4500)
+                  new=[q for q in cx.pages if q not in prior]
+                  if len(new)==1: pg=new[0]
+                  pg.wait_for_load_state('domcontentloaded',timeout=20000)
+                  pg.wait_for_timeout(2500)
+                  check()
+                  def rows():
+                      return pg.locator('a.item_link:visible').evaluate_all("""es=>es.map(e=>({text:e.innerText, href:e.getAttribute('href')}))""")
+                  listing=rows()
+                  if not listing:
+                      office=pg.locator('.lnb_item:visible').filter(has_text=re.compile(r'상가\s*업무\s*공장\s*토지'))
+                      if office.count()==1:
+                          office.click(timeout=5000)
+                          pg.wait_for_timeout(3000)
+                          check()
+                          listing=rows()
+                  emit('VISIBLE_LIST',{'count':len(listing),'host':urlsplit(pg.url).hostname})
+                  if not listing: raise RuntimeError('NO_VISIBLE_LIST')
+                  timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat()
+                  save('list-visible.json',{'captured_at':timestamp,'guest':True,'region_code':'1150010100','visible_rows':listing})
+                  pg.locator('a.item_link:visible').first.click(timeout=10000)
+                  pg.wait_for_timeout(3500)
+                  check()
+                  # Retain only rendered text; never inspect hidden nodes, masked originals,
+                  # raw network bodies, authentication-only controls or call/reveal buttons.
+                  visible=pg.locator('body').inner_text(timeout=10000)
+                  save('detail-visible.json',{'captured_at':timestamp,'guest':True,'region_code':'1150010100','url':pg.url,'rendered_text':visible})
+                  emit('VISIBLE_DETAIL',{'rendered_chars':len(visible),'masked_token_count':len(re.findall(r'[*＊•●]+',visible)),'phone_pattern_count':len(re.findall(r'\b0\d{1,2}[- ]\d{3,4}[- ]\d{4}\b',visible)),'saved':True})
+                  emit('GUEST_PILOT_COMPLETE',{'local_dir':str(root),'raw_payloads_saved':False,'credentials_used':False,'rows':len(listing)})
+              finally:
+                  cx.close()
+          PY
