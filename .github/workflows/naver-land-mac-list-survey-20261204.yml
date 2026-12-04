@@ -65,8 +65,8 @@ jobs:
                   except Exception: pass
               out('CONNECTED',{'tabs':len(pages),'path':urlsplit(page.url).path})
               check()
-              page.on('response',response)
-              page.on('requestfinished',finished)
+              page.context.on('response',response)
+              page.context.on('requestfinished',finished)
               def ui(label):
                   check()
                   v=page.evaluate("""() => {
@@ -92,7 +92,7 @@ jobs:
                   page.wait_for_timeout(2000)
                   ui('UI_DISTRICT')
                   options('REGION_OPTIONS_DISTRICT')
-                  dong=page.get_by_role('link',name='등촌동',exact=True)
+                  dong=page.locator('a._secItm:visible').filter(has_text=re.compile(r'^등촌동\s*\('))
                   if dong.count()==1 and dong.is_visible():
                       dong.click(timeout=5000)
                       page.wait_for_timeout(2000)
@@ -101,15 +101,13 @@ jobs:
                       go=page.get_by_role('link',name='확인 매물 보기',exact=True)
                       if go.count()==1 and go.is_visible():
                           href=go.get_attribute('href') or ''
-                          out('LIST_LINK',{'path':urlsplit(href).path,'target':go.get_attribute('target')})
+                          out('LIST_LINK',{'host':urlsplit(href).hostname,'path':urlsplit(href).path,'target':go.get_attribute('target')})
                           old=list(page.context.pages)
                           go.click(timeout=10000)
                           page.wait_for_timeout(5000)
                           new=[q for q in page.context.pages if q not in old and urlsplit(q.url).hostname in hosts]
                           if len(new)==1:
                               page=new[0]
-                              page.on('response',response)
-                              page.on('requestfinished',finished)
                               page.wait_for_load_state('domcontentloaded',timeout=20000)
                               page.wait_for_timeout(2000)
                           out('LIST_NAV',{'host':urlsplit(page.url).hostname,'path':urlsplit(page.url).path})
