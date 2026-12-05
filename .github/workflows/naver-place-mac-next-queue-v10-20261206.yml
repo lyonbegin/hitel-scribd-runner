@@ -290,11 +290,24 @@ jobs:
                           if len(buttons)!=1:raise RuntimeError("PAGE_CONTROL_NOT_UNIQUE")
                           buttons[0].click(timeout=8000);g.wait(6)
                           if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!=str(page_no):raise RuntimeError("PAGE_NOT_CONFIRMED")
+                          candidate_events=g.events
                       else:
-                          # The initial result page is offset 1; do not click page 2.
-                          g.wait(3)
-                      evs=[ev for ev in g.events if ev["phase"]=="search" and ev["root"] in ("placeList","restaurants","openingRestaurants") and ev["meta"].get("query")==query and ev["meta"].get("start")==OFFSET and arr(obj(obj(ev["value"]).get("businesses")).get("items"))]
-                      if not evs:raise RuntimeError("LIST_JSON_NOT_CONFIRMED")
+                          # Page 1 is SSR on initial load. A normal 2 -> 1 transition triggers its JSON response.
+                          page2=[x for x in f.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
+                          if len(page2)!=1:raise RuntimeError("PAGE2_CONTROL_NOT_UNIQUE")
+                          page2[0].click(timeout=8000);g.wait(6)
+                          if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!="2":raise RuntimeError("PAGE2_NOT_CONFIRMED")
+                          page1=[x for x in f.get_by_role("button",name="1",exact=True).all() if x.is_visible()]
+                          if len(page1)!=1:raise RuntimeError("PAGE1_CONTROL_NOT_UNIQUE")
+                          page1_event_start=len(g.events)
+                          page1[0].click(timeout=8000);g.wait(6)
+                          if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!="1":raise RuntimeError("PAGE1_RETURN_NOT_CONFIRMED")
+                          candidate_events=g.events[page1_event_start:]
+                          emit("V10_PAGE1_ROUNDTRIP",page2_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"roots":[e["root"]]} for e in g.events if e["phase"]=="search" and e["meta"].get("start")==71],page1_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"roots":[e["root"]]} for e in candidate_events])
+                      evs=[ev for ev in candidate_events if ev["phase"]=="search" and ev["root"] in ("placeList","restaurants","openingRestaurants") and ev["meta"].get("query")==query and ev["meta"].get("start")==OFFSET and arr(obj(obj(ev["value"]).get("businesses")).get("items"))]
+                      if not evs:
+                          emit("LIST_CAPTURE_DIAGNOSTIC",task=key,query=query,expected_offset=OFFSET,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start"),"display":e["meta"].get("display")} for e in g.events if e["phase"]=="search"])
+                          raise RuntimeError("LIST_JSON_NOT_CONFIRMED")
                       seq+=1;rid=commit(c,sid,evs[0],seq)
                       assert rid
                       q.reconcile(c)
