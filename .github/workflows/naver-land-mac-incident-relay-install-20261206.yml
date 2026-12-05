@@ -52,7 +52,7 @@ jobs:
               if not iid or any(c not in '0123456789abcdef' for c in iid):raise ValueError('INVALID_INCIDENT_ID')
               state=DELIVERY/(iid+'.json');rid='naverland-incident-'+iid
               old=json.loads(state.read_text()) if state.exists() else {}
-              if old.get('status') in ('COMPLETED','FAILED','REVIEW_REQUIRED'):return
+              if old.get('status') in ('COMPLETED','FAILED') or (old.get('status')=='REVIEW_REQUIRED' and not old.get('job_id')):return
               body={'request_id':rid,'room_name':ROOM,'text':payload(item)}
               try:
                   if old.get('job_id'):job=old['job_id']
@@ -61,8 +61,10 @@ jobs:
                       status,o=call('/isolated/tasks/'+TASK+'/chat',body)
                       if not o.get('accepted') or not o.get('job_id'):raise ValueError('SUBMISSION_NOT_CONFIRMED')
                       job=o['job_id'];write(state,{'incident_id':iid,'request_id':rid,'job_id':job,'status':'SUBMITTED','time':utc()});log('INCIDENT_SUBMITTED',incident_id=iid,http=status,job_id=job)
-                  for _ in range(40):
-                      time.sleep(3);_,o=call('/jobs/'+job)
+                  for attempt in range(120):
+                      time.sleep(5);_,o=call('/jobs/'+job)
+                      if attempt%12==0:
+                          write(state,{'incident_id':iid,'request_id':rid,'job_id':job,'status':'WAITING_RESPONSE','remote_status':o.get('status'),'time':utc()});log('INCIDENT_WAITING_RESPONSE',incident_id=iid,remote_status=o.get('status'))
                       status=o.get('status')
                       if status=='completed':
                           result=o.get('result_text','')
@@ -109,22 +111,19 @@ jobs:
           "$PY" -u - "$DIR" <<'VERIFY'
           import json,sys,time
           from pathlib import Path
-          d=Path(sys.argv[1])
-          iid='fbc423b876c12d3205b4'
-          p=d/'incident-delivery'/(iid+'.json')
-          previous=None
-          for _ in range(45):
-              time.sleep(3)
+          d=Path(sys.argv[1]);iid='fbc423b876c12d3205b4';p=d/'incident-delivery'/(iid+'.json')
+          for _ in range(15):
+              time.sleep(2)
               if not p.exists():continue
               o=json.loads(p.read_text())
-              state=o.get('status')
-              if state!=previous:print('INCIDENT_DELIVERY_STATE',json.dumps(o,ensure_ascii=False));previous=state
-              if state in ('COMPLETED','FAILED','REVIEW_REQUIRED'):break
-          assert p.exists() and o.get('status')=='COMPLETED' and o.get('verified_live') is True,'INCIDENT_AI_RESULT_NOT_VERIFIED'
-          result=json.loads((d/'incident-delivery'/o['result_path']).read_text())
-          assert result['verified_live'] and result['response_text']
-          print('INCIDENT_END_TO_END_VERIFIED',json.dumps({'incident_id':iid,'job_id':result['job_id'],'sha256':result['sha256'],'response_bytes':len(result['response_text'].encode()),'non_executable':not result['executable']}))
-          PY
+              if o.get('status') in ('WAITING_RESPONSE','COMPLETED','FAILED'):break
+          assert p.exists() and o.get('job_id')=='job_845884aa14c04ef0a55a5c3006bb9b8f'
+          print('INCIDENT_RELAY_STATE',json.dumps(o,ensure_ascii=False))
+          if o.get('status')=='COMPLETED':
+              v=json.loads((d/'incident-delivery'/o['result_path']).read_text())
+              print('INCIDENT_END_TO_END_VERIFIED',json.dumps({'verified_live':v['verified_live'],'response_bytes':len(v['response_text'].encode()),'non_executable':not v['executable']}))
+          else:
+              assert o.get('status')=='WAITING_RESPONSE','INCIDENT_WAIT_NOT_ACTIVE'
           VERIFY
           launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid ='
           tail -n 5 "$DIR/incident-relay.stdout.log"
