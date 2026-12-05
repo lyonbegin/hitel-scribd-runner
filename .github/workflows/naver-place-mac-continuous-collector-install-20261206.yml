@@ -1,0 +1,650 @@
+name: HITEL Place continuous local list collector and watchdog install
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-continuous-collector-install-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  integration:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 6
+    steps:
+      - name: Install and run bounded direct SQL integration smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -s "$DIR/worker-v3.py"
+          cat > "$DIR/collector-v1.py" <<'PYCODE'
+          """Bounded public UI integration check: browser response to SQLite, no input file."""
+          import datetime,hashlib,json,os,re,sqlite3,subprocess,sys,time,threading,uuid,fcntl
+          from pathlib import Path
+          from urllib.parse import quote,urlsplit
+          from playwright.sync_api import sync_playwright
+          import importlib.util
+          ROOT=Path(__file__).resolve().parent
+          spec=importlib.util.spec_from_file_location("store_v3",ROOT/"worker-v3.py")
+          w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+          def load(name,file):
+              spec=importlib.util.spec_from_file_location(name,ROOT/file)
+              module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
+          q=load("queue_v6","split-queue-v6.py")
+          v7=load("detail_v7","detail-state-v7.py")
+          STOP=ROOT/"site-probe-stop.json"
+          ALLOWED={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          # One ordinary search for the next queued page; page 1 requires no pagination click.
+          # Shared route contract for all fourteen already-audited search types.
+          FALLBACK="li a.YTJkH, li a.place_bluelink, li a:has(.place_bluelink), li a:has(.TYaxT), li a:has(.YwYLL)"
+          CONTRACT={
+              "헤어샵":("li.p0FrU.hpMQd a.ZLKCq.Vhvqp","span.O_Uah"),
+              "편의점":("li.m9OIy a.sX9jf.C9BGD","span.M4IMT"),
+              "약국":("li.wijZm.s1DiO a.uGvfS.l1OFx","span.LXDFi"),
+              "병원":("li.DWs4Q.z23xh a.uD1F4.gADnZ","span.q2LdB"),
+              "은행":("li.VLTHu.OW9LQ a.U70Fj.k4f_J","span.YwYLL"),
+              "펜션":("li.Fh8nG.D5NxL a.Q3okc.bmCpZ","span.moQ_p"),
+              "캠핑장":("li.Fh8nG.D5NxL a.Q3okc.bmCpZ","span.moQ_p"),
+              "쿠폰":("li.NWl8E.jNL72 a.aE1Cy","div.qZCfp"),
+              **{cat:(FALLBACK,None) for cat in ("음식점","N주문","팝업스토어","호텔","모텔","마트")}}
+          # One diagnostic sample per new route family; the existing restaurant/hair results
+          # are retained. Never treat this test as a full crawl or enable unattended site access.
+          # One explicitly bounded regression of the combined modules.
+          # Category and offset are claimed from the durable SQL queue at runtime.
+          SCOPE="서울 강서구 등촌동"
+          RUN=uuid.uuid4().hex
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          HEART=ROOT/"collector-heartbeat.json"
+          EVENTS=ROOT/"collector-events.jsonl"
+          LAST_BEAT=time.monotonic()
+          LAST_PROGRESS=LAST_BEAT
+          LAST_PROGRESS_UTC=utc()
+          CURRENT_TASK=None
+          LAST_TASK=None
+          LAST_EVENT=None
+          LAST_RESULT=None
+          def write_heartbeat(state,error=None):
+              global LAST_BEAT
+              LAST_BEAT=time.monotonic()
+              data={"time":utc(),"pid":os.getpid(),"state":state,"current_task":CURRENT_TASK,"last_task":LAST_TASK,"last_event":LAST_EVENT,"last_result":LAST_RESULT,"last_progress_utc":LAST_PROGRESS_UTC,"error":error}
+              tmp=HEART.with_suffix(".tmp")
+              tmp.write_text(json.dumps(data,ensure_ascii=False),encoding="utf-8")
+              os.chmod(tmp,0o600);tmp.replace(HEART)
+          def emit(event,**k):
+              global LAST_BEAT,LAST_PROGRESS,LAST_PROGRESS_UTC,CURRENT_TASK,LAST_TASK,LAST_EVENT,LAST_RESULT
+              now=time.monotonic();LAST_BEAT=now;LAST_EVENT=event
+              if event in ("V10_TASK_CLAIMED","V10_LIST_COMMITTED","V10_DETAIL_ROOTS_SAVED","V10_STAGE_END","V10_RESULT","V10_QUEUE_EMPTY","COLLECTOR_RETRY"):
+                  LAST_PROGRESS=now;LAST_PROGRESS_UTC=utc()
+              if event=="V10_TASK_CLAIMED":CURRENT_TASK=k.get("task");LAST_TASK=CURRENT_TASK
+              if event in ("V10_RESULT","V10_QUEUE_EMPTY"):CURRENT_TASK=None
+              if event=="V10_RESULT":LAST_RESULT=k.get("after")
+              state="WAITING_QUEUE" if event=="V10_QUEUE_EMPTY" else "WAITING_BROWSER" if event.startswith("COLLECTOR_WAITING") else "RUNNING" if CURRENT_TASK else "POLLING"
+              write_heartbeat(state)
+              line=json.dumps({"event":event,"time":utc(),"run":RUN,**k},ensure_ascii=False)
+              print(line,flush=True)
+              if event in ("V10_TASK_CLAIMED","V10_LIST_COMMITTED","V10_DETAIL_ROOTS_SAVED","V10_STAGE_END","V10_RESULT","V10_QUEUE_EMPTY","COLLECTOR_RETRY","COLLECTOR_WAITING_RUNNER_WATCHDOG","COLLECTOR_WAITING_CHROME_9555","COLLECTOR_WAITING_CHROME_PROFILE","COLLECTOR_WAITING_MAP_TAB"):
+                  with EVENTS.open("a",encoding="utf-8") as f:f.write(line+"\\n")
+          def obj(x):return x if isinstance(x,dict) else {}
+          def arr(x):return x if isinstance(x,list) else []
+          def path_id(path):
+              m=re.search(r"/(\d{4,20})(?:/|$)",path)
+              return m.group(1) if m else None
+          def canonical(v):
+              return json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(",",":"))
+          def digest(v):return hashlib.sha256(canonical(v).encode()).hexdigest()
+          def fast_fields(c,r,v,path="$",depth=0):
+              seen=set()
+              def walk(x,p,d):
+                  if d>16:return
+                  seen.add((r,p,type(x).__name__))
+                  if isinstance(x,dict):
+                      for k,z in x.items():walk(z,p+"."+k,d+1)
+                  elif isinstance(x,list):
+                      for z in x:walk(z,p+"[]",d+1)
+              walk(v,path,depth)
+              c.executemany("INSERT OR IGNORE INTO field_inventory(response_id,json_path,value_type) VALUES(?,?,?)",sorted(seen))
+          w.fields=fast_fields
+          w.SAFE_SCALARS.update({"total","bookingBusinessId","bookingItemId"})
+          w.SAFE_NESTED.update({"naverBooking","bookingBusiness","bookingItems","bizItems"})
+          old_store=w.store
+          def fast_store(c,r,root,v,ts):
+              if root!="restaurantSchedules":return old_store(c,r,root,v,ts)
+              dates=[];slots=[];heads=[]
+              for i,x in enumerate(arr(v)):
+                  x=obj(x);iid=w.ident(x.get("bizItemId"))
+                  for j,date in enumerate(arr(x.get("schedules"))):
+                      date=obj(date);dates.append((r,i,j,iid,w.txt(date.get("date")),w.txt(date.get("status"))))
+                      for k,slot in enumerate(arr(date.get("timeSlots"))):
+                          slot=obj(slot);slots.append((r,i,j,k,w.txt(slot.get("startDateTime")),w.txt(slot.get("status")),w.num(slot.get("remainStock")),w.num(slot.get("presentMaxHeadCount"))))
+                          heads.extend((r,i,j,k,h) for h in sorted(set(h for h in arr(slot.get("bookableHeadCounts")) if type(h)==int)))
+              c.executemany("INSERT OR IGNORE INTO booking_date_capture VALUES(?,?,?,?,?,?)",dates)
+              c.executemany("INSERT OR IGNORE INTO booking_slot_capture VALUES(?,?,?,?,?,?,?,?)",slots)
+              c.executemany("INSERT OR IGNORE INTO booking_headcount_capture VALUES(?,?,?,?,?)",heads)
+          w.store=fast_store
+          def prepare(c):
+              backup=ROOT/"place-research-before-direct-repair.sqlite3"
+              if not backup.exists():
+                  with sqlite3.connect(backup) as dst:c.backup(dst)
+              c.executescript("""
+              CREATE TABLE IF NOT EXISTS response_duplicate(
+                  duplicate_response_id INTEGER PRIMARY KEY REFERENCES capture_response(response_id),
+                  canonical_response_id INTEGER NOT NULL REFERENCES capture_response(response_id),
+                  payload_sha256 TEXT NOT NULL, scope TEXT NOT NULL,
+                  detected_at TEXT NOT NULL, CHECK(duplicate_response_id<>canonical_response_id));
+              CREATE TABLE IF NOT EXISTS response_dedup_key(
+                  source_id INTEGER NOT NULL REFERENCES capture_source(source_id),scope TEXT NOT NULL,
+                  root TEXT NOT NULL,payload_sha256 TEXT NOT NULL,
+                  response_id INTEGER NOT NULL REFERENCES capture_response(response_id),
+                  PRIMARY KEY(source_id,scope,root,payload_sha256));
+              """)
+              # Preserve original response and relationship evidence. Only remove redundant
+              # derived schedule rows for exact same payload, same place, same capture run.
+              rows=c.execute("""SELECT r.response_id,r.source_id,r.root,r.public_payload_json,d.place_id
+                FROM capture_response r JOIN capture_source s USING(source_id)
+                JOIN place_detail_section d USING(response_id)
+                WHERE s.filename LIKE 'bounded-ui-diagnostic:%' AND r.root=d.section_name
+                AND r.public_payload_json IS NOT NULL ORDER BY r.response_id""").fetchall()
+              removed={"booking_headcount_capture":0,"booking_slot_capture":0,"booking_date_capture":0}
+              duplicates=[];different=[]
+              seen={}
+              with c:
+                  for row in rows:
+                      rid,src,root,raw,p=row;h=digest(json.loads(raw));scope="place:"+p
+                      key=(src,scope,root,h);group=(src,scope,root)
+                      prev=seen.setdefault(group,set())
+                      if prev and h not in prev:different.append(root)
+                      prev.add(h)
+                      c.execute("INSERT OR IGNORE INTO response_dedup_key VALUES(?,?,?,?,?)",(src,scope,root,h,rid))
+                      first=c.execute("SELECT response_id FROM response_dedup_key WHERE source_id=? AND scope=? AND root=? AND payload_sha256=?",key).fetchone()[0]
+                      if first==rid:continue
+                      c.execute("INSERT OR IGNORE INTO response_duplicate VALUES(?,?,?,?,?)",(rid,first,h,scope,utc()))
+                      duplicates.append({"root":root,"duplicate":rid,"canonical":first})
+                      if root=="restaurantSchedules":
+                          for t in removed:
+                              removed[t]+=c.execute("DELETE FROM "+t+" WHERE response_id=?",(rid,)).rowcount
+              w.verify(c)
+              emit("EXACT_DUPLICATE_REPAIR",duplicates=duplicates,different_payload_roots=different,removed_derived_rows=removed,raw_responses_preserved=True)
+          class AccessStop(Exception):pass
+          class Browser:
+              def __init__(self,page):
+                  self.page=page;self.denied=[];self.events=[];self.errors=[];self.shapes=[];self.documents=[];self.phase="search"
+                  page.context.on("response",self.status);page.context.on("requestfinished",self.done)
+              def status(self,r):
+                  if urlsplit(r.url).hostname in ALLOWED and r.status in (401,403,429):self.denied.append(r.status)
+                  if self.phase=="detail" and urlsplit(r.url).hostname=="pcmap.place.naver.com" and r.request.resource_type=="document":
+                      self.documents.append({"id":path_id(urlsplit(r.url).path),"status":r.status,"path":urlsplit(r.url).path})
+              def check(self):
+                  reason=None
+                  if STOP.exists():raise AccessStop("EXISTING_ACCESS_STOP")
+                  if self.denied:reason="HTTP_"+str(self.denied[0])
+                  for f in self.page.frames:
+                      if urlsplit(f.url).hostname not in ALLOWED:continue
+                      if re.search(r"captcha|challenge",f.url,re.I):reason="CHALLENGE"
+                      try:t=f.locator("body").inner_text(timeout=400)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):reason="VISIBLE_RESTRICTION"
+                  if reason:
+                      w.atomic(STOP,{"time":utc(),"reason":reason})
+                      raise AccessStop(reason)
+              def done(self,req):
+                  u=urlsplit(req.url)
+                  if self.denied or u.hostname not in ALLOWED or u.path!="/graphql" or req.resource_type not in ("xhr","fetch"):return
+                  try:
+                      f=req.frame
+                      if f.page!=self.page:return
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or 0)>2000000:return
+                      raw=r.json()
+                      try:post=req.post_data_json
+                      except Exception:post=None
+                      ops=post if isinstance(post,list) else [post]
+                      for i,e in enumerate(raw if isinstance(raw,list) else [raw]):
+                          if not isinstance(e,dict):continue
+                          op=obj(ops[i]) if i<len(ops) else {}
+                          inp=obj(obj(op.get("variables")).get("input"))
+                          meta={k:inp[k] for k in ("query","start","display") if type(inp.get(k)) in (str,int)}
+                          for k,v in obj(e.get("data")).items():
+                              # Store only narrow business-level fields, no reviewer/user/account payload.
+                              if self.phase=="detail" and k in w.ROOTS:
+                                  shape={"type":type(v).__name__}
+                                  if isinstance(v,list):shape["count"]=len(v)
+                                  elif isinstance(v,dict):
+                                      for field in ("items","menus","schedules","rooms","textSummaries","clousStyles"):
+                                          value=obj(v).get(field)
+                                          if isinstance(value,list):shape[field+"_count"]=len(value)
+                                  if k in ("visitorReviewStats","placeDetail","business"):
+                                      shape["identity"]={a:w.pid(obj(v).get(a)) for a in ("id","placeId","businessId") if a in obj(v)}
+                                  self.shapes.append({"frame":f.name,"frame_id":path_id(urlsplit(f.url).path),"http":r.status,"graphql_errors":bool(e.get("errors")),"roots":{k:shape}})
+                              if e.get("errors") or k not in w.ROOTS or v is None:continue
+                              if k in ("placeList","restaurants","openingRestaurants"):
+                                  # Keep only public business-list fields and exact provider IDs.
+                                  g=obj(obj(v).get("businesses")) or obj(v)
+                                  rows=arr(g.get("items")) or arr(g.get("restaurants")) or arr(v)
+                                  keys=("id","placeId","name","businessType","address","roadAddress","commonAddress","longitude","latitude","hasBooking","hasNPay","representativePrice","reprPrice","visitorReviewCount","visitorReviewScore","blogCafeReviewCount")
+                                  v={"businesses":{"items":[{a:x[a] for a in keys if a in x} for x in rows if isinstance(x,dict) and w.pid(x.get("id") or x.get("placeId"))],"total":g.get("total")}}
+                              else:
+                                  # worker-v3 projects only approved public business/booking fields.
+                                  v=w.project(v)
+                              self.events.append({"phase":self.phase,"frame":f.name,"frame_id":path_id(urlsplit(f.url).path),"host":u.hostname,"operation":op.get("operationName") if isinstance(op.get("operationName"),str) else None,"root":k,"meta":meta,"value":v})
+                  except Exception as e:self.errors.append(type(e).__name__)
+              def wait(self,seconds):
+                  for _ in range(int(seconds*2)):
+                      self.page.wait_for_timeout(500);self.check()
+          def counts(c):
+              return {t:c.execute("select count(*) from "+t).fetchone()[0] for t in ("place_identity","search_page","search_page_member","capture_response","place_detail_section","review_summary","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture","relation_evidence")}
+          def commit(c,sid,event,seq,p=None):
+              root=event["root"];v=event["value"];ts=utc()
+              scope="place:"+p if p else "query:"+canonical(event["meta"])
+              h=digest(v)
+              with c:
+                  existing=c.execute("SELECT response_id FROM response_dedup_key WHERE source_id=? AND scope=? AND root=? AND payload_sha256=?",(sid,scope,root,h)).fetchone()
+                  if existing:
+                      emit("DUPLICATE_SKIPPED",root=root,canonical=existing[0]);return None
+                  rid=w.response(c,sid,seq,0,root,v,ts)
+                  c.execute("INSERT INTO response_dedup_key VALUES(?,?,?,?,?)",(sid,scope,root,h,rid))
+                  c.execute("UPDATE capture_response SET operation=?,endpoint_path='/graphql' WHERE response_id=?",(event["operation"],rid))
+                  w.store(c,rid,root,v,ts)
+                  if p:
+                      w.identity(c,p)
+                      w.ins(c,"place_detail_section",place_id=p,response_id=rid,section_name=root,public_value_json=w.J(v))
+                      if root=="visitorReviewStats":
+                          c.execute("UPDATE review_summary SET place_id=? WHERE response_id=? AND provider_id=?",(p,rid,p))
+                          w.ins(c,"relation_evidence",from_namespace="place",from_id=p,to_namespace="visitorReviewStats",to_id=p,relation_type="detail_json_identity",response_id=rid,verification_state="verified",evidence_note="Exact public detail frame ID and JSON id matched")
+                  elif root in ("placeList","restaurants","openingRestaurants"):
+                      m=event["meta"];group=obj(obj(v).get("businesses"))
+                      c.execute("UPDATE search_page SET query_text=?,start_offset=?,display_count=?,reported_total=? WHERE response_id=?",(m.get("query"),m.get("start"),m.get("display"),group.get("total"),rid))
+              row_count=len(arr(obj(obj(v).get("businesses")).get("items"))) if root in ("placeList","restaurants","openingRestaurants") else (len(v) if isinstance(v,list) else None)
+              emit("SQL_RESPONSE_COMMITTED",root=root,response_id=rid,place_id=p,rows=row_count)
+              return rid
+          def verify_contract(c):
+              routes=dict(c.execute("SELECT keyword,list_path FROM category_route"))
+              assert set(routes)==set(CONTRACT),(sorted(routes),sorted(CONTRACT))
+              for cat in CONTRACT:
+                  assert routes[cat].startswith("/")
+                  a=c.execute("SELECT count(*) FROM category_detail_audit WHERE category=?",(cat,)).fetchone()[0]
+                  assert a>=1,(cat,a)
+              emit("ALL_CATEGORY_CONTRACT_VERIFIED",categories=len(routes),paths=len(set(routes.values())),offline=True)
+          def browser_preflight():
+              if STOP.exists():return False
+              runner=subprocess.run(["pgrep","-f","[r]unner_watchdog.py"],capture_output=True,text=True)
+              if runner.returncode!=0:
+                  emit("COLLECTOR_WAITING_RUNNER_WATCHDOG");return False
+              pids=subprocess.run(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],capture_output=True,text=True)
+              if pids.returncode!=0 or not pids.stdout.strip():
+                  emit("COLLECTOR_WAITING_CHROME_9555");return False
+              profile_ok=False
+              for pid in pids.stdout.split():
+                  cmd=subprocess.check_output(["ps","-p",pid,"-o","command="],text=True)
+                  if "--user-data-dir="+str(ROOT.parent/"chrome-profile") in cmd:profile_ok=True
+              if not profile_ok:
+                  emit("COLLECTOR_WAITING_CHROME_PROFILE");return False
+              with sync_playwright() as pw:
+                  b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+                  pages=[p for context in b.contexts for p in context.pages if urlsplit(p.url).hostname=="map.naver.com"]
+                  if len(pages)!=1:
+                      emit("COLLECTOR_WAITING_MAP_TAB",count=len(pages));return False
+              return True
+          def main():
+              global RUN,CURRENT_TASK
+              RUN=uuid.uuid4().hex;CURRENT_TASK=None
+              assert not STOP.exists(),"SITE_REVIEW_REQUIRED"
+              lock=(ROOT/"place-db-writer.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              c=w.conn(ROOT/"place-research-v1.sqlite3")
+              backup=ROOT/"place-research-before-integrated-v10.sqlite3"
+              if not backup.exists():
+                  with sqlite3.connect(backup) as dest:c.backup(dest)
+              q.schema(c);v7.schema(c);q.recover(c);q.reconcile(c);before=counts(c)
+              # Check the known null response is not eligible for review retry, using real DB evidence.
+              old=c.execute("SELECT state FROM v7_detail_component_state WHERE place_id='2066967049' AND root='visitorReviewStats'").fetchone()
+              assert old and old[0]=="NULL_CONFIRMED"
+              assert c.execute("SELECT state FROM collection_task WHERE task_id='list-v6:병원:71'").fetchone()[0]=="COMPLETED"
+              emit("PRESERVED_CHECKPOINTS",hospital_list="COMPLETED",hospital_review=old[0])
+              q.test(c);v7.test()
+              if not browser_preflight():return
+              job=q.claim(c)
+              if not job:
+                  emit("V10_QUEUE_EMPTY",queue=q.metrics(c));return
+              key,attempt_number,aid=job
+              CURRENT_TASK=key
+              task_row=c.execute("SELECT scope_json FROM collection_task WHERE task_id=?",(key,)).fetchone()
+              if not task_row:
+                  q.finish_failure(c,job,"TASK_SCOPE_MISSING")
+                  emit("V10_TASK_SCOPE_MISSING",task=key);return
+              task_scope=json.loads(task_row[0])
+              CAT=task_scope.get("category")
+              OFFSET=task_scope.get("start_offset")
+              query=task_scope.get("query")
+              if CAT not in CONTRACT or type(OFFSET) is not int or OFFSET<1 or query!=SCOPE+" "+CAT:
+                  q.finish_failure(c,job,"TASK_SCOPE_INVALID")
+                  emit("V10_TASK_SCOPE_INVALID",task=key);return
+              emit("V10_TASK_CLAIMED",task=key,category=CAT,offset=OFFSET,attempt=attempt_number)
+              with c:
+                  w.ins(c,"capture_source",sha256=hashlib.sha256(("bounded-ui:"+RUN).encode()).hexdigest(),filename="bounded-ui-diagnostic:"+RUN,mode="authorized_input",imported_at=utc())
+              sid=c.execute("SELECT source_id FROM capture_source WHERE filename=?",("bounded-ui-diagnostic:"+RUN,)).fetchone()[0]
+              seq=0;list_saved=False;detail_result=None;failure=None;rid=None
+              with sync_playwright() as pw:
+                  b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+                  pages=[p for cx in b.contexts for p in cx.pages if urlsplit(p.url).hostname=="map.naver.com"]
+                  assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+                  page=pages[0];g=Browser(page);selector,child=CONTRACT[CAT]
+                  try:
+                      g.check()
+                      page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=22000)
+                      f=None
+                      for _ in range(14):
+                          g.wait(.5);frame=page.frame(name="searchIframe")
+                          if frame and urlsplit(frame.url).hostname=="pcmap.place.naver.com" and frame.locator(selector).count():f=frame;break
+                      if not f:raise RuntimeError("LIST_FRAME_NOT_FOUND")
+                      if OFFSET>1:
+                          page_no=((OFFSET-1)//70)+1
+                          buttons=[x for x in f.get_by_role("button",name=str(page_no),exact=True).all() if x.is_visible()]
+                          if len(buttons)!=1:raise RuntimeError("PAGE_CONTROL_NOT_UNIQUE")
+                          buttons[0].click(timeout=8000);g.wait(6)
+                          if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!=str(page_no):raise RuntimeError("PAGE_NOT_CONFIRMED")
+                          candidate_events=g.events
+                      else:
+                          # Page 1 is SSR on initial load. A normal 2 -> 1 transition triggers its JSON response.
+                          page2=[x for x in f.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
+                          if len(page2)!=1:raise RuntimeError("PAGE2_CONTROL_NOT_UNIQUE")
+                          page2[0].click(timeout=8000);g.wait(6)
+                          if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!="2":raise RuntimeError("PAGE2_NOT_CONFIRMED")
+                          page1=[x for x in f.get_by_role("button",name="1",exact=True).all() if x.is_visible()]
+                          if len(page1)!=1:raise RuntimeError("PAGE1_CONTROL_NOT_UNIQUE")
+                          page1_event_start=len(g.events)
+                          page1[0].click(timeout=8000);g.wait(6)
+                          if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!="1":raise RuntimeError("PAGE1_RETURN_NOT_CONFIRMED")
+                          candidate_events=g.events[page1_event_start:]
+                          emit("V10_PAGE1_ROUNDTRIP",page2_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"roots":[e["root"]]} for e in g.events if e["phase"]=="search" and e["meta"].get("start")==71],page1_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"roots":[e["root"]]} for e in candidate_events])
+                      evs=[ev for ev in candidate_events if ev["phase"]=="search" and ev["root"] in ("placeList","restaurants","openingRestaurants") and ev["meta"].get("query")==query and ev["meta"].get("start")==OFFSET and arr(obj(obj(ev["value"]).get("businesses")).get("items"))]
+                      if not evs:
+                          emit("LIST_CAPTURE_DIAGNOSTIC",task=key,query=query,expected_offset=OFFSET,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start"),"display":e["meta"].get("display")} for e in g.events if e["phase"]=="search"])
+                          raise RuntimeError("LIST_JSON_NOT_CONFIRMED")
+                      seq+=1;rid=commit(c,sid,evs[0],seq)
+                      assert rid
+                      q.reconcile(c)
+                      list_saved=c.execute("SELECT state FROM collection_task WHERE task_id=?",(key,)).fetchone()[0]=="COMPLETED"
+                      assert list_saved
+                      with c:c.execute("UPDATE collection_attempt SET result='COMPLETED',response_id=?,finished_at=? WHERE attempt_id=?",(rid,utc(),aid))
+                      emit("V10_LIST_COMMITTED",task=key,response_id=rid)
+                      # A detail check is separate from the already committed list task.
+                      links=[x for x in f.locator(selector).all()[:12] if x.is_visible()]
+                      if not links:raise RuntimeError("NO_VISIBLE_TITLE")
+                      link=links[0]
+                      title=(link.locator(child).first.inner_text(timeout=1500) if child and link.locator(child).count() else link.inner_text(timeout=1500)).splitlines()[0].strip()
+                      ids={r[0] for r in c.execute("SELECT place_id FROM place_observation WHERE response_id=? AND kind='list' AND name=?",(rid,title))}
+                      if len(ids)!=1:raise RuntimeError("DETAIL_EXPECTED_ID_NOT_UNIQUE")
+                      expected=next(iter(ids))
+                      prior=c.execute("SELECT access_state FROM v7_detail_access WHERE place_id=?",(expected,)).fetchone()
+                      if prior and prior[0]=="VERIFIED":
+                          emit("V10_DETAIL_SKIPPED_VERIFIED",place_id=expected)
+                      else:
+                          g.phase="detail";g.events.clear();g.shapes.clear();g.documents.clear()
+                          link.click(timeout=10000)
+                          entry=None
+                          for _ in range(20):
+                              g.wait(.5);e=page.frame(name="entryIframe")
+                              if e and path_id(urlsplit(e.url).path):
+                                  entry=e
+                                  if any(set(x["roots"]) & {"placeDetail","visitorReviewStats","bizItems","bookingItems","menu","restaurantSchedules"} for x in g.shapes):break
+                          if not entry:raise RuntimeError("DETAIL_NOT_OPENED")
+                          g.wait(2);actual=path_id(urlsplit(entry.url).path)
+                          visible=title in entry.locator("body").inner_text(timeout=2000)
+                          http=next((r["status"] for r in reversed(g.documents) if r["id"]==actual and r["path"].endswith("/home")),None)
+                          detail_result=v7.classify(expected,actual,visible,http,g.shapes)
+                          if detail_result["access"]!="VERIFIED":raise RuntimeError(detail_result["access"])
+                          detail_saved=[]
+                          for ev in g.events:
+                              if ev["phase"]!="detail" or ev["frame"]!="entryIframe" or ev["frame_id"]!=expected:continue
+                              if ev["root"]=="placeDetail":
+                                  json_id=w.pid(obj(ev["value"]).get("id") or obj(ev["value"]).get("placeId"))
+                                  if json_id!=expected:
+                                      emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=json_id,root=ev["root"])
+                                      continue
+                              if ev["root"]=="visitorReviewStats" and w.pid(obj(ev["value"]).get("id"))!=expected:
+                                  emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=w.pid(obj(ev["value"]).get("id")),root=ev["root"])
+                                  continue
+                              seq+=1
+                              saved=commit(c,sid,ev,seq,expected)
+                              if saved:detail_saved.append(ev["root"])
+                          v7.apply(c,expected,visible,http,detail_result)
+                          emit("V10_DETAIL_ROOTS_SAVED",place_id=expected,roots=sorted(set(detail_saved)))
+                          emit("V10_DETAIL_CLASSIFIED",place_id=expected,result=detail_result)
+                  except AccessStop as e:
+                      failure=str(e)
+                      if not list_saved:
+                          with c:
+                              c.execute("UPDATE collection_task SET state='BLOCKED',last_error=?,updated_at=? WHERE task_id=?",(failure,utc(),key))
+                              c.execute("UPDATE collection_attempt SET result='BLOCKED',error_code=?,finished_at=? WHERE attempt_id=?",(failure,utc(),aid))
+                  except Exception as e:
+                      failure=str(e) if type(e) is RuntimeError else type(e).__name__
+                      if not list_saved:q.finish_failure(c,job,failure)
+                  finally:
+                      emit("V10_STAGE_END",list_saved=list_saved,detail_result=detail_result,error=failure,response_errors=g.errors)
+              q.verify(c);after=counts(c)
+              emit("V10_RESULT",before=before,after=after,delta={k:after[k]-before[k] for k in before},queue=q.metrics(c),error=failure,integrity="ok",scope="one category sample")
+              assert list_saved,"LIST_STAGE_NOT_CONFIRMED"
+          def continuous_main():
+              def progress_guard():
+                  while not STOP.exists():
+                      time.sleep(15)
+                      if CURRENT_TASK and time.monotonic()-LAST_PROGRESS>120:
+                          print(json.dumps({"event":"COLLECTOR_STALL","task":CURRENT_TASK,"stall_seconds":int(time.monotonic()-LAST_PROGRESS)},ensure_ascii=False),flush=True)
+                          os._exit(2)
+                      write_heartbeat("RUNNING" if CURRENT_TASK else "WAITING_QUEUE")
+              write_heartbeat("STARTING")
+              threading.Thread(target=progress_guard,daemon=True).start()
+              while not STOP.exists():
+                  try:
+                      main()
+                  except BaseException as e:
+                      if STOP.exists():break
+                      CURRENT_TASK=None
+                      emit("COLLECTOR_RETRY",error=type(e).__name__)
+                  for _ in range(15):
+                      if STOP.exists():break
+                      time.sleep(1)
+              write_heartbeat("STOPPED",error="SITE_REVIEW_REQUIRED" if STOP.exists() else None)
+          if __name__=="__main__":
+              if "--continuous" in sys.argv:continuous_main()
+              else:main()
+          PYCODE
+          chmod 700 "$DIR/collector-v1.py"
+          "$PY" -m py_compile "$DIR/collector-v1.py"
+          "$PY" -u "$DIR/collector-v1.py" --once
+
+          # Install the dedicated continuous collector, reusing the existing Chrome 9555 session.
+          LABEL=com.hitel.naverplace.live-collector
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          mkdir -p "$HOME/Library/LaunchAgents"
+          "$PY" - "$PLIST" "$PY" "$DIR" "$LABEL" <<'PLIST_SOURCE'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:];p=Path(root)
+          with open(path,'wb') as f:
+              plistlib.dump({'Label':label,'ProgramArguments':[py,'-u',str(p/'collector-v1.py'),'--continuous'],'RunAtLoad':True,'KeepAlive':{'SuccessfulExit':False},'ThrottleInterval':60,'WorkingDirectory':root,'StandardOutPath':str(p/'collector.stdout.log'),'StandardErrorPath':str(p/'collector.stderr.log')},f)
+          PLIST_SOURCE
+          chmod 600 "$PLIST"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+              launchctl kickstart -k "$DOMAIN/$LABEL"
+          else
+              launchctl bootstrap "$DOMAIN" "$PLIST"
+          fi
+
+          # Update the existing progress watchdog in place; no duplicate LaunchAgent.
+          cat > "$DIR/progress_watchdog.py" <<'PYTHON_SOURCE'
+          import datetime,json,os,sqlite3,subprocess,sys,time
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          DB=ROOT/"place-research-v1.sqlite3"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def load(p):
+              try:return json.loads(p.read_text(encoding="utf-8"))
+              except Exception:return {}
+          def age(value):
+              try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(value)).total_seconds(),2)
+              except Exception:return None
+          def atomic(p,o):
+              t=p.with_suffix(".tmp");t.write_text(json.dumps(o,ensure_ascii=False,indent=2),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
+          def snapshot():
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+                  counts={name:c.execute("SELECT count(*) FROM "+name).fetchone()[0] for name in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","review_summary","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture","relation_evidence","place_detail_task")}
+                  list_queue=dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state"))
+                  detail_queue=dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state"))
+                  next_row=c.execute("SELECT task_id,state,attempt_count,scope_json FROM collection_task WHERE kind='category_list_page_v6' AND state IN ('PENDING','PARTIAL') AND attempt_count<2 ORDER BY CASE state WHEN 'PENDING' THEN 0 ELSE 1 END,attempt_count,task_id LIMIT 1").fetchone()
+                  next_task=None
+                  if next_row:
+                      try:
+                          scope=json.loads(next_row[3]);next_task={"task_id":next_row[0],"state":next_row[1],"attempt_count":next_row[2],"category":scope.get("category"),"start_offset":scope.get("start_offset")}
+                      except Exception:next_task={"task_id":next_row[0],"state":next_row[1]}
+                  milestones=[dict(r) for r in c.execute("SELECT id,title,state,prerequisite FROM milestones ORDER BY id")]
+                  schema_version=c.execute("SELECT max(version) FROM schema_revision").fetchone()[0]
+                  table_count=c.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+                  integrity=c.execute("PRAGMA quick_check").fetchone()[0]
+                  fk_errors=len(c.execute("PRAGMA foreign_key_check").fetchall())
+                  last_capture=c.execute("SELECT max(observed_at) FROM capture_response").fetchone()[0]
+                  category_routes=c.execute("SELECT count(*) FROM category_route").fetchone()[0]
+                  verified_access=c.execute("SELECT count(*) FROM v7_detail_access WHERE access_state='VERIFIED'").fetchone()[0]
+                  detail_json=c.execute("SELECT count(DISTINCT place_id) FROM place_observation WHERE kind='detail'").fetchone()[0]
+              collector=load(ROOT/"collector-heartbeat.json")
+              collector_age=age(collector.get("time"));progress_age=age(collector.get("last_progress_utc"))
+              stop=(ROOT/"site-probe-stop.json").exists()
+              runner_alive=subprocess.run(["pgrep","-f","[r]unner_watchdog.py"],capture_output=True).returncode==0
+              chrome_alive=subprocess.run(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],capture_output=True).returncode==0
+              collector_state=collector.get("state","NOT_INSTALLED")
+              active=collector_age is not None and 0<=collector_age<=90 and collector_state in ("RUNNING","WAITING_QUEUE","POLLING")
+              live_state="BLOCKED_ACCESS_STOP" if stop else "RUNNING" if active and collector_state=="RUNNING" else "IDLE" if active else "STALE" if collector_age is not None and collector_age>120 else "WAITING"
+              states={x["id"]:x["state"] for x in milestones}
+              ready=[x["id"] for x in milestones if x["state"] in ("PENDING","PARTIAL") and (x["prerequisite"] is None or states.get(x["prerequisite"])=="COMPLETED")]
+              return {"places":counts["place_identity"],"list_pages":counts["search_page"],"list_memberships":counts["search_page_member"],"visible_detail_matches":verified_access,"detail_json_matches":detail_json,"milestones":milestones,"ready_for_review":ready,"network_requests":0,"automatic_site_execution":active,"counts":counts,"list_queue":list_queue,"detail_queue":detail_queue,"next_list_task":next_task,"collector_state":collector_state,"collector_live_state":live_state,"collector_heartbeat_age":collector_age,"collector_last_progress_age":progress_age,"collector_last_task":collector.get("last_task"),"collector_current_task":collector.get("current_task"),"runner_watchdog_alive":runner_alive,"chrome_9555_listening":chrome_alive,"stop_marker":stop,"schema_version":schema_version,"table_count":table_count,"integrity":integrity,"foreign_key_errors":fk_errors,"last_capture_at":last_capture,"category_routes":category_routes}
+          def main():
+              os.umask(0o077);last=None
+              while True:
+                  try:
+                      p=snapshot();state="MONITORING" if p["integrity"]=="ok" and p["foreign_key_errors"]==0 else "DEGRADED"
+                      data={"heartbeat_utc":utc(),"pid":os.getpid(),"state":state,"progress":p}
+                      atomic(ROOT/"progress-watchdog.json",data)
+                      if p!=last:
+                          with (ROOT/"progress-events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":utc(),"event":"PROGRESS_CHANGED","progress":p},ensure_ascii=False)+"\n")
+                          last=p
+                      if "--once" in sys.argv:print(json.dumps(data,ensure_ascii=False),flush=True);return
+                  except Exception as e:
+                      atomic(ROOT/"progress-watchdog.json",{"heartbeat_utc":utc(),"pid":os.getpid(),"state":"ERROR","error":type(e).__name__})
+                      if "--once" in sys.argv:raise
+                  time.sleep(15)
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          chmod 700 "$DIR/progress_watchdog.py"
+          "$PY" -m py_compile "$DIR/progress_watchdog.py"
+          "$PY" "$DIR/progress_watchdog.py" --once
+          LABEL=com.hitel.naverplace.progress-watchdog
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+              launchctl kickstart -k "$DOMAIN/$LABEL"
+          else
+              launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist"
+          fi
+
+          # Refresh the existing local operations monitor with current schema and collector status.
+          cat > "$DIR/ops-v1.py" <<'PYTHON_SOURCE'
+          import datetime,fcntl,json,os,sqlite3,sys,time
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          DB=ROOT/"place-research-v1.sqlite3"
+          STOP=ROOT/"ops-stop.json"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def J(v):return json.dumps(v,ensure_ascii=False,separators=(",",":"))
+          def atomic(p,v):
+              t=p.with_suffix(".tmp");t.write_text(J(v),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
+          def load(p):
+              try:return json.loads(p.read_text(encoding="utf-8"))
+              except Exception:return {}
+          def age(o,k):
+              try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(o[k])).total_seconds(),2)
+              except Exception:return None
+          def snapshot():
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+                  c.execute("BEGIN")
+                  tables=("place_identity","capture_response","capture_source","search_page","search_page_member","place_observation","category_node","filter_option","booking_item","menu_observation","schedule_observation","beauty_style","fuel_price","relation_evidence","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture")
+                  counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}
+                  queue=dict(c.execute("SELECT state,count(*) FROM collection_task GROUP BY state"))
+                  list_queue=dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state"))
+                  detail_queue=dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state"))
+                  milestones=dict(c.execute("SELECT state,count(*) FROM milestones GROUP BY state"))
+                  source_count=c.execute("SELECT COUNT(*) FROM capture_source WHERE filename LIKE '%.jsonl'").fetchone()[0]
+                  detail=c.execute("SELECT COUNT(DISTINCT place_id) FROM place_observation WHERE kind='detail'").fetchone()[0]
+                  missing=c.execute("SELECT COUNT(*) FROM place_identity p WHERE NOT EXISTS(SELECT 1 FROM place_observation o WHERE o.place_id=p.place_id AND o.kind='detail')").fetchone()[0]
+                  checks={"foreign_key_errors":len(c.execute("PRAGMA foreign_key_check").fetchall()),"integrity":c.execute("PRAGMA quick_check").fetchone()[0],"schema_version":c.execute("SELECT max(version) FROM schema_revision").fetchone()[0],"table_count":c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]}
+              worker=load(ROOT/"worker-heartbeat.json");monitor=load(ROOT/"progress-watchdog.json");collector=load(ROOT/"collector-heartbeat.json")
+              wa=age(worker,"time");ma=age(monitor,"heartbeat_utc");ca=age(collector,"time")
+              stop=(ROOT/"site-probe-stop.json").exists();cstate=collector.get("state")
+              collector_active=ca is not None and 0<=ca<=90 and cstate in ("RUNNING","WAITING_QUEUE","POLLING") and not stop
+              healthy=wa is not None and 0<=wa<=90 and ma is not None and 0<=ma<=90 and checks["foreign_key_errors"]==0 and checks["integrity"]=="ok" and collector_active
+              task_status={"DB_SCHEMA_CHECK":"COMPLETED" if checks["schema_version"]==3 and checks["table_count"]>=39 else "FAILED","QUEUE_AND_IDENTITY_CHECK":"COMPLETED" if checks["foreign_key_errors"]==0 and checks["integrity"]=="ok" else "FAILED","LOCAL_INGESTION_MONITOR":"RUNNING" if healthy else "DEGRADED","PC_SOURCE_IMPORT":"PARTIAL" if counts["capture_response"] else "WAITING_LOCAL_INPUT","DETAIL_LINKING":"PARTIAL" if detail else "WAITING_LOCAL_INPUT","LIVE_PROVIDER_COLLECTION":"BLOCKED_ACCESS_STOP" if stop else "RUNNING" if collector_active else "WAITING_COLLECTOR","PROVIDER_UI_DIAGNOSTIC":"ACTIVE" if collector_active else "REVIEW_REQUIRED"}
+              audit={"counts":counts,"queue":queue,"list_queue":list_queue,"detail_queue":detail_queue,"milestones":milestones,"detail_json_ids":detail,"missing_detail_ids":missing,"imported_jsonl_sources":source_count,"checks":checks,"tasks":task_status,"worker":{"pid":worker.get("pid"),"state":worker.get("state"),"heartbeat_age":wa},"progress_monitor":{"pid":monitor.get("pid"),"state":monitor.get("state"),"heartbeat_age":ma},"collector":{"pid":collector.get("pid"),"state":cstate,"heartbeat_age":ca,"last_progress_age":age(collector,"last_progress_utc"),"current_task":collector.get("current_task"),"last_task":collector.get("last_task")},"network_requests":0}
+              return audit,healthy
+          def backup():
+              dst=ROOT/"ops-backup.sqlite3";tmp=ROOT/"ops-backup.tmp.sqlite3"
+              if dst.exists() and time.time()-dst.stat().st_mtime<3600:return False
+              if tmp.exists():tmp.unlink()
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c,sqlite3.connect(tmp) as d:
+                  c.backup(d)
+                  assert d.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+              os.chmod(tmp,0o600);tmp.replace(dst);return True
+          def main():
+              os.umask(0o077)
+              with (ROOT/"ops.lock").open("a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);prior=None
+                  while not STOP.exists():
+                      try:
+                          data,healthy=snapshot();did_backup=backup() if healthy else False
+                          status={"time":utc(),"pid":os.getpid(),"state":"MONITORING" if healthy else "DEGRADED","backup_created":did_backup,**data}
+                          atomic(ROOT/"ops-status.json",status)
+                          marker=J({"counts":data["counts"],"queue":data["queue"],"tasks":data["tasks"],"checks":data["checks"],"collector":data["collector"]})
+                          if marker!=prior or did_backup:
+                              with (ROOT/"ops-events.jsonl").open("a",encoding="utf-8") as f:f.write(J(status)+"\n")
+                              print("OPS_CHANGE "+J(status),flush=True);prior=marker
+                          if "--once" in sys.argv:
+                              assert healthy,"WORKER_OR_COLLECTOR_UNHEALTHY"
+                              return
+                      except Exception as e:
+                          atomic(ROOT/"ops-status.json",{"time":utc(),"pid":os.getpid(),"state":"ERROR","error":type(e).__name__})
+                          print("OPS_ERROR "+type(e).__name__,flush=True)
+                          if "--once" in sys.argv:raise
+                      time.sleep(15)
+                  atomic(ROOT/"ops-status.json",{"time":utc(),"pid":os.getpid(),"state":"STOPPED"})
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          chmod 700 "$DIR/ops-v1.py"
+          "$PY" -m py_compile "$DIR/ops-v1.py"
+          "$PY" "$DIR/ops-v1.py" --once
+          LABEL=com.hitel.naverplace.local-operations
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+              launchctl kickstart -k "$DOMAIN/$LABEL"
+          else
+              launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist"
+          fi
+
+          sleep 17
+          "$PY" - "$DIR" <<'VERIFY'
+          import datetime,json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          c=json.loads((p/"collector-heartbeat.json").read_text())
+          w=json.loads((p/"progress-watchdog.json").read_text())
+          o=json.loads((p/"ops-status.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(c["time"])).total_seconds()
+          page=w["progress"]
+          assert 0<=age<=30 and c["state"] in ("RUNNING","WAITING_QUEUE","POLLING"),("COLLECTOR_HEARTBEAT",c)
+          assert w["state"]=="MONITORING" and page["integrity"]=="ok" and page["foreign_key_errors"]==0
+          assert page["collector_heartbeat_age"] is not None and page["collector_heartbeat_age"]<=30
+          assert o["state"]=="MONITORING" and o["tasks"]["LIVE_PROVIDER_COLLECTION"]=="RUNNING"
+          assert not (p/"site-probe-stop.json").exists()
+          print("PLACE_CONTINUOUS_COLLECTOR_VERIFIED "+json.dumps({"collector":c,"progress":page,"ops":o},ensure_ascii=False))
+          VERIFY
