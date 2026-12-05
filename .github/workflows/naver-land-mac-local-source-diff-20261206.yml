@@ -10,7 +10,7 @@ jobs:
     runs-on: [self-hosted, macOS, hitel-naverland-mac]
     timeout-minutes: 3
     steps:
-      - name: Compare Mac V1.2 with current GitHub version without modifying source
+      - name: Compare all tracked Mac collector sources with GitHub without modifying them
         shell: bash
         env:
           SOURCE_COMMIT: ${{ github.sha }}
@@ -18,33 +18,41 @@ jobs:
           "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
           import os,urllib.request,hashlib,difflib,json,datetime,re
           from pathlib import Path
-          local=Path.home()/'HITEL-NaverLand'/'database-v1'/'collector-v1.2-diagnostic-candidate.py'
+          D=Path.home()/'HITEL-NaverLand'/'database-v1'
           commit=os.environ.get('SOURCE_COMMIT','')
-          url='https://raw.githubusercontent.com/lyonbegin/hitel-scribd-runner/'+commit+'/naverland-db/collector-v1.2-diagnostic-candidate.py'
-          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+          files=[
+            ('collector-v1.py','naverland-db/collector-v1.py'),
+            ('collector-v1.1-candidate.py','naverland-db/collector-v1.1-candidate.py'),
+            ('collector-v1.2-diagnostic-candidate.py','naverland-db/collector-v1.2-diagnostic-candidate.py'),
+            ('incident-relay-v1.py','naverland-db/incident-relay-v1.py'),
+          ]
+          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\\0'+b).hexdigest()
           def emit(status,**data):print('LOCAL_SOURCE_DIFF '+json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'status':status,**data},ensure_ascii=False),flush=True)
-          try:
-            if not local.exists():
-              emit('local_missing',path=str(local))
-            else:
+          for local_name,remote_path in files:
+            try:
+              local=D/local_name
+              if not local.exists():
+                emit('local_missing',file=local_name);continue
               local_bytes=local.read_bytes()
+              url='https://raw.githubusercontent.com/lyonbegin/hitel-scribd-runner/'+commit+'/'+remote_path
               with urllib.request.urlopen(url,timeout=15) as response:
                 remote_bytes=response.read()
                 remote_url=response.geturl()
               local_text=local_bytes.decode('utf-8','replace')
               remote_text=remote_bytes.decode('utf-8','replace')
-              local_lines=local_text.splitlines()
-              remote_lines=remote_text.splitlines()
-              diff=list(difflib.unified_diff(remote_lines,local_lines,fromfile='github/V1.2',tofile='mac/V1.2',lineterm=''))
+              diff=list(difflib.unified_diff(remote_text.splitlines(),local_text.splitlines(),fromfile='github/'+remote_path,tofile='mac/'+local_name,lineterm=''))
               redacted=[]
               sensitive=re.compile(r'(token|password|passwd|secret|authorization|cookie|api[_-]?key)',re.I)
               for line in diff:
                 if sensitive.search(line) and not line.startswith(('+++','---','@@')):
                   redacted.append(re.sub(r'(?<=[:=]).*',' [REDACTED]',line))
                 else:redacted.append(line)
-              emit('compared',commit=commit,remote_url=remote_url,local_bytes=len(local_bytes),remote_bytes=len(remote_bytes),local_git_blob=blob(local_bytes),remote_git_blob=blob(remote_bytes),identical=local_bytes==remote_bytes,local_lines=len(local_lines),remote_lines=len(remote_lines),diff_lines=len(redacted),added=sum(1 for x in diff if x.startswith('+') and not x.startswith('+++')),deleted=sum(1 for x in diff if x.startswith('-') and not x.startswith('---')))
-              for line in redacted[:500]:print('DIFF '+line,flush=True)
-              if len(redacted)>500:emit('diff_truncated',shown=500,total=len(redacted))
-          except Exception as e:
-            emit('comparison_error',error_type=type(e).__name__,error=str(e)[:500])
+              emit('compared',file=local_name,commit=commit,remote_url=remote_url,local_bytes=len(local_bytes),remote_bytes=len(remote_bytes),local_git_blob=blob(local_bytes),remote_git_blob=blob(remote_bytes),identical=local_bytes==remote_bytes,local_lines=len(local_text.splitlines()),remote_lines=len(remote_text.splitlines()),diff_lines=len(redacted),added=sum(1 for x in diff if x.startswith('+') and not x.startswith('+++')),deleted=sum(1 for x in diff if x.startswith('-') and not x.startswith('---')))
+              for line in redacted[:300]:print('DIFF '+line,flush=True)
+              if len(redacted)>300:emit('diff_truncated',file=local_name,shown=300,total=len(redacted))
+            except Exception as e:
+              emit('comparison_error',file=local_name,error_type=type(e).__name__,error=str(e)[:500])
+          for name in ('incident-outbox.py','sqlite-progress-watchdog.py'):
+            p=D/name
+            emit('local_only_helper',file=name,exists=p.exists(),tracked_in_repository=False)
           PY
