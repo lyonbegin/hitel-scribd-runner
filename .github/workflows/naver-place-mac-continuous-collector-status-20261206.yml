@@ -30,6 +30,10 @@ jobs:
           /usr/sbin/lsof -nP "$DIR/ops.lock" || true
           echo "OPS_PROCESSES"
           pgrep -fl "[o]ps-v1.py" || true
+          echo "OPS_PROCESS_PARENT_AND_SERVICE"
+          OPS_PID="$(/usr/sbin/lsof -t "$DIR/ops.lock" 2>/dev/null | head -n 1 || true)"
+          if [ -n "$OPS_PID" ]; then ps -p "$OPS_PID" -o pid=,ppid=,stat=,lstart=,command=; fi
+          launchctl print "$DOMAIN/com.hitel.naverplace.local-operations" 2>&1 | head -n 35 || true
           echo "WATCHDOG_PROCESSES"
           pgrep -fl "[p]rogress_watchdog.py" || true
           echo "COLLECTOR_PROCESSES"
