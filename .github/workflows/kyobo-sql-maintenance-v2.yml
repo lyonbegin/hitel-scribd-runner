@@ -1,0 +1,185 @@
+name: Kyobo Mac durable offline SQL maintenance and verification queue
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-sql-maintenance-v2.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Back up merged SQL and install persistent local-only verification manager
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac/domestic-db"
+          PY="$HOME/HITEL-Kyobo-mac/.venv/bin/python"
+          LABEL=com.hitel.kyobo.sql-maintenance-v2
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          for L in com.hitel.kyobo.catalog-collector-v1 com.hitel.kyobo.queue-controller-v2; do
+            if launchctl print "$DOMAIN/$L" 2>/dev/null | grep -q 'state = running'; then echo ACTIVE_COLLECTOR_REVIEW; exit 1; fi
+          done
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo ALREADY_INSTALLED; exit 1; fi
+          umask 077
+          test -f "$ROOT/queue-reconcile-summary.json"
+          "$PY" - "$ROOT" <<'PY'
+          import sqlite3,datetime,sys,json
+          from pathlib import Path
+          root=Path(sys.argv[1]);d=root/"backups"/("pre-maintenance-"+datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ"));d.mkdir(parents=True)
+          for name in ("kyobo.sqlite3","scribd.sqlite3"):
+              with sqlite3.connect(root/name) as db,sqlite3.connect(d/name) as dest:db.backup(dest)
+          print("MAINTENANCE_BACKUP",str(d))
+          # Do not impersonate a provider denial or clear existing stop flags.
+          p=root/"operator-stop.json"
+          if not p.exists():
+              t=p.with_suffix(".tmp")
+              t.write_text(json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"reason":"provider_authorization_not_verified","source":"https://www.kyobobook.co.kr/policy","scope":"automated_provider_requests"},ensure_ascii=False));t.replace(p)
+          PY
+          cat > "$ROOT/sql_maintenance_v2.py" <<'PY'
+          """Persistent local-only catalog maintenance; no HTTP, browser or provider access."""
+          import datetime,fcntl,json,os,sqlite3,sys,threading,time,traceback
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-Kyobo-mac/domestic-db"
+          HEART=ROOT/"maintenance-status.json"
+          INTERVAL=15
+          last_beat=time.monotonic()
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def atomic(p,obj):
+              t=p.with_suffix(".tmp");t.write_text(json.dumps(obj,ensure_ascii=False),encoding="utf-8");t.replace(p)
+          def beat(state,**kw):
+              global last_beat
+              atomic(HEART,{"time":now(),"heartbeat_utc":now(),"pid":os.getpid(),"state":state,"network_requests":0,**kw});last_beat=time.monotonic()
+          def emit(name,**kw):
+              with (ROOT/"maintenance-events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":now(),"event":name,**kw},ensure_ascii=False)+"\n")
+          def setup(db):
+              db.execute("""CREATE TABLE IF NOT EXISTS catalog_verification_jobs(
+                  job_id TEXT PRIMARY KEY, category_code TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('display_total','legacy_page_evidence','category_route')),
+                  page INTEGER CHECK(page IS NULL OR page>0), state TEXT NOT NULL CHECK(state IN ('waiting_authorized_source','verified_local','review_required')),
+                  evidence_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+                  FOREIGN KEY(category_code) REFERENCES categories(code))""")
+          def upsert(db,jid,code,kind,page,state,evidence):
+              raw=json.dumps(evidence,ensure_ascii=False,sort_keys=True)
+              old=db.execute("SELECT state,evidence_json FROM catalog_verification_jobs WHERE job_id=?",(jid,)).fetchone()
+              if old==(state,raw):return False
+              db.execute("INSERT INTO catalog_verification_jobs VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET state=excluded.state,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at",(jid,code,kind,page,state,raw,now()))
+              return True
+          def reconcile(db,sdb):
+              changes=0
+              db.execute("PRAGMA foreign_keys=ON");db.execute("PRAGMA busy_timeout=10000")
+              sdb.execute("PRAGMA foreign_keys=ON");sdb.execute("PRAGMA busy_timeout=10000")
+              setup(db);db.commit()
+              db.execute("BEGIN IMMEDIATE")
+              try:
+                  # Verify actual saved rank counts; never infer that a missing response is an empty page.
+                  mismatch=db.execute("""SELECT p.category_code,p.page,p.row_count,count(r.identity_key)
+                      FROM catalog_pages p LEFT JOIN rankings r ON r.category_code=p.category_code AND r.page=p.page AND r.sort=p.sort
+                      GROUP BY p.category_code,p.page,p.sort HAVING p.row_count<>count(r.identity_key)""").fetchall()
+                  if mismatch:raise ValueError("rank_count_mismatch:"+str(mismatch[:5]))
+                  for code, in db.execute("SELECT DISTINCT category_code FROM catalog_pages").fetchall():
+                      row=db.execute("SELECT page,display_total,observed_at FROM catalog_pages WHERE category_code=? AND display_total IS NOT NULL ORDER BY observed_at DESC LIMIT 1",(code,)).fetchone()
+                      state="verified_local" if row else "waiting_authorized_source"
+                      e={"page":row[0],"display_total":row[1],"observed_at":row[2]} if row else {"reason":"no_verified_display_total_in_saved_pages"}
+                      changes+=upsert(db,"total:"+code,code,"display_total",None,state,e)
+                  for code,raw in db.execute("SELECT category_code,state_json FROM legacy_category_state").fetchall():
+                      state=json.loads(raw);recorded=state.get("pages",[])
+                      if not isinstance(recorded,list):continue
+                      actual={p for p, in db.execute("SELECT page FROM catalog_pages WHERE category_code=?",(code,))}
+                      for p in recorded:
+                          if type(p) is not int or p<1:continue
+                          jid=f"legacy:{code}:{p}"
+                          if p not in actual:
+                              changes+=upsert(db,jid,code,"legacy_page_evidence",p,"waiting_authorized_source",{"reason":"legacy_page_marker_without_saved_rows"})
+                          elif db.execute("SELECT 1 FROM catalog_verification_jobs WHERE job_id=?",(jid,)).fetchone():
+                              changes+=upsert(db,jid,code,"legacy_page_evidence",p,"verified_local",{"reason":"actual_saved_page_present"})
+                  for jid,code,err in db.execute("SELECT job_id,category_code,last_error FROM jobs WHERE kind='inventory' AND status='failed'").fetchall():
+                      changes+=upsert(db,"route:"+code,code,"category_route",None,"review_required",{"original_job":jid,"original_error":err})
+                  duplicates=db.execute("SELECT count(*) FROM jobs j JOIN catalog_pages p ON j.category_code=p.category_code AND j.page=p.page WHERE j.kind='catalog_page' AND j.status='pending'").fetchone()[0]
+                  if duplicates:raise ValueError("duplicate_pending_completed_pages")
+                  db.commit()
+              except Exception:db.rollback();raise
+              # Recover links even if a previous cross-database transaction was interrupted.
+              sdb.execute("BEGIN IMMEDIATE")
+              try:
+                  import schema_v1 as schema
+                  for ident,title in db.execute("SELECT identity_key,title FROM books"):
+                      q,t=schema.title_key(title)
+                      sdb.execute("INSERT OR IGNORE INTO jobs(query_key,query,status) VALUES(?,?,'pending')",(q,t))
+                      sdb.execute("INSERT OR IGNORE INTO book_links VALUES(?,?,?)",(ident,q,title))
+                  sdb.commit()
+              except Exception:sdb.rollback();raise
+              def count(c,t):return c.execute("SELECT count(*) FROM "+t).fetchone()[0]
+              return {"books":count(db,"books"),"rankings":count(db,"rankings"),"pages":count(db,"catalog_pages"),"categories":count(db,"categories"),"catalog_job_states":dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")),"verification_states":{k+":"+s:n for k,s,n in db.execute("SELECT kind,state,count(*) FROM catalog_verification_jobs GROUP BY kind,state")},"scribd_jobs":count(sdb,"jobs"),"scribd_links":count(sdb,"book_links"),"scribd_candidates":count(sdb,"candidates"),"verification_changes":changes,"duplicate_pending_pages":duplicates}
+          def main():
+              with (ROOT/"maintenance.lock").open("a") as lock:
+                  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  except BlockingIOError:return
+                  last=None
+                  while True:
+                      beat("VERIFYING_LOCAL_SQL")
+                      try:
+                          with sqlite3.connect(ROOT/"kyobo.sqlite3",timeout=10) as db,sqlite3.connect(ROOT/"scribd.sqlite3",timeout=10) as sdb:
+                              result=reconcile(db,sdb)
+                              for c in (db,sdb):
+                                  if c.execute("PRAGMA quick_check").fetchone()[0]!="ok" or c.execute("PRAGMA foreign_key_check").fetchone():raise ValueError("database_integrity")
+                          beat("WAITING_AUTHORIZED_SOURCE",**result)
+                          signature={k:v for k,v in result.items() if k!="verification_changes"}
+                          if signature!=last:
+                              emit("LOCAL_SQL_VERIFIED",**result);last=signature
+                          if "--once" in sys.argv:print("MAINTENANCE_RESULT",json.dumps(result,ensure_ascii=False));return
+                      except Exception as e:
+                          beat("LOCAL_ERROR",reason=type(e).__name__);emit("LOCAL_ERROR",reason=type(e).__name__,detail=str(e)[:200]);traceback.print_exc()
+                          if "--once" in sys.argv:raise
+                      time.sleep(INTERVAL)
+          def watchdog():
+              while True:
+                  time.sleep(INTERVAL)
+                  if time.monotonic()-last_beat>120:
+                      emit("MAINTENANCE_STALE_EXIT",age=time.monotonic()-last_beat);os._exit(70)
+          if __name__=="__main__":
+              threading.Thread(target=watchdog,daemon=True).start();main()
+          PY
+          "$PY" -m py_compile "$ROOT/sql_maintenance_v2.py"
+          "$PY" "$ROOT/sql_maintenance_v2.py" --once
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          "$PY" - "$PLIST" "$PY" "$ROOT" "$LABEL" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:];r=Path(root)
+          with open(path,"wb") as f:plistlib.dump({"Label":label,"ProgramArguments":[py,"-u",str(r/"sql_maintenance_v2.py")],"RunAtLoad":True,"KeepAlive":True,"ThrottleInterval":30,"StandardOutPath":str(r/"maintenance.stdout.log"),"StandardErrorPath":str(r/"maintenance.stderr.log")},f)
+          PY
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          sleep 3
+          "$PY" - "$ROOT" <<'PY'
+          import datetime,json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]);s=json.loads((root/"maintenance-status.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s["heartbeat_utc"])).total_seconds()
+          assert 0<=age<=30 and s["state"]=="WAITING_AUTHORIZED_SOURCE" and s["network_requests"]==0,s
+          print("MAINTENANCE_LIVE",json.dumps({"age_seconds":age,**s},ensure_ascii=False))
+          PY
+          # Test restart of this exact local-only service, not production network collectors.
+          "$PY" - "$ROOT" "$DOMAIN" "$LABEL" <<'PY'
+          import json,subprocess,sys,time,datetime
+          from pathlib import Path
+          root=Path(sys.argv[1]);domain,label=sys.argv[2:];p=root/"maintenance-status.json"
+          before=json.loads(p.read_text());old=before["pid"]
+          cmd=subprocess.check_output(["/bin/ps","-p",str(old),"-o","command="],text=True)
+          assert str(root/"sql_maintenance_v2.py") in cmd
+          start=time.monotonic()
+          subprocess.run(["/bin/launchctl","kill","SIGTERM",domain+"/"+label],check=True,timeout=10)
+          for _ in range(35):
+              time.sleep(2);s=json.loads(p.read_text())
+              if s["pid"]!=old and s["state"]=="WAITING_AUTHORIZED_SOURCE":
+                  elapsed=time.monotonic()-start
+                  assert elapsed<300 and s["network_requests"]==0
+                  print("ACTUAL_MAINTENANCE_RESTART_VERIFIED",json.dumps({"old_pid":old,"new_pid":s["pid"],"elapsed_seconds":elapsed,"state":s["state"],"books":s["books"],"site_requests":0}))
+                  break
+          else:raise SystemExit("maintenance restart unverified")
+          PY
