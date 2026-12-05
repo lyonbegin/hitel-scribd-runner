@@ -1,0 +1,489 @@
+name: Naver Land local SQLite schema build and validation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-schema-install-20261205.yml]
+permissions: {}
+jobs:
+  schema:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Create schema and validate with local data in memory
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          mkdir -p "$DIR"
+          if test -e "$DIR/schema-v1.sql"; then echo SCHEMA_EXISTS_NO_OVERWRITE; exit 1; fi
+          umask 077
+          cat > "$DIR/schema-v1.sql" <<'SQL'
+          PRAGMA foreign_keys=ON;
+          BEGIN;
+          CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY, description TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+          INSERT OR IGNORE INTO schema_version(version,description) VALUES(1,'Source-audited research schema; v1');
+          CREATE TABLE region (
+           region_code TEXT PRIMARY KEY CHECK(length(region_code)=10 AND region_code NOT GLOB '*[^0-9]*'),
+           parent_code TEXT REFERENCES region(region_code),
+           level TEXT NOT NULL CHECK(level IN ('city','district','dong')),
+           name TEXT NOT NULL, map_x_raw TEXT, map_y_raw TEXT
+          );
+          CREATE INDEX idx_region_parent ON region(parent_code);
+          CREATE TABLE source_file (
+           source_id INTEGER PRIMARY KEY, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
+           source_kind TEXT NOT NULL, guest_status TEXT NOT NULL CHECK(guest_status IN ('verified','unknown','not_guest')),
+           captured_at TEXT, UNIQUE(relative_path,sha256)
+          );
+          CREATE TABLE response (
+           response_id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES source_file(source_id),
+           record_no INTEGER NOT NULL DEFAULT 0, region_code TEXT REFERENCES region(region_code),
+           category TEXT, endpoint_path TEXT, method TEXT, http_status INTEGER, captured_at TEXT,
+           page_no INTEGER CHECK(page_no IS NULL OR page_no>=1), real_estate_filter TEXT, trade_filter TEXT, price_filter TEXT,
+           is_more_data INTEGER CHECK(is_more_data IN (0,1)), row_count INTEGER, map_exposed_count INTEGER, non_map_exposed_included INTEGER CHECK(non_map_exposed_included IN (0,1)),
+           metadata_json TEXT CHECK(metadata_json IS NULL OR json_valid(metadata_json)), UNIQUE(source_id,record_no)
+          );
+          CREATE INDEX idx_response_region_page ON response(region_code,category,page_no);
+          CREATE TABLE region_article_count (
+           response_id INTEGER NOT NULL REFERENCES response(response_id), region_code TEXT NOT NULL REFERENCES region(region_code),
+           source_count_key TEXT NOT NULL, article_count INTEGER NOT NULL CHECK(article_count>=0),
+           PRIMARY KEY(response_id,region_code,source_count_key)
+          );
+          CREATE TABLE article (
+           article_no TEXT PRIMARY KEY, first_seen_at TEXT, last_seen_at TEXT
+          );
+          CREATE TABLE capture_task (
+           task_id TEXT PRIMARY KEY, region_code TEXT NOT NULL REFERENCES region(region_code), category TEXT NOT NULL,
+           category_label TEXT, trade_filter TEXT NOT NULL DEFAULT 'all', status TEXT NOT NULL DEFAULT 'PENDING'
+           CHECK(status IN ('PENDING','RUNNING','PARTIAL','COMPLETED','FAILED','BLOCKED','SKIPPED')),
+           last_success_page INTEGER NOT NULL DEFAULT 0 CHECK(last_success_page>=0), terminal_observed INTEGER NOT NULL DEFAULT 0 CHECK(terminal_observed IN (0,1)),
+           attempt_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT, last_error TEXT,
+           UNIQUE(region_code,category,trade_filter)
+          );
+          CREATE INDEX idx_task_status ON capture_task(status,region_code);
+          CREATE TABLE capture_attempt (
+           attempt_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES capture_task(task_id),
+           started_at TEXT NOT NULL, finished_at TEXT, page_no INTEGER, result TEXT, error_code TEXT, error_message TEXT
+          );
+          CREATE TABLE schema_field_catalog (
+           source_group TEXT NOT NULL, json_path TEXT NOT NULL, observed_type TEXT NOT NULL, occurrence_count INTEGER NOT NULL,
+           PRIMARY KEY(source_group,json_path,observed_type)
+          );
+          CREATE TABLE listing_observation (
+           observation_id INTEGER PRIMARY KEY, response_id INTEGER NOT NULL REFERENCES response(response_id),
+           article_no TEXT NOT NULL REFERENCES article(article_no), row_no INTEGER NOT NULL, 
+           "area1" INTEGER,
+           "area2" INTEGER,
+           "areaName" TEXT,
+           "articleConfirmYmd" TEXT,
+           "articleFeatureDesc" TEXT,
+           "articleName" TEXT,
+           "articleRealEstateTypeCode" TEXT,
+           "articleRealEstateTypeName" TEXT,
+           "articleStatus" TEXT,
+           "buildingName" TEXT,
+           "cpMobileArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpMobileArticleLinkUseAtCpNameYn" INTEGER,
+           "cpMobileArticleUrl" TEXT,
+           "cpName" TEXT,
+           "cpPcArticleBridgeUrl" TEXT,
+           "cpPcArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpPcArticleLinkUseAtCpNameYn" INTEGER,
+           "cpPcArticleUrl" TEXT,
+           "cpid" TEXT,
+           "dealOrWarrantPrc" TEXT,
+           "detailAddress" TEXT,
+           "detailAddressYn" TEXT,
+           "direction" TEXT,
+           "floorInfo" TEXT,
+           "isComplex" INTEGER,
+           "isDirectTrade" INTEGER,
+           "isInterest" INTEGER,
+           "isLocationShow" INTEGER,
+           "isPriceModification" INTEGER,
+           "isSafeLessorOfHug" INTEGER,
+           "isVrExposed" INTEGER,
+           "latitude" TEXT,
+           "longitude" TEXT,
+           "priceChangeState" TEXT,
+           "realEstateTypeCode" TEXT,
+           "realEstateTypeName" TEXT,
+           "realtorId" TEXT,
+           "realtorName" TEXT,
+           "rentPrc" TEXT,
+           "representativeImgThumb" TEXT,
+           "representativeImgTypeCode" TEXT,
+           "representativeImgUrl" TEXT,
+           "sameAddrCnt" INTEGER,
+           "sameAddrDirectCnt" INTEGER,
+           "sameAddrMaxPrc" TEXT,
+           "sameAddrMinPrc" TEXT,
+           "siteImageCount" INTEGER,
+           "tradeCheckedByOwner" INTEGER,
+           "tradeTypeCode" TEXT,
+           "tradeTypeName" TEXT,
+           "verificationTypeCode" TEXT,
+           raw_row_json TEXT CHECK(raw_row_json IS NULL OR json_valid(raw_row_json)),
+           UNIQUE(response_id,row_no)
+          );
+          CREATE INDEX idx_listing_article ON listing_observation(article_no);
+          CREATE INDEX idx_listing_type_trade ON listing_observation(realEstateTypeCode,tradeTypeCode);
+          CREATE TABLE listing_tag (
+           observation_id INTEGER NOT NULL REFERENCES listing_observation(observation_id), ordinal INTEGER NOT NULL, tag TEXT NOT NULL,
+           PRIMARY KEY(observation_id,ordinal)
+          );
+          CREATE TABLE detail_observation (
+           detail_id INTEGER PRIMARY KEY, response_id INTEGER NOT NULL REFERENCES response(response_id), article_no TEXT NOT NULL REFERENCES article(article_no),
+           rendered_text TEXT, UNIQUE(response_id,article_no)
+          );
+          CREATE INDEX idx_detail_article ON detail_observation(article_no);
+          CREATE TABLE detail_section (
+           detail_id INTEGER NOT NULL REFERENCES detail_observation(detail_id), section_name TEXT NOT NULL, section_json TEXT NOT NULL CHECK(json_valid(section_json)),
+           PRIMARY KEY(detail_id,section_name)
+          );
+          CREATE TABLE detail_detail (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "applyYN" TEXT,
+           "aptConstructionCompanyName" TEXT,
+           "aptHeatFuelTypeName" TEXT,
+           "aptHeatMethodTypeName" TEXT,
+           "aptHouseholdCount" TEXT,
+           "aptName" TEXT,
+           "aptParkingCount" TEXT,
+           "aptParkingCountPerHousehold" TEXT,
+           "aptUseApproveYmd" TEXT,
+           "articleConfirmYMD" TEXT,
+           "articleFeatureDescription" TEXT,
+           "articleName" TEXT,
+           "articleStatusCode" TEXT,
+           "articleSubName" TEXT,
+           "articleTypeCode" TEXT,
+           "bathroomCount" TEXT,
+           "buildNo" TEXT,
+           "buildingName" TEXT,
+           "cityName" TEXT,
+           "cityNo" TEXT,
+           "cortarNo" TEXT,
+           "cpId" TEXT,
+           "detailAddress" TEXT,
+           "detailAddressYn" TEXT,
+           "detailDescription" TEXT,
+           "directTradeYN" TEXT,
+           "divisionName" TEXT,
+           "duplexYN" TEXT,
+           "exposeEndYMD" TEXT,
+           "exposeStartYMD" TEXT,
+           "exposureAddress" TEXT,
+           "floorLayerName" TEXT,
+           "hasBuildingUnitInfo" INTEGER,
+           "householdCountByPtp" TEXT,
+           "hscpNo" TEXT,
+           "isComplex" INTEGER,
+           "isFalseHoodDeclared" INTEGER,
+           "isInterest" INTEGER,
+           "isOwnerTradeCompleted" INTEGER,
+           "isSafeLessorOfHug" INTEGER,
+           "isaleDealRestrictionCode" TEXT,
+           "kisoConnectionYN" TEXT,
+           "latitude" TEXT,
+           "lawUsage" TEXT,
+           "longitude" TEXT,
+           "mapLocationIndicationYn" TEXT,
+           "monthlyManagementCost" INTEGER,
+           "moveInDiscussionPossibleYN" TEXT,
+           "moveInPossibleYmd" TEXT,
+           "moveInTypeCode" TEXT,
+           "moveInTypeName" TEXT,
+           "originBuildingName" TEXT,
+           "parkingCount" INTEGER,
+           "parkingPerHouseholdCount" TEXT,
+           "parkingPossibleYN" TEXT,
+           "principalUse" TEXT,
+           "ptpName" TEXT,
+           "ptpNo" TEXT,
+           "realestateTypeCode" TEXT,
+           "realestateTypeName" TEXT,
+           "realtorId" TEXT,
+           "roomCount" TEXT,
+           "sectionName" TEXT,
+           "totalDongCount" INTEGER,
+           "tradeBuildingTypeCode" TEXT,
+           "tradeCompleteYN" TEXT,
+           "tradeTypeCode" TEXT,
+           "tradeTypeName" TEXT,
+           "verificationTypeCode" TEXT,
+           "verificationTypeName" TEXT,
+           "walkingTimeToNearSubway" INTEGER
+          );
+          CREATE TABLE detail_addition (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "area1" INTEGER,
+           "area2" INTEGER,
+           "areaName" TEXT,
+           "articleConfirmYmd" TEXT,
+           "articleFeatureDesc" TEXT,
+           "articleName" TEXT,
+           "articleRealEstateTypeCode" TEXT,
+           "articleRealEstateTypeName" TEXT,
+           "articleStatus" TEXT,
+           "buildingName" TEXT,
+           "cpMobileArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpMobileArticleLinkUseAtCpNameYn" INTEGER,
+           "cpMobileArticleUrl" TEXT,
+           "cpName" TEXT,
+           "cpPcArticleBridgeUrl" TEXT,
+           "cpPcArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpPcArticleLinkUseAtCpNameYn" INTEGER,
+           "cpPcArticleUrl" TEXT,
+           "cpid" TEXT,
+           "dealOrWarrantPrc" TEXT,
+           "direction" TEXT,
+           "floorInfo" TEXT,
+           "isComplex" INTEGER,
+           "isDirectTrade" INTEGER,
+           "isInterest" INTEGER,
+           "isLocationShow" INTEGER,
+           "isPriceModification" INTEGER,
+           "isSafeLessorOfHug" INTEGER,
+           "isVrExposed" INTEGER,
+           "latitude" TEXT,
+           "longitude" TEXT,
+           "priceChangeState" TEXT,
+           "realEstateTypeCode" TEXT,
+           "realEstateTypeName" TEXT,
+           "realtorId" TEXT,
+           "realtorName" TEXT,
+           "rentPrc" TEXT,
+           "representativeImgThumb" TEXT,
+           "representativeImgTypeCode" TEXT,
+           "representativeImgUrl" TEXT,
+           "sameAddrCnt" INTEGER,
+           "sameAddrDirectCnt" INTEGER,
+           "sameAddrMaxPrc" TEXT,
+           "sameAddrMinPrc" TEXT,
+           "siteImageCount" INTEGER,
+           "tradeCheckedByOwner" INTEGER,
+           "tradeTypeCode" TEXT,
+           "tradeTypeName" TEXT,
+           "verificationTypeCode" TEXT
+          );
+          CREATE TABLE detail_price (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "allRentPrice" INTEGER,
+           "allWarrantPrice" INTEGER,
+           "bondPrice" INTEGER,
+           "dealPrice" INTEGER,
+           "financePrice" INTEGER,
+           "financeTypeCode" TEXT,
+           "isalePrice" INTEGER,
+           "middlePayment" INTEGER,
+           "premiumPrice" INTEGER,
+           "priceBySpace" REAL,
+           "rentPrice" INTEGER,
+           "rightPrice" INTEGER,
+           "warrantPrice" INTEGER
+          );
+          CREATE TABLE detail_space (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "buildingSpace" REAL,
+           "exclusiveRate" TEXT,
+           "exclusiveSpace" REAL,
+           "expectSpace" REAL,
+           "groundShareSpace" REAL,
+           "groundSpace" REAL,
+           "supplySpace" REAL,
+           "totalSpace" REAL
+          );
+          CREATE TABLE detail_floor (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "buildingHighestFloor" TEXT,
+           "complexHighestFloor" TEXT,
+           "correspondingFloorCount" TEXT,
+           "floorInputMethodCode" TEXT,
+           "floorTypeCode" TEXT,
+           "totalFloorCount" TEXT,
+           "undergroundFloorCount" TEXT,
+           "uppergroundFloorCount" TEXT
+          );
+          CREATE TABLE detail_facility (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "airconFacilityList" TEXT,
+           "buildingCoverageRatio" TEXT,
+           "directionBaseTypeCode" TEXT,
+           "directionBaseTypeName" TEXT,
+           "directionTypeCode" TEXT,
+           "directionTypeName" TEXT,
+           "entranceTypeCode" TEXT,
+           "entranceTypeName" TEXT,
+           "etcFacilityList" TEXT,
+           "facilityPreventionWindow" TEXT,
+           "facilityVeranda" TEXT,
+           "floorAreaRatio" TEXT,
+           "lifeFacilityList" TEXT,
+           "securityFacilityList" TEXT
+          );
+          CREATE TABLE detail_oneroom (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "buildingFacilityCodes" TEXT,
+           "buildingType" TEXT,
+           "roofTopYN" TEXT,
+           "roomFacilityCodes" TEXT,
+           "roomType" TEXT
+          );
+          CREATE TABLE detail_tax (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "acquisitionTax" INTEGER,
+           "brokerFee" REAL,
+           "digitalRevenuStamp" REAL,
+           "eduTax" INTEGER,
+           "maxBrokerFee" REAL,
+           "nationHouseBond" REAL,
+           "registApplyFee" INTEGER,
+           "registFee" REAL,
+           "registTax" REAL,
+           "specialTax" INTEGER,
+           "totalPrice" INTEGER
+          );
+          CREATE TABLE detail_land_price (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "bildNo" TEXT,
+           "dongNm" TEXT,
+           "existHo" TEXT,
+           "hoFloor" TEXT,
+           "hscpNm" TEXT,
+           "hscpNo" TEXT,
+           "hscpType" TEXT,
+           "pilotiYn" TEXT,
+           "prevPrice" TEXT,
+           "price" TEXT,
+           "ptpNo" TEXT,
+           "stdYear" INTEGER,
+           "stdYmd" INTEGER,
+           "supplyArea" TEXT,
+           "totalArea" TEXT
+          );
+          CREATE TABLE detail_administration_cost_info (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "chargeCodeType" TEXT,
+           "chargeCriteriaCode" TEXT
+          );
+          CREATE TABLE detail_realtor (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "address" TEXT,
+           "badgeType" TEXT,
+           "cellPhoneNo" TEXT,
+           "cortarNo" TEXT,
+           "dealCount" INTEGER,
+           "establishRegistrationNo" TEXT,
+           "exposeTelTypeCode" TEXT,
+           "homePageUrl" TEXT,
+           "interlockId" TEXT,
+           "isCellPhoneExposure" INTEGER,
+           "isRepresentativeTelExposure" INTEGER,
+           "latitude" REAL,
+           "leaseCount" INTEGER,
+           "longitude" REAL,
+           "ownerArticleCount" INTEGER,
+           "profileFullImageUrl" TEXT,
+           "profileImageUrl" TEXT,
+           "realtorId" TEXT,
+           "realtorName" TEXT,
+           "rentCount" INTEGER,
+           "representativeName" TEXT,
+           "representativeTelNo" TEXT,
+           "shortTermRentCount" INTEGER,
+           "tradeCompleteCount" INTEGER
+          );
+          CREATE TABLE detail_array_item (
+           detail_id INTEGER NOT NULL REFERENCES detail_observation(detail_id), json_path TEXT NOT NULL, ordinal INTEGER NOT NULL,
+           item_json TEXT NOT NULL CHECK(json_valid(item_json)), PRIMARY KEY(detail_id,json_path,ordinal)
+          );
+          CREATE TABLE classification_result (
+           classification_id INTEGER PRIMARY KEY, article_no TEXT NOT NULL REFERENCES article(article_no), detail_id INTEGER REFERENCES detail_observation(detail_id),
+           taxonomy_version TEXT NOT NULL, label TEXT NOT NULL, value_json TEXT NOT NULL CHECK(json_valid(value_json)), confidence REAL CHECK(confidence BETWEEN 0 AND 1),
+           evidence_json TEXT CHECK(evidence_json IS NULL OR json_valid(evidence_json)), model_version TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE INDEX idx_classification_article ON classification_result(article_no,label);
+          CREATE VIEW latest_listing AS
+           SELECT o.*,r.region_code,r.category,r.captured_at FROM listing_observation o JOIN response r USING(response_id)
+           WHERE o.observation_id=(SELECT o2.observation_id FROM listing_observation o2 JOIN response r2 USING(response_id)
+           WHERE o2.article_no=o.article_no ORDER BY r2.captured_at DESC,o2.observation_id DESC LIMIT 1);
+          COMMIT;
+          SQL
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import json, sqlite3, hashlib, os
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime,timezone
+          root=Path.home()/'HITEL-NaverLand'
+          out=root/'database-v1';out.mkdir(mode=0o700,exist_ok=True)
+          schema=out/'schema-v1.sql'
+          ddl=schema.read_text()
+          audit=json.loads((root/'schema-audit-20261205.json').read_text())
+          def setup(c):
+              c.executescript(ddl)
+              c.executemany('INSERT INTO schema_field_catalog VALUES(?,?,?,?)',[(g,p,t,n) for g,paths in audit['groups'].items() for p,types in paths.items() for t,n in types.items()])
+          def J(v):return json.dumps(v,ensure_ascii=False,separators=(',',':'))
+          def read(p):return json.loads(p.read_text())
+          def add(c,table,fields):
+              cols=[r[1] for r in c.execute('PRAGMA table_info("'+table+'")')]
+              data={k:v for k,v in fields.items() if k in cols}
+              keys=list(data);return c.execute('INSERT INTO "'+table+'" ('+','.join('"'+k+'"' for k in keys)+') VALUES ('+','.join('?' for k in keys)+')',[data[k] for k in keys]).lastrowid
+          def source(c,p,kind,guest):
+              data=p.read_bytes()
+              return add(c,'source_file',{'relative_path':str(p.relative_to(root)),'sha256':hashlib.sha256(data).hexdigest(),'size_bytes':len(data),'source_kind':kind,'guest_status':guest})
+          def article(c,no,ts):
+              c.execute('INSERT OR IGNORE INTO article VALUES(?,?,?)',(no,ts,ts))
+              if ts:c.execute('UPDATE article SET first_seen_at=CASE WHEN first_seen_at IS NULL OR first_seen_at>? THEN ? ELSE first_seen_at END,last_seen_at=CASE WHEN last_seen_at IS NULL OR last_seen_at<? THEN ? ELSE last_seen_at END WHERE article_no=?',(ts,ts,ts,ts,no))
+          c=sqlite3.connect(':memory:');setup(c)
+          p=root/'seoul-region-survey-20261204'/'seoul_regions.json';region=read(p)
+          add(c,'region',{'region_code':region['city_code'],'level':'city','name':region['city']})
+          for district in region['districts']:
+              dc=district['district_code'];add(c,'region',{'region_code':dc,'parent_code':region['city_code'],'level':'district','name':district['district']})
+              for dong in district['dongs']:add(c,'region',{'region_code':dong['code'],'parent_code':dc,'level':'dong','name':dong['name']})
+          for p in sorted((root/'seoul-region-survey-20261204').glob('[0-9]*.json')):
+              o=read(p);dc=o['region_options']['district_code'];sid=source(c,p,'region','verified');rid=add(c,'response',{'source_id':sid,'region_code':dc,'endpoint_path':'/childRegionList.naver'})
+              for r in o['response']['Region']:
+                  code=r['cortar_no'];c.execute('UPDATE region SET map_x_raw=?,map_y_raw=? WHERE region_code=?',(r.get('map_x_crdn'),r.get('map_y_crdn'),code))
+                  for k,v in r['articleCount'].items():add(c,'region_article_count',{'response_id':rid,'region_code':code,'source_count_key':k,'article_count':v})
+              for k,v in o['response'].get('dvsnAtclCnt',{}).items():add(c,'region_article_count',{'response_id':rid,'region_code':dc,'source_count_key':k,'article_count':v})
+          p=root/'public-capture-20261204'/'seoul-public-queue-checkpoint.json'
+          states={'pending':'PENDING','list_partial':'PARTIAL','list_terminal_observed':'PARTIAL'}
+          for t in read(p)['tasks']:
+              add(c,'capture_task',{'task_id':t['task_id'],'region_code':t['cortarNo'],'category':t['category'],'category_label':t['category_label'],'trade_filter':t['trade_selection'],'status':states.get(t.get('capture_status'),'PENDING'),'last_success_page':max(t.get('observed_pages',[]) or [0]),'terminal_observed':int(t.get('capture_status')=='list_terminal_observed')})
+          base=root/'public-capture-20261204'
+          for p in sorted(base.rglob('page-*.json')):
+              o=read(p);assert o['guest'] is True;pr=o['public_projection'];m=pr['metadata'];f=m['filters'];ts=o.get('timestamp')
+              sid=source(c,p,'listing-page','verified');rid=add(c,'response',{'source_id':sid,'region_code':f['cortarNo'],'category':o['category'],'endpoint_path':m.get('path'),'http_status':m.get('status'),'captured_at':ts,'page_no':int(f['page']),'real_estate_filter':f.get('realEstateType'),'trade_filter':f.get('tradeType'),'price_filter':f.get('priceType'),'is_more_data':int(m['isMoreData']),'row_count':len(pr['articleList']),'metadata_json':J(m)})
+              for i,row in enumerate(pr['articleList']):
+                  no=row['articleNo'];article(c,no,ts);oid=add(c,'listing_observation',{**row,'article_no':no,'response_id':rid,'row_no':i,'raw_row_json':J(row)})
+                  for j,tag in enumerate(row.get('tagList',[])):add(c,'listing_tag',{'observation_id':oid,'ordinal':j,'tag':tag})
+          for p in sorted(base.glob('detail-*.json')):
+              o=read(p)
+              if o.get('guest') is not True or not isinstance(o.get('public_projection'),list):continue
+              sid=source(c,p,'detail','verified');ts=o.get('timestamp')
+              for i,pr in enumerate(o['public_projection']):
+                  d=pr.get('articleDetail')
+                  if not isinstance(d,dict) or not d.get('articleNo'):continue
+                  no=d['articleNo'];article(c,no,ts);rid=add(c,'response',{'source_id':sid,'record_no':i,'http_status':pr.get('metadata',{}).get('status'),'captured_at':ts,'endpoint_path':pr.get('metadata',{}).get('path')})
+                  did=add(c,'detail_observation',{'response_id':rid,'article_no':no,'rendered_text':o.get('rendered_text')})
+                  add(c,'detail_section',{'detail_id':did,'section_name':'articleDetail','section_json':J(d)})
+                  add(c,'detail_detail',{'detail_id':did,**d})
+          c.commit()
+          tables=[r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+          counts={t:c.execute('SELECT count(*) FROM "'+t+'"').fetchone()[0] for t in tables}
+          assert counts['region']==493 and counts['capture_task']==1868 and counts['listing_observation']==3780 and counts['detail_observation']==3,counts
+          assert not c.execute('PRAGMA foreign_key_check').fetchall()
+          assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          print('VALIDATION '+J({'mode':'in-memory; original captures unchanged','counts':counts,'unique_list_articles':c.execute('SELECT COUNT(DISTINCT article_no) FROM listing_observation').fetchone()[0],'task_status':dict(c.execute('SELECT status,count(*) FROM capture_task GROUP BY status')),'integrity':'ok','foreign_key_errors':0}))
+          c.close()
+          db=out/'naverland-research-v1.sqlite3'
+          if db.exists():raise RuntimeError('DATABASE_EXISTS_NO_OVERWRITE')
+          tmp=out/'naverland-research-v1.tmp'
+          if tmp.exists():raise RuntimeError('TEMP_EXISTS_NO_OVERWRITE')
+          c=sqlite3.connect(tmp);setup(c);c.commit()
+          assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          assert not c.execute('PRAGMA foreign_key_check').fetchall()
+          c.close();os.chmod(tmp,0o600);tmp.rename(db)
+          print('SCHEMA_CREATED '+J({'path':str(db),'sql':str(schema),'tables':len(tables),'schema_field_catalog_rows':counts['schema_field_catalog'],'size_bytes':db.stat().st_size,'source_records_imported':False,'checked_utc':datetime.now(timezone.utc).isoformat()}))
+          PY
