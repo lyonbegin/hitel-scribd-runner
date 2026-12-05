@@ -85,9 +85,9 @@ jobs:
                       responses.append({"host":u.hostname,"path":re.sub(r"/\d{4,}(?=/|$)","/{id}",u.path),"method":req.method,"status":r.status,"operations":ops,"roots":roots})
                   except Exception as e:errors.append(type(e).__name__)
               guard()
-              page.on("response",on_response);page.on("requestfinished",finished)
+              page.context.on("response",on_response);page.context.on("requestfinished",finished)
               frame=page.frame(name="searchIframe")
-              if not frame or urlsplit(frame.url).path!="/restaurant/list" or parse_qs(urlsplit(frame.url).query).get("query")!=[query]:
+              if page.frame(name="entryIframe") or not frame or urlsplit(frame.url).path!="/restaurant/list" or parse_qs(urlsplit(frame.url).query).get("query")!=[query]:
                   page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=30000)
                   for _ in range(20):
                       page.wait_for_timeout(500);guard()
@@ -104,12 +104,12 @@ jobs:
               emit("TITLE_SELECTED",{"name":title,"frame_path":urlsplit(frame.url).path,"visible_title_count":len(visible)})
               before=page.url;di=len(documents);ri=len(responses)
               guard();target.click(timeout=10000)
-              for _ in range(24):
+              for _ in range(40):
                   page.wait_for_timeout(500);guard()
                   f=page.frame(name="entryIframe")
                   if f and re.search(r"/(?:restaurant|place)/\d+",urlsplit(f.url).path):
-                      if len(responses)>ri:break
-              page.wait_for_timeout(1500);guard()
+                      if any(r["operations"] and any(k in r["roots"] for k in ("placeDetail","business","restaurant","menus","menu","visitorReviewStats")) for r in responses[ri:]):break
+              page.wait_for_timeout(2500);guard()
               frames=[{"name":f.name,"host":urlsplit(f.url).hostname,"path":urlsplit(f.url).path} for f in page.frames if urlsplit(f.url).hostname in allowed]
               entry=page.frame(name="entryIframe")
               entry_path=urlsplit(entry.url).path if entry else None
