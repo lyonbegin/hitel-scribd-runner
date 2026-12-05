@@ -122,5 +122,6 @@ jobs:
           assert result['verified_live'] and result['response_text']
           print('INCIDENT_END_TO_END_VERIFIED',json.dumps({'incident_id':iid,'job_id':result['job_id'],'sha256':result['sha256'],'response_bytes':len(result['response_text'].encode()),'non_executable':not result['executable']}))
           PY
+          VERIFY
           launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid ='
           tail -n 5 "$DIR/incident-relay.stdout.log"
