@@ -1,0 +1,36 @@
+name: Kyobo Mac live progress report
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-progress-status.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read progress heartbeat and locally saved results only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          LABEL=com.hitel.kyobo.progress-watchdog
+          launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || launchctl print "user/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          "$ROOT/.venv/bin/python" - "$ROOT" <<'PY'
+          import datetime,json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          o=json.loads((root/"progress/status.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(o["heartbeat_utc"])).total_seconds()
+          print("WATCHDOG_STATUS "+json.dumps({"age_seconds":age,**o},ensure_ascii=False))
+          p=root/"structure-probe/domestic-middle-inventory.json"
+          if p.exists():
+              s=json.loads(p.read_text())
+              print("MIDDLE_CHECKPOINT "+json.dumps({"done":len(s["visited"]),"leaves":len({k for v in s["visited"].values() for k in v["children"]}),"errors":len(s["errors"]),"completed_codes":sorted(s["visited"])},ensure_ascii=False))
+          assert "progress" in o and 0<=age<=30 and o["network_requests"]==0
+          PY
