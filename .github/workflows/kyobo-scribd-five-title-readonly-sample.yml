@@ -1,0 +1,41 @@
+name: Kyobo five title sample for independent Scribd search
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-scribd-five-title-readonly-sample.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  sample:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read five distinct real catalog titles and collector state without modifying either database
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" - <<'PY'
+          import sqlite3,json,datetime
+          from pathlib import Path
+          root=Path.home()/"HITEL-Kyobo-mac/domestic-db"
+          with sqlite3.connect((root/"kyobo.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=5) as k,sqlite3.connect((root/"scribd.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=5) as s:
+              rows=k.execute("SELECT identity_key,title,contributor_display,publisher,isbn FROM books ORDER BY identity_key").fetchall()
+              byid={r[0]:r for r in rows}
+              choices=[];seen=set()
+              # Select established, short Korean titles across the queue for a representative smoke test.
+              for key,q in s.execute("SELECT query_key,query FROM jobs WHERE status='pending' ORDER BY rowid"):
+                  if not q or len(q)>30 or q in seen or not any('가'<=c<='힣' for c in q):continue
+                  links=s.execute("SELECT identity_key FROM book_links WHERE query_key=? LIMIT 1",(key,)).fetchone()
+                  if not links or links[0] not in byid:continue
+                  r=byid[links[0]]
+                  if len(q)<3:continue
+                  choices.append(dict(zip(("identity_key","title","author","publisher","isbn"),r),query_key=key,query=q));seen.add(q)
+                  if len(choices)==5:break
+              assert len(choices)==5
+              print("SAMPLE_TITLES",json.dumps(choices,ensure_ascii=False))
+              print("LIVE_KYOBO",json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"books":len(rows),"collector":json.loads((root/"collector-status.json").read_text()),"scribd_jobs":s.execute("SELECT count(*) FROM jobs").fetchone()[0],"candidates":s.execute("SELECT count(*) FROM candidates").fetchone()[0]},ensure_ascii=False))
+          PY
