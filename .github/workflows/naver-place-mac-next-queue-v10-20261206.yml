@@ -243,7 +243,7 @@ jobs:
               emit("ALL_CATEGORY_CONTRACT_VERIFIED",categories=len(routes),paths=len(set(routes.values())),offline=True)
           def main():
               assert not STOP.exists(),"SITE_REVIEW_REQUIRED"
-              lock=(ROOT/"direct-sql-v10.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              lock=(ROOT/"place-db-writer.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
               c=w.conn(ROOT/"place-research-v1.sqlite3")
               backup=ROOT/"place-research-before-integrated-v10.sqlite3"
               if not backup.exists():
