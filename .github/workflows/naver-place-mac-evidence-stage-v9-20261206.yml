@@ -1,0 +1,114 @@
+name: HITEL Place v9 evidence-backed stage scheduling
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-evidence-stage-v9-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Integrate actual stored evidence with independent stage scheduling
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cat > "$DIR/evidence-stage-v9.py" <<'PYCODE'
+          """Reconcile actual saved responses; plan independent missing stages without network access."""
+          import datetime,fcntl,importlib.util,json,sqlite3
+          from pathlib import Path
+          ROOT=Path(__file__).resolve().parent
+          def load(name,file):
+              s=importlib.util.spec_from_file_location(name,ROOT/file)
+              m=importlib.util.module_from_spec(s);s.loader.exec_module(m);return m
+          q=load("q6","split-queue-v6.py")
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def emit(e,**k):print(json.dumps({"event":e,"time":utc(),**k},ensure_ascii=False),flush=True)
+          def schema(c):
+              c.executescript("""
+              CREATE TABLE IF NOT EXISTS v9_component_evidence(
+                place_id TEXT NOT NULL REFERENCES place_identity(place_id),
+                root TEXT NOT NULL,evidence_key TEXT NOT NULL,
+                evidence_state TEXT NOT NULL,response_id INTEGER REFERENCES capture_response(response_id),
+                observed_at TEXT NOT NULL,
+                PRIMARY KEY(place_id,root,evidence_key));
+              CREATE VIEW IF NOT EXISTS v9_component_status AS
+                SELECT place_id,root,CASE
+                  WHEN SUM(evidence_state='PRESENT_ID_VERIFIED')>0 THEN 'PRESENT_ID_VERIFIED'
+                  WHEN SUM(evidence_state='NULL_CONFIRMED')>0 THEN 'NULL_CONFIRMED'
+                  WHEN SUM(evidence_state='EMPTY_CONFIRMED')>0 THEN 'EMPTY_CONFIRMED'
+                  WHEN SUM(evidence_state='PRESENT_FRAME_SCOPED')>0 THEN 'PRESENT_FRAME_SCOPED'
+                  ELSE 'UNVERIFIED' END AS state
+                FROM v9_component_evidence GROUP BY place_id,root;
+              CREATE VIEW IF NOT EXISTS v9_detail_progress AS
+                SELECT p.place_id,t.state AS coverage_state,t.attempt_count,
+                  COALESCE(a.access_state,'NOT_VERIFIED') AS access_state,
+                  COALESCE(s.state,'NOT_OBSERVED') AS review_state,
+                  CASE WHEN s.state IN ('PRESENT_ID_VERIFIED','NULL_CONFIRMED','EMPTY_CONFIRMED')
+                    THEN 0 ELSE 1 END AS review_unresolved
+                FROM place_identity p JOIN place_detail_task t USING(place_id)
+                LEFT JOIN v7_detail_access a USING(place_id)
+                LEFT JOIN v9_component_status s ON s.place_id=p.place_id AND s.root='visitorReviewStats';
+              CREATE VIEW IF NOT EXISTS v9_pending_list AS
+                SELECT * FROM v6_list_stage WHERE state IN ('PENDING','PARTIAL') AND attempt_count<2;
+              """)
+          def reconcile(c):
+              q.reconcile(c)
+              with c:
+                  # Use only exact-ID evidence with actual stored public data. Preserve older observations.
+                  for p,r,root,raw,ts in c.execute("""SELECT e.from_id,r.response_id,r.root,r.public_payload_json,COALESCE(r.observed_at,'')
+                    FROM relation_evidence e JOIN v_capture_response_unique r USING(response_id)
+                    WHERE e.from_namespace='place' AND e.relation_type='detail_json_identity'
+                    AND e.verification_state='verified' AND r.root='visitorReviewStats'
+                    AND r.public_payload_json IS NOT NULL""").fetchall():
+                      value=json.loads(raw)
+                      if not isinstance(value,dict) or str(value.get("id"))!=p:continue
+                      c.execute("INSERT OR IGNORE INTO v9_component_evidence VALUES(?,?,?,?,?,?)",(p,root,"response:"+str(r),"PRESENT_ID_VERIFIED",r,ts or utc()))
+                  # These are component-state metadata, not actual payloads.
+                  for p,root,state,ts in c.execute("SELECT place_id,root,state,checked_at FROM v7_detail_component_state").fetchall():
+                      c.execute("INSERT OR IGNORE INTO v9_component_evidence VALUES(?,?,?,?,?,?)",(p,root,"v7:"+ts,state,None,ts))
+          def next_local_validation(c):
+              # Prioritize unprocessed list stages; this view is for explicit review,
+              # not an unattended website crawler.
+              return c.execute("""SELECT task_id,category,start_offset,state
+                FROM v9_pending_list ORDER BY CASE state WHEN 'PENDING' THEN 0 ELSE 1 END,attempt_count,task_id LIMIT 1""").fetchone()
+          def metrics(c):
+              m=q.metrics(c)
+              m.update({"review_states":dict(c.execute("SELECT review_state,count(*) FROM v9_detail_progress GROUP BY review_state")),
+                "access_states":dict(c.execute("SELECT access_state,count(*) FROM v9_detail_progress GROUP BY access_state")),
+                "component_evidence":c.execute("SELECT count(*) FROM v9_component_evidence").fetchone()[0],
+                "component_states":dict(c.execute("SELECT state,count(*) FROM v9_component_status GROUP BY state"))})
+              return m
+          def main():
+              lock=(ROOT/"direct-sql-v5.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              c=q.db(ROOT/"place-research-v1.sqlite3")
+              backup=ROOT/"place-research-before-evidence-v9.sqlite3"
+              if not backup.exists():
+                  with sqlite3.connect(backup) as dst:c.backup(dst)
+              before={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page_member","place_detail_section")}
+              schema(c);reconcile(c);m=metrics(c)
+              for p in ("2066967049","11720020"):
+                  r=c.execute("SELECT review_state,review_unresolved,access_state,coverage_state FROM v9_detail_progress WHERE place_id=?",(p,)).fetchone()
+                  assert r==("NULL_CONFIRMED",0,"VERIFIED","PARTIAL"),r
+                  emit("KNOWN_NULL_EXCLUDED",place_id=p,review_state=r[0],review_unresolved=r[1],access_state=r[2],coverage_state=r[3])
+              assert not c.execute("""SELECT 1 FROM v9_pending_list WHERE state='COMPLETED'""").fetchone()
+              assert c.execute("SELECT state FROM v6_list_stage WHERE task_id='list-v6:병원:71'").fetchone()[0]=="COMPLETED"
+              assert c.execute("SELECT state FROM v6_list_stage WHERE task_id='list-v6:은행:71'").fetchone()[0]=="COMPLETED"
+              assert sum(m["review_states"].values())==m["places"]
+              reconcile(c);assert metrics(c)==m
+              q.verify(c)
+              assert before=={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in before}
+              emit("V9_APPLIED",metrics=m,next_validation=next_local_validation(c),idempotent=True,source_rows_unchanged=True,network_requests=0,integrity="ok")
+          if __name__=="__main__":main()
+          PYCODE
+          chmod 700 "$DIR/evidence-stage-v9.py"
+          "$PY" -m py_compile "$DIR/evidence-stage-v9.py"
+          "$PY" -u "$DIR/evidence-stage-v9.py"
