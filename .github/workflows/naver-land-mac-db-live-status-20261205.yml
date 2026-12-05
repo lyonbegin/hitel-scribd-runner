@@ -1,0 +1,26 @@
+name: Naver Land live SQLite collection status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-db-live-status-20261205.yml]
+permissions: {}
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Verify actual SQL commits and worker heartbeat without new site requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          tail -n 15 "$DIR/collector.stdout.log"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import json,sqlite3,sys,datetime
+          from pathlib import Path
+          p=Path(sys.argv[1]);c=sqlite3.connect(p/'naverland-research-v1.sqlite3')
+          print('HEARTBEAT',(p/'collector-heartbeat.json').read_text())
+          print('STOP',(p/'collector-stop.json').read_text() if (p/'collector-stop.json').exists() else 'none')
+          print('COUNTS',json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'articles':c.execute('select count(*) from article').fetchone()[0],'rows':c.execute('select count(*) from listing_observation').fetchone()[0],'details':c.execute('select count(*) from detail_observation').fetchone()[0],'live_pages':c.execute('select count(*) from response r join source_file s using(source_id) where s.source_kind="live_sqlite_payload" and page_no is not null').fetchone()[0],'statuses':dict(c.execute('select status,count(*) from capture_task group by status')),'detail_statuses':dict(c.execute('select status,count(*) from detail_task group by status')),'integrity':c.execute('pragma quick_check').fetchone()[0]},ensure_ascii=False))
+          PY
