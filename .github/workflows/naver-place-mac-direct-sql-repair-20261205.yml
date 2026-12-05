@@ -1,0 +1,293 @@
+name: HITEL Place SQL exact duplicate repair and bounded regression
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-direct-sql-repair-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  integration:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Install and run bounded direct SQL integration smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -s "$DIR/worker-v3.py"
+          cat > "$DIR/direct-sql-v2.py" <<'PYCODE'
+          """Bounded public UI integration check: browser response to SQLite, no input file."""
+          import datetime,hashlib,json,os,re,sqlite3,subprocess,sys,uuid
+          from pathlib import Path
+          from urllib.parse import quote,urlsplit
+          from playwright.sync_api import sync_playwright
+          import importlib.util
+          ROOT=Path(__file__).resolve().parent
+          spec=importlib.util.spec_from_file_location("store_v3",ROOT/"worker-v3.py")
+          w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+          STOP=ROOT/"site-probe-stop.json"
+          ALLOWED={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          # One ordinary search, at most one pagination click and one detail click.
+          TASKS=[("음식점","li a.YTJkH",None)]
+          SCOPE="서울 강서구 등촌동"
+          RUN=uuid.uuid4().hex
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def emit(event,**k):print(json.dumps({"event":event,"time":utc(),**k},ensure_ascii=False),flush=True)
+          def obj(x):return x if isinstance(x,dict) else {}
+          def arr(x):return x if isinstance(x,list) else []
+          def path_id(path):
+              m=re.search(r"/(\d{4,20})(?:/|$)",path)
+              return m.group(1) if m else None
+          def canonical(v):
+              return json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(",",":"))
+          def digest(v):return hashlib.sha256(canonical(v).encode()).hexdigest()
+          def fast_fields(c,r,v,path="$",depth=0):
+              seen=set()
+              def walk(x,p,d):
+                  if d>16:return
+                  seen.add((r,p,type(x).__name__))
+                  if isinstance(x,dict):
+                      for k,z in x.items():walk(z,p+"."+k,d+1)
+                  elif isinstance(x,list):
+                      for z in x:walk(z,p+"[]",d+1)
+              walk(v,path,depth)
+              c.executemany("INSERT OR IGNORE INTO field_inventory(response_id,json_path,value_type) VALUES(?,?,?)",sorted(seen))
+          w.fields=fast_fields
+          w.SAFE_SCALARS.update({"total"})
+          old_store=w.store
+          def fast_store(c,r,root,v,ts):
+              if root!="restaurantSchedules":return old_store(c,r,root,v,ts)
+              dates=[];slots=[];heads=[]
+              for i,x in enumerate(arr(v)):
+                  x=obj(x);iid=w.ident(x.get("bizItemId"))
+                  for j,date in enumerate(arr(x.get("schedules"))):
+                      date=obj(date);dates.append((r,i,j,iid,w.txt(date.get("date")),w.txt(date.get("status"))))
+                      for k,slot in enumerate(arr(date.get("timeSlots"))):
+                          slot=obj(slot);slots.append((r,i,j,k,w.txt(slot.get("startDateTime")),w.txt(slot.get("status")),w.num(slot.get("remainStock")),w.num(slot.get("presentMaxHeadCount"))))
+                          heads.extend((r,i,j,k,h) for h in sorted(set(h for h in arr(slot.get("bookableHeadCounts")) if type(h)==int)))
+              c.executemany("INSERT OR IGNORE INTO booking_date_capture VALUES(?,?,?,?,?,?)",dates)
+              c.executemany("INSERT OR IGNORE INTO booking_slot_capture VALUES(?,?,?,?,?,?,?,?)",slots)
+              c.executemany("INSERT OR IGNORE INTO booking_headcount_capture VALUES(?,?,?,?,?)",heads)
+          w.store=fast_store
+          def prepare(c):
+              backup=ROOT/"place-research-before-direct-repair.sqlite3"
+              if not backup.exists():
+                  with sqlite3.connect(backup) as dst:c.backup(dst)
+              c.executescript("""
+              CREATE TABLE IF NOT EXISTS response_duplicate(
+                  duplicate_response_id INTEGER PRIMARY KEY REFERENCES capture_response(response_id),
+                  canonical_response_id INTEGER NOT NULL REFERENCES capture_response(response_id),
+                  payload_sha256 TEXT NOT NULL, scope TEXT NOT NULL,
+                  detected_at TEXT NOT NULL, CHECK(duplicate_response_id<>canonical_response_id));
+              CREATE TABLE IF NOT EXISTS response_dedup_key(
+                  source_id INTEGER NOT NULL REFERENCES capture_source(source_id),scope TEXT NOT NULL,
+                  root TEXT NOT NULL,payload_sha256 TEXT NOT NULL,
+                  response_id INTEGER NOT NULL REFERENCES capture_response(response_id),
+                  PRIMARY KEY(source_id,scope,root,payload_sha256));
+              """)
+              # Preserve original response and relationship evidence. Only remove redundant
+              # derived schedule rows for exact same payload, same place, same capture run.
+              rows=c.execute("""SELECT r.response_id,r.source_id,r.root,r.public_payload_json,d.place_id
+                FROM capture_response r JOIN capture_source s USING(source_id)
+                JOIN place_detail_section d USING(response_id)
+                WHERE s.filename LIKE 'bounded-ui-diagnostic:%' AND r.root=d.section_name
+                AND r.public_payload_json IS NOT NULL ORDER BY r.response_id""").fetchall()
+              removed={"booking_headcount_capture":0,"booking_slot_capture":0,"booking_date_capture":0}
+              duplicates=[];different=[]
+              seen={}
+              with c:
+                  for row in rows:
+                      rid,src,root,raw,p=row;h=digest(json.loads(raw));scope="place:"+p
+                      key=(src,scope,root,h);group=(src,scope,root)
+                      prev=seen.setdefault(group,set())
+                      if prev and h not in prev:different.append(root)
+                      prev.add(h)
+                      c.execute("INSERT OR IGNORE INTO response_dedup_key VALUES(?,?,?,?,?)",(src,scope,root,h,rid))
+                      first=c.execute("SELECT response_id FROM response_dedup_key WHERE source_id=? AND scope=? AND root=? AND payload_sha256=?",key).fetchone()[0]
+                      if first==rid:continue
+                      c.execute("INSERT OR IGNORE INTO response_duplicate VALUES(?,?,?,?,?)",(rid,first,h,scope,utc()))
+                      duplicates.append({"root":root,"duplicate":rid,"canonical":first})
+                      if root=="restaurantSchedules":
+                          for t in removed:
+                              removed[t]+=c.execute("DELETE FROM "+t+" WHERE response_id=?",(rid,)).rowcount
+              w.verify(c)
+              emit("EXACT_DUPLICATE_REPAIR",duplicates=duplicates,different_payload_roots=different,removed_derived_rows=removed,raw_responses_preserved=True)
+          class AccessStop(Exception):pass
+          class Browser:
+              def __init__(self,page):
+                  self.page=page;self.denied=[];self.events=[];self.errors=[];self.phase="search"
+                  page.context.on("response",self.status);page.context.on("requestfinished",self.done)
+              def status(self,r):
+                  if urlsplit(r.url).hostname in ALLOWED and r.status in (401,403,429):self.denied.append(r.status)
+              def check(self):
+                  reason=None
+                  if STOP.exists():raise AccessStop("EXISTING_ACCESS_STOP")
+                  if self.denied:reason="HTTP_"+str(self.denied[0])
+                  for f in self.page.frames:
+                      if urlsplit(f.url).hostname not in ALLOWED:continue
+                      if re.search(r"captcha|challenge",f.url,re.I):reason="CHALLENGE"
+                      try:t=f.locator("body").inner_text(timeout=400)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):reason="VISIBLE_RESTRICTION"
+                  if reason:
+                      w.atomic(STOP,{"time":utc(),"reason":reason})
+                      raise AccessStop(reason)
+              def done(self,req):
+                  u=urlsplit(req.url)
+                  if self.denied or u.hostname not in ALLOWED or u.path!="/graphql" or req.resource_type not in ("xhr","fetch"):return
+                  try:
+                      f=req.frame
+                      if f.page!=self.page:return
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or 0)>2000000:return
+                      raw=r.json()
+                      try:post=req.post_data_json
+                      except Exception:post=None
+                      ops=post if isinstance(post,list) else [post]
+                      for i,e in enumerate(raw if isinstance(raw,list) else [raw]):
+                          if not isinstance(e,dict) or e.get("errors"):continue
+                          op=obj(ops[i]) if i<len(ops) else {}
+                          inp=obj(obj(op.get("variables")).get("input"))
+                          meta={k:inp[k] for k in ("query","start","display") if type(inp.get(k)) in (str,int)}
+                          for k,v in obj(e.get("data")).items():
+                              # Store only narrow business-level fields, no reviewer/user/account payload.
+                              if k not in ("placeList","restaurants","visitorReviewStats","bizItems","restaurantSchedules","announcements"):continue
+                              if v is None:continue
+                              if k=="visitorReviewStats":
+                                  v={a:v[a] for a in ("id","visitorReviewsTotal","ratingReviewsTotal","review") if a in obj(v)}
+                                  v["review"]={a:b for a,b in obj(v.get("review")).items() if a in ("avgRating","totalCount","imageReviewCount","scores","starDistribution")}
+                              elif k=="announcements":
+                                  v=[{a:x[a] for a in ("feedId","category","period") if a in x} for x in arr(v) if isinstance(x,dict)]
+                              elif k in ("placeList","restaurants"):
+                                  # Preserve only business identities and public listing attributes.
+                                  g=obj(obj(v).get("businesses")) or obj(v)
+                                  rows=arr(g.get("items")) or arr(g.get("restaurants")) or arr(v)
+                                  keys=("id","placeId","name","businessType","address","roadAddress","hasBooking","representativePrice","reprPrice","visitorReviewCount")
+                                  v={"businesses":{"items":[{a:x[a] for a in keys if a in x} for x in rows if isinstance(x,dict) and w.pid(x.get("id") or x.get("placeId"))],"total":g.get("total")}}
+                              self.events.append({"phase":self.phase,"frame":f.name,"frame_id":path_id(urlsplit(f.url).path),"host":u.hostname,"operation":op.get("operationName") if isinstance(op.get("operationName"),str) else None,"root":k,"meta":meta,"value":w.project(v)})
+                  except Exception as e:self.errors.append(type(e).__name__)
+              def wait(self,seconds):
+                  for _ in range(int(seconds*2)):
+                      self.page.wait_for_timeout(500);self.check()
+          def counts(c):
+              return {t:c.execute("select count(*) from "+t).fetchone()[0] for t in ("place_identity","search_page","search_page_member","capture_response","place_detail_section","review_summary","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture","relation_evidence")}
+          def commit(c,sid,event,seq,p=None):
+              root=event["root"];v=event["value"];ts=utc()
+              scope="place:"+p if p else "query:"+canonical(event["meta"])
+              h=digest(v)
+              with c:
+                  existing=c.execute("SELECT response_id FROM response_dedup_key WHERE source_id=? AND scope=? AND root=? AND payload_sha256=?",(sid,scope,root,h)).fetchone()
+                  if existing:
+                      emit("DUPLICATE_SKIPPED",root=root,canonical=existing[0]);return None
+                  rid=w.response(c,sid,seq,0,root,v,ts)
+                  c.execute("INSERT INTO response_dedup_key VALUES(?,?,?,?,?)",(sid,scope,root,h,rid))
+                  c.execute("UPDATE capture_response SET operation=?,endpoint_path='/graphql' WHERE response_id=?",(event["operation"],rid))
+                  w.store(c,rid,root,v,ts)
+                  if p:
+                      w.identity(c,p)
+                      w.ins(c,"place_detail_section",place_id=p,response_id=rid,section_name=root,public_value_json=w.J(v))
+                      if root=="visitorReviewStats":
+                          c.execute("UPDATE review_summary SET place_id=? WHERE response_id=? AND provider_id=?",(p,rid,p))
+                          w.ins(c,"relation_evidence",from_namespace="place",from_id=p,to_namespace="visitorReviewStats",to_id=p,relation_type="detail_json_identity",response_id=rid,verification_state="verified",evidence_note="Exact public detail frame ID and JSON id matched")
+                  elif root in ("placeList","restaurants"):
+                      m=event["meta"];group=obj(obj(v).get("businesses"))
+                      c.execute("UPDATE search_page SET query_text=?,start_offset=?,display_count=?,reported_total=? WHERE response_id=?",(m.get("query"),m.get("start"),m.get("display"),group.get("total"),rid))
+              emit("SQL_RESPONSE_COMMITTED",root=root,response_id=rid,place_id=p,rows=len(v) if isinstance(v,list) else None)
+              return rid
+          def main():
+              assert not STOP.exists(),"SITE_REVIEW_REQUIRED"
+              assert not (ROOT/"worker-v3-stop.json").exists()
+              pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+              assert any("--user-data-dir="+str(ROOT.parent/"chrome-profile") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"WRONG_PROFILE"
+              c=w.conn(ROOT/"place-research-v1.sqlite3");prepare(c);before=counts(c);emit("BEFORE",counts=before)
+              # Explicit diagnostic scope, unique source per run, no raw file needed.
+              with c:
+                  w.ins(c,"capture_source",sha256=hashlib.sha256(("bounded-ui:"+RUN).encode()).hexdigest(),filename="bounded-ui-diagnostic:"+RUN,mode="authorized_input",imported_at=utc())
+              sid=c.execute("SELECT source_id FROM capture_source WHERE filename=?",("bounded-ui-diagnostic:"+RUN,)).fetchone()[0]
+              seq=0;results=[]
+              with sync_playwright() as pw:
+                  b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+                  pages=[p for cx in b.contexts for p in cx.pages if urlsplit(p.url).hostname=="map.naver.com"]
+                  assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+                  page=pages[0];g=Browser(page)
+                  for cat,selector,child in TASKS:
+                      task="ui-diagnostic:"+RUN+":"+cat;attempt=None;state="PARTIAL";error=None;committed=0;matched=0
+                      with c:
+                          w.ins(c,"collection_task",task_id=task,kind="ui_diagnostic",scope_json=w.J({"query":SCOPE+" "+cat,"max_detail":1}),state="RUNNING",attempt_count=1,updated_at=utc())
+                          attempt=c.execute("INSERT INTO collection_attempt(task_id,started_at,result) VALUES(?,?,'RUNNING')",(task,utc())).lastrowid
+                      try:
+                          g.check();g.phase="search";g.events.clear();g.errors.clear()
+                          query=SCOPE+" "+cat
+                          page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=22000)
+                          frame=None
+                          for _ in range(14):
+                              g.wait(.5);f=page.frame(name="searchIframe")
+                              if f and urlsplit(f.url).hostname=="pcmap.place.naver.com" and f.locator(selector).count():frame=f;break
+                          if not frame:raise RuntimeError("LIST_FRAME_OR_TITLE_NOT_FOUND")
+                          emit("SEARCH_OPEN",category=cat,path=urlsplit(frame.url).path)
+                          # Initial page may render server-side. Verify one ordinary page-2 click.
+                          if cat=="음식점":
+                              try:
+                                  pg=frame.locator("a.mBN2s").get_by_text("2",exact=True)
+                                  if pg.count()==1:
+                                      pg.click(timeout=6000);g.wait(4)
+                                      emit("PAGINATION_OBSERVED",category=cat,selected=frame.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000))
+                              except Exception as e:emit("PAGINATION_FAILED",category=cat,error=type(e).__name__)
+                          g.check()
+                          for ev in list(g.events):
+                              if ev["phase"]=="search" and ev["root"] in ("placeList","restaurants") and ev["meta"].get("query")==query and arr(obj(obj(ev["value"]).get("businesses")).get("items")):
+                                  seq+=1;committed+=int(commit(c,sid,ev,seq) is not None)
+                          emit("LIST_DIAGNOSTIC",category=cat,roots=[{"root":ev["root"],"meta":ev["meta"],"row_count":len(arr(obj(obj(ev["value"]).get("businesses")).get("items")))} for ev in g.events if ev["root"] in ("placeList","restaurants")])
+                          links=frame.locator(selector)
+                          candidates=[x for x in links.all()[:12] if x.is_visible()]
+                          if not candidates:raise RuntimeError("NO_VISIBLE_TITLE")
+                          link=candidates[0]
+                          title=(link.locator(child).first.inner_text(timeout=1500) if child and link.locator(child).count() else link.inner_text(timeout=1500)).splitlines()[0].strip()
+                          g.phase="detail";g.events.clear();link.click(timeout=10000)
+                          entry=None
+                          for _ in range(20):
+                              g.wait(.5);f=page.frame(name="entryIframe")
+                              if f and path_id(urlsplit(f.url).path):
+                                  entry=f
+                                  if any(e["root"]=="visitorReviewStats" for e in g.events):break
+                          if not entry:raise RuntimeError("DETAIL_NOT_OPENED")
+                          g.wait(2);p=path_id(urlsplit(entry.url).path)
+                          visible=entry.locator("body").inner_text(timeout=2000)
+                          if title not in visible:raise RuntimeError("TITLE_NOT_EXACTLY_CONFIRMED")
+                          for ev in list(g.events):
+                              if ev["phase"]!="detail":continue
+                              if ev["root"]=="visitorReviewStats" and w.pid(obj(ev["value"]).get("id"))==p:
+                                  seq+=1;stored=commit(c,sid,ev,seq,p);committed+=int(stored is not None);matched+=int(stored is not None)
+                              elif ev["root"] in ("bizItems","restaurantSchedules","announcements") and ev["frame"]=="entryIframe" and ev["frame_id"]==p and arr(ev["value"]):
+                                  # Frame-scoped evidence only; no businessId/placeId equivalence asserted.
+                                  seq+=1;committed+=int(commit(c,sid,ev,seq,p) is not None)
+                          if matched:
+                              state="COMPLETED" # only bounded diagnostic task, not category coverage.
+                          else:error="NO_ID_MATCHED_DETAIL"
+                      except AccessStop as e:
+                          state="BLOCKED";error=str(e)
+                      except Exception as e:
+                          error=str(e) if type(e) is RuntimeError else type(e).__name__
+                      finally:
+                          with c:
+                              c.execute("UPDATE collection_task SET state=?,last_error=?,updated_at=? WHERE task_id=?",(state,error,utc(),task))
+                              c.execute("UPDATE collection_attempt SET result=?,error_code=?,finished_at=? WHERE attempt_id=?",(state,error,utc(),attempt))
+                          r={"category":cat,"state":state,"committed":committed,"matched_detail":matched,"error":error,"response_errors":g.errors}
+                          results.append(r);emit("TASK_END",**r)
+                      if state=="BLOCKED":break
+              w.verify(c);after=counts(c)
+              emit("DIRECT_SQL_RESULT",results=results,before=before,after=after,delta={k:after[k]-before[k] for k in before},integrity="ok")
+              assert any(r["matched_detail"] for r in results),"NO_VERIFIED_DIRECT_DETAIL_COMMIT"
+          if __name__=="__main__":main()
+          PYCODE
+          chmod 700 "$DIR/direct-sql-v2.py"
+          "$PY" -m py_compile "$DIR/direct-sql-v2.py"
+          "$PY" -u "$DIR/direct-sql-v2.py"
