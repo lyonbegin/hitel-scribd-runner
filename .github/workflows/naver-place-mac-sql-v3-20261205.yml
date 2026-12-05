@@ -1,0 +1,327 @@
+name: HITEL Place SQL v3 migration and durable local JSON import
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-sql-v3-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  migrate:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Install versioned SQL and importer, test in separate database
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -s "$DIR/place-research-v1.sqlite3"
+          cat > "$DIR/schema-v3.sql" <<'SQL'
+          CREATE TABLE IF NOT EXISTS category_route(
+            keyword TEXT PRIMARY KEY, list_path TEXT NOT NULL, detail_path_pattern TEXT,
+            title_selector TEXT, verified_at TEXT, evidence_source TEXT);
+          CREATE TABLE IF NOT EXISTS collection_snapshot(
+            snapshot_id TEXT PRIMARY KEY, task_id TEXT REFERENCES collection_task(task_id),
+            started_at TEXT NOT NULL, finished_at TEXT, last_committed_line INTEGER NOT NULL DEFAULT 0,
+            list_terminal INTEGER NOT NULL DEFAULT 0, scope_verified INTEGER NOT NULL DEFAULT 0, error TEXT);
+          CREATE TABLE IF NOT EXISTS place_detail_task(
+            place_id TEXT PRIMARY KEY REFERENCES place_identity(place_id),
+            state TEXT NOT NULL DEFAULT 'PENDING' CHECK(state IN ('PENDING','RUNNING','PARTIAL','COMPLETED','FAILED','BLOCKED')),
+            attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS import_checkpoint(
+            source_id INTEGER PRIMARY KEY REFERENCES capture_source(source_id),
+            last_line INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS category_field_audit(
+            source_id INTEGER NOT NULL REFERENCES capture_source(source_id), category TEXT NOT NULL,
+            host TEXT NOT NULL, root TEXT NOT NULL, json_path TEXT NOT NULL, value_type TEXT NOT NULL,
+            PRIMARY KEY(source_id,category,host,root,json_path,value_type));
+          CREATE TABLE IF NOT EXISTS category_detail_audit(
+            source_id INTEGER NOT NULL REFERENCES capture_source(source_id), category TEXT NOT NULL,
+            list_path TEXT, entry_path TEXT, place_id TEXT, visible_name_match INTEGER,
+            status TEXT NOT NULL, roots_json TEXT CHECK(json_valid(roots_json)),
+            PRIMARY KEY(source_id,category));
+          CREATE TABLE IF NOT EXISTS booking_product_capture(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id), row_no INTEGER NOT NULL,
+            item_id TEXT, business_id TEXT, name TEXT, item_type TEXT, item_subtype TEXT,
+            min_count INTEGER, max_count INTEGER, has_slot INTEGER, is_seat_used INTEGER,
+            is_npay_used INTEGER, is_onsite_payment INTEGER, PRIMARY KEY(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS booking_date_capture(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id), item_row INTEGER NOT NULL,
+            date_row INTEGER NOT NULL, item_id TEXT, service_date TEXT, status TEXT,
+            PRIMARY KEY(response_id,item_row,date_row));
+          CREATE TABLE IF NOT EXISTS booking_slot_capture(
+            response_id INTEGER NOT NULL, item_row INTEGER NOT NULL,date_row INTEGER NOT NULL,slot_row INTEGER NOT NULL,
+            start_datetime TEXT,status TEXT,remain_stock INTEGER,max_headcount INTEGER,
+            PRIMARY KEY(response_id,item_row,date_row,slot_row),
+            FOREIGN KEY(response_id,item_row,date_row) REFERENCES booking_date_capture(response_id,item_row,date_row));
+          CREATE TABLE IF NOT EXISTS booking_headcount_capture(
+            response_id INTEGER NOT NULL,item_row INTEGER NOT NULL,date_row INTEGER NOT NULL,slot_row INTEGER NOT NULL,
+            headcount INTEGER NOT NULL,
+            PRIMARY KEY(response_id,item_row,date_row,slot_row,headcount),
+            FOREIGN KEY(response_id,item_row,date_row,slot_row) REFERENCES booking_slot_capture(response_id,item_row,date_row,slot_row));
+          CREATE TABLE IF NOT EXISTS review_score_distribution(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id),ordinal INTEGER NOT NULL,
+            score TEXT,count INTEGER,kind TEXT NOT NULL,PRIMARY KEY(response_id,kind,ordinal));
+          CREATE TABLE IF NOT EXISTS review_keyword_stats(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id),ordinal INTEGER NOT NULL,
+            code TEXT,label TEXT,count INTEGER,PRIMARY KEY(response_id,ordinal));
+          CREATE TABLE IF NOT EXISTS place_announcement(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id),ordinal INTEGER NOT NULL,
+            feed_id TEXT,category TEXT,title TEXT,period TEXT,PRIMARY KEY(response_id,ordinal));
+          CREATE TABLE IF NOT EXISTS place_business_hours(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id),place_id TEXT NOT NULL REFERENCES place_identity(place_id),
+            description TEXT,PRIMARY KEY(response_id,place_id));
+          CREATE TABLE IF NOT EXISTS place_service(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id),place_id TEXT NOT NULL REFERENCES place_identity(place_id),
+            service TEXT NOT NULL,enabled INTEGER,PRIMARY KEY(response_id,place_id,service));
+          CREATE TABLE IF NOT EXISTS place_holiday(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id),ordinal INTEGER NOT NULL,
+            service_date TEXT,name TEXT,PRIMARY KEY(response_id,ordinal));
+          CREATE TABLE IF NOT EXISTS place_ai_briefing(
+            response_id INTEGER NOT NULL REFERENCES capture_response(response_id),ordinal INTEGER NOT NULL,
+            sentence TEXT,PRIMARY KEY(response_id,ordinal));
+          CREATE INDEX IF NOT EXISTS idx_place_detail_task_state ON place_detail_task(state);
+          CREATE INDEX IF NOT EXISTS idx_place_obs_place ON place_observation(place_id,kind);
+          CREATE INDEX IF NOT EXISTS idx_field_audit_root ON category_field_audit(root,json_path);
+          CREATE INDEX IF NOT EXISTS idx_booking_product_item ON booking_product_capture(item_id);
+          CREATE INDEX IF NOT EXISTS idx_booking_date_item ON booking_date_capture(item_id,service_date);
+          SQL
+          cat > "$DIR/worker-v3.py" <<'PYCODE'
+          #!/usr/bin/env python3
+          """Durable ingestion of explicitly supplied, authorized local JSON. No network."""
+          import datetime,fcntl,hashlib,json,os,re,sqlite3,sys,time
+          from pathlib import Path
+          ROOT=Path(__file__).resolve().parent
+          DB=ROOT/"place-research-v1.sqlite3"
+          AUDIT=ROOT.parent/"place-survey-20261204"/"category-json-schema-audit-20261205.json"
+          INBOX=ROOT/"authorized-inbox"
+          STOP=ROOT/"worker-v3-stop.json"
+          HEART=ROOT/"worker-v3-heartbeat.json"
+          ROUTES={
+              "음식점":("/restaurant/list","a.YTJkH.CtW3e"),"N주문":("/restaurant/list","a.YTJkH.CtW3e"),
+              "헤어샵":("/hairshop/list","a.ZLKCq.Vhvqp"),"팝업스토어":("/place/list","a.U70Fj"),
+              "펜션":("/accommodation/list","a.Q3okc.bmCpZ"),"캠핑장":("/accommodation/list","a.Q3okc.bmCpZ"),
+              "호텔":("/place/list",None),"모텔":("/place/list",None),"편의점":("/cvs/list","a.sX9jf.C9BGD"),
+              "마트":("/place/list",None),"은행":("/place/list","a.U70Fj.k4f_J"),"약국":("/pharmacy/list","a.uGvfS.l1OFx"),
+              "병원":("/hospital/list","a.uD1F4.gADnZ"),"쿠폰":("/rest/coupon","a.aE1Cy")}
+          # These are observed public business data families, not account-specific data.
+          ROOTS=set("placeList restaurants openingRestaurants placeDetail bookingItems bizItems restaurantSchedules bookableSchedules menu styleImagesAndReviews visitorReviewStats visitorReviewStatsByBookingBusinessId hotelRoomPackages hotelPriceComparisonSummary accommodationBookingDetails announcements holidaySchedules holidays aiBriefing houseBanners noticeHouseBanners".split())
+          SAFE_SCALARS=set("id placeId businessId bizItemId name businessType roadAddress address commonAddress longitude latitude price priceName visitorReviewCount visitorReviewScore blogCafeReviewCount hasBooking hasNPay type bizItemType bizItemSubType minBookingCount maxBookingCount hasSlot isSeatUsed isNPayUsed isOnsitePayment bookingTimeUnit postPaid normalPrice sumPrice discountRate stock hasSubOption optionId styleNum sid gender isPopular title feedId category period serviceDate date status startDateTime unitStartTime remainStock presentMaxHeadCount isBookable isScheduled visitorReviewsTotal ratingReviewsTotal averageRating avgRating imageReviewCount totalCount count score code label description sentence roomName roomTotal minimumPrice agencyName displayName shortDisplayName isMinPrice".split())
+          SAFE_NESTED=set("businesses items restaurants rooms packages coordinate address reprPrice representativePrice businessHours labels category detailCid gasOilInfo schedules timeSlots bookableHeadCounts review scores starDistribution analysis themes textSummaries menus categoryIds clousStyles".split())
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def J(v):return json.dumps(v,ensure_ascii=False,separators=(",",":"))
+          def emit(e,**v):print(J({"event":e,"time":utc(),**v}),flush=True)
+          def atomic(p,v):
+              t=p.with_suffix(".tmp");t.write_text(J(v),encoding="utf-8");t.replace(p)
+          def conn(p):
+              c=sqlite3.connect(p,timeout=30);c.row_factory=sqlite3.Row
+              c.execute("PRAGMA foreign_keys=ON");c.execute("PRAGMA busy_timeout=30000");c.execute("PRAGMA journal_mode=WAL");return c
+          def ins(c,table,**d):
+              ks=list(d);return c.execute("INSERT OR IGNORE INTO "+table+"("+",".join(ks)+") VALUES("+",".join("?" for k in ks)+")",list(d.values()))
+          def obj(v):return v if isinstance(v,dict) else {}
+          def arr(v):return v if isinstance(v,list) else []
+          def txt(v):return v if isinstance(v,str) else None
+          def num(v):return v if type(v) in (int,float) else None
+          def ident(v):return str(v) if type(v) in (int,str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}",str(v)) else None
+          def pid(v):return str(v) if type(v) in (int,str) and re.fullmatch(r"[0-9]{4,20}",str(v)) else None
+          def scalar(v):return v if type(v) in (str,int,float,bool) or v is None else None
+          def project(v,depth=0):
+              if depth>16:return None
+              if isinstance(v,list):return [project(x,depth+1) for x in v]
+              if isinstance(v,dict):
+                  return {k:project(x,depth+1) for k,x in v.items() if (k in SAFE_SCALARS and not isinstance(x,(dict,list))) or k in SAFE_NESTED}
+              return scalar(v)
+          def fields(c,r,v,path="$",depth=0):
+              if depth>16:return
+              ins(c,"field_inventory",response_id=r,json_path=path,value_type=type(v).__name__)
+              if isinstance(v,dict):
+                  for k,x in v.items():fields(c,r,x,path+"."+k,depth+1)
+              elif isinstance(v,list):
+                  for x in v:fields(c,r,x,path+"[]",depth+1)
+          def source(c,p,mode="authorized_input"):
+              digest=hashlib.sha256(p.read_bytes()).hexdigest()
+              ins(c,"capture_source",sha256=digest,filename=p.name,mode=mode,imported_at=utc())
+              return c.execute("SELECT source_id FROM capture_source WHERE sha256=?",(digest,)).fetchone()[0]
+          def identity(c,p):
+              ins(c,"place_identity",place_id=p,first_observed=utc(),last_observed=utc())
+              ins(c,"place_detail_task",place_id=p,updated_at=utc())
+          def audit(c,p):
+              d=json.loads(p.read_text(encoding="utf-8"));sid=source(c,p)
+              for r in d["results"]:
+                  cat=r["category"];entry=r.get("entry_path");m=re.search(r"/(\d{4,20})(?:/|$)",entry or "")
+                  roots=set()
+                  for ev in r.get("detail_graphql",[]):
+                      for root,v in ev["roots"].items():
+                          roots.add(root)
+                          for path,types in v.get("fields",{}).items():
+                              for typ in types:ins(c,"category_field_audit",source_id=sid,category=cat,host=ev["host"],root=root,json_path=path,value_type=typ)
+                  ins(c,"category_detail_audit",source_id=sid,category=cat,list_path=r.get("list_path"),entry_path=entry,place_id=m.group(1) if m else None,visible_name_match=int(bool(r.get("visible_name_match"))),status=r["status"],roots_json=J(sorted(roots)))
+                  if cat in ROUTES and r.get("list_path"):
+                      c.execute("INSERT OR REPLACE INTO category_route VALUES(?,?,?,?,?,?)",(cat,r["list_path"],re.sub(r"/\d{4,20}(?=/|$)","/{id}",entry or ""),ROUTES[cat][1],d.get("time"),p.name))
+              # Audit is shape evidence only, never promote to actual business detail records.
+          def response(c,sid,line,i,root,v,ts):
+              ins(c,"capture_response",source_id=sid,source_line=line,batch_index=i,root=root,http_status=200,observed_at=ts,value_state="observed",public_payload_json=J(v))
+              r=c.execute("SELECT response_id FROM capture_response WHERE source_id=? AND source_line=? AND batch_index=? AND root=?",(sid,line,i,root)).fetchone()[0]
+              fields(c,r,v);return r
+          def store(c,r,root,v,ts):
+              d=obj(v)
+              if root in ("placeList","restaurants","openingRestaurants"):
+                  group=obj(d.get("businesses")) or d
+                  rows=arr(group.get("items")) if "items" in group else arr(group.get("restaurants")) if "restaurants" in group else arr(v)
+                  if rows or "items" in group or "restaurants" in group or isinstance(v,list):
+                      ins(c,"search_page",response_id=r,actual_rows=len(rows))
+                      pg=c.execute("SELECT page_id FROM search_page WHERE response_id=?",(r,)).fetchone()[0]
+                      for i,x in enumerate(rows):
+                          x=obj(x);p=pid(x.get("id") or x.get("placeId"))
+                          if not p:continue
+                          identity(c,p);ins(c,"search_page_member",page_id=pg,row_no=i,place_id=p)
+                          if not c.execute("SELECT 1 FROM place_observation WHERE response_id=? AND row_no=? AND kind='list'",(r,i)).fetchone():
+                              ins(c,"place_observation",response_id=r,place_id=p,kind="list",row_no=i,name=txt(x.get("name")),observed_at=ts,public_fields_json=J(x))
+              elif root=="placeDetail":
+                  p=pid(d.get("id") or d.get("placeId"))
+                  if p:
+                      identity(c,p);co=obj(d.get("coordinate"));ad=obj(d.get("address"))
+                      if not c.execute("SELECT 1 FROM place_observation WHERE response_id=? AND kind='detail'",(r,)).fetchone():
+                          ins(c,"place_observation",response_id=r,place_id=p,kind="detail",name=txt(d.get("name")),observed_at=ts,address=txt(ad.get("address") or d.get("address")),road_address=txt(ad.get("roadAddress")),longitude=num(co.get("longitude")),latitude=num(co.get("latitude")),public_fields_json=J(d))
+                      for k,x in d.items():
+                          ins(c,"place_detail_section",place_id=p,response_id=r,section_name=k,public_value_json=J(x))
+                      ins(c,"place_business_hours",response_id=r,place_id=p,description=txt(obj(d.get("businessHours")).get("description")))
+                      for k,x in obj(d.get("labels")).items():
+                          if isinstance(x,bool):ins(c,"place_service",response_id=r,place_id=p,service=k,enabled=int(x))
+                      # Basic detail alone does not prove all detail components complete.
+              elif root in ("bizItems","bookingItems"):
+                  for i,x in enumerate(arr(v) or arr(d.get("items"))):
+                      x=obj(x);iid=ident(x.get("bizItemId") or x.get("id"));bid=ident(x.get("businessId"))
+                      ins(c,"booking_product_capture",response_id=r,row_no=i,item_id=iid,business_id=bid,name=txt(x.get("name")),item_type=txt(x.get("bizItemType") or x.get("type")),item_subtype=txt(x.get("bizItemSubType")),min_count=num(x.get("minBookingCount")),max_count=num(x.get("maxBookingCount")),has_slot=scalar(x.get("hasSlot")),is_seat_used=scalar(x.get("isSeatUsed")),is_npay_used=scalar(x.get("isNPayUsed")),is_onsite_payment=scalar(x.get("isOnsitePayment")))
+                      if bid and iid:
+                          ins(c,"booking_business",business_id=bid);ins(c,"booking_item",business_id=bid,item_id=iid)
+                          ins(c,"booking_item_observation",response_id=r,business_id=bid,item_id=iid,name=txt(x.get("name")),item_type=txt(x.get("bizItemType") or x.get("type")))
+              elif root=="restaurantSchedules":
+                  for i,x in enumerate(arr(v)):
+                      x=obj(x);iid=ident(x.get("bizItemId"))
+                      for j,date in enumerate(arr(x.get("schedules"))):
+                          date=obj(date);ins(c,"booking_date_capture",response_id=r,item_row=i,date_row=j,item_id=iid,service_date=txt(date.get("date")),status=txt(date.get("status")))
+                          for k,slot in enumerate(arr(date.get("timeSlots"))):
+                              slot=obj(slot);ins(c,"booking_slot_capture",response_id=r,item_row=i,date_row=j,slot_row=k,start_datetime=txt(slot.get("startDateTime")),status=txt(slot.get("status")),remain_stock=num(slot.get("remainStock")),max_headcount=num(slot.get("presentMaxHeadCount")))
+                              for h in arr(slot.get("bookableHeadCounts")):
+                                  if type(h)==int:ins(c,"booking_headcount_capture",response_id=r,item_row=i,date_row=j,slot_row=k,headcount=h)
+              elif root=="visitorReviewStats":
+                  review=obj(d.get("review"))
+                  if not c.execute("SELECT 1 FROM review_summary WHERE response_id=?",(r,)).fetchone():
+                      ins(c,"review_summary",response_id=r,row_no=0,provider_id=ident(d.get("id")),visitor_reviews_total=num(d.get("visitorReviewsTotal")),rating_reviews_total=num(d.get("ratingReviewsTotal")),average_rating=num(review.get("avgRating")),image_review_count=num(review.get("imageReviewCount")),total_count=num(review.get("totalCount")))
+                  for kind in ("scores","starDistribution"):
+                      for i,x in enumerate(arr(review.get(kind))):
+                          x=obj(x);ins(c,"review_score_distribution",response_id=r,ordinal=i,kind=kind,score=str(x["score"]) if x.get("score") is not None else None,count=num(x.get("count")))
+              elif root=="announcements":
+                  for i,x in enumerate(arr(v)):
+                      x=obj(x);ins(c,"place_announcement",response_id=r,ordinal=i,feed_id=ident(x.get("feedId")),category=txt(x.get("category")),title=txt(x.get("title")),period=txt(x.get("period")))
+              elif root=="aiBriefing":
+                  for i,x in enumerate(arr(d.get("textSummaries"))):
+                      ins(c,"place_ai_briefing",response_id=r,ordinal=i,sentence=txt(obj(x).get("sentence")))
+              elif root=="menu":
+                  for i,x in enumerate(arr(d.get("menus")) or arr(v)):
+                      x=obj(x);ins(c,"menu_observation",response_id=r,row_no=i,provider_menu_id=ident(x.get("id")),option_id=ident(x.get("optionId")),name=txt(x.get("name")),normal_price=num(x.get("normalPrice")),price=num(x.get("price")),sum_price=num(x.get("sumPrice")),discount_rate=num(x.get("discountRate")),remain_stock=num(x.get("stock")),has_sub_option=scalar(x.get("hasSubOption")))
+              # Other approved roots retain projected payload and field inventory; no fabricated joins.
+          def ingest(c,p,mode="authorized_input"):
+              sid=source(c,p,mode);c.commit()
+              old=c.execute("SELECT last_line,state FROM import_checkpoint WHERE source_id=?",(sid,)).fetchone()
+              if old and old["state"]=="COMPLETED":return 0
+              start=old["last_line"] if old else 0;n=0
+              with p.open(encoding="utf-8-sig") as f:
+                  for line,t in enumerate(f,1):
+                      if line<=start:continue
+                      if STOP.exists():return n
+                      with c:
+                          if t.strip():
+                              row=json.loads(t);body=row.get("body")
+                              if row.get("event")=="AJAX_BODY" and row.get("status")==200:
+                                  for i,e in enumerate(body if isinstance(body,list) else [body]):
+                                      if not isinstance(e,dict) or e.get("errors"):continue
+                                      for root,v in obj(e.get("data")).items():
+                                          if root not in ROOTS:continue
+                                          cleaned=project(v);r=response(c,sid,line,i,root,cleaned,txt(row.get("time") or row.get("timestamp")))
+                                          store(c,r,root,cleaned,txt(row.get("time") or row.get("timestamp")));n+=1
+                          c.execute("INSERT OR REPLACE INTO import_checkpoint VALUES(?,?,'RUNNING',NULL,?)",(sid,line,utc()))
+                      if n and line%20==0:emit("SQL_COMMITTED",line=line,roots=n)
+              with c:
+                  c.execute("UPDATE import_checkpoint SET state='COMPLETED',updated_at=? WHERE source_id=?",(utc(),sid))
+              return n
+          def metrics(c):
+              ts=("category_route","category_detail_audit","category_field_audit","place_identity","place_detail_task","capture_response","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture","review_summary","import_checkpoint")
+              return {t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ts}
+          def verify(c):
+              assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+              assert not c.execute("PRAGMA foreign_key_check").fetchall()
+          def main():
+              os.umask(0o077)
+              if "--test" in sys.argv:
+                  import tempfile
+                  with tempfile.TemporaryDirectory(dir=ROOT) as td:
+                      q=Path(td);c=conn(q/"test.sqlite3")
+                      with conn(DB) as src:src.backup(c)
+                      c.executescript((ROOT/"schema-v3.sql").read_text())
+                      p=q/"fixture.jsonl"
+                      p.write_text(J({"event":"AJAX_BODY","status":200,"body":{"data":{"bizItems":[{"bizItemId":"TEST_ITEM","businessId":"TEST_BIZ","name":"fixture","minBookingCount":1}],"restaurantSchedules":[{"bizItemId":"TEST_ITEM","schedules":[{"date":"2026-12-06","status":"test","timeSlots":[{"startDateTime":"2026-12-06T10:00:00+09:00","remainStock":3,"bookableHeadCounts":[1,2]}]}]}]}}})+"\n")
+                      before=metrics(c);assert ingest(c,p,"fixture")==2;after=metrics(c)
+                      assert after["booking_product_capture"]==before["booking_product_capture"]+1
+                      assert after["booking_slot_capture"]==before["booking_slot_capture"]+1
+                      assert after["booking_headcount_capture"]==before["booking_headcount_capture"]+2
+                      assert ingest(c,p,"fixture")==0 and metrics(c)==after
+                      verify(c);emit("FIXTURE_VERIFIED",roots=2,products=1,slots=1,headcounts=2,idempotent=True)
+                  return
+              with (ROOT/"worker-v3.lock").open("a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  with conn(DB) as c:
+                      if "--migrate" in sys.argv:
+                          backup=ROOT/"place-research-before-v3.sqlite3"
+                          if not backup.exists():
+                              with sqlite3.connect(backup) as dst:c.backup(dst)
+                          c.executescript((ROOT/"schema-v3.sql").read_text())
+                          with c:
+                              assert AUDIT.is_file()
+                              audit(c,AUDIT)
+                              c.execute("INSERT OR IGNORE INTO schema_revision VALUES(3,?,?)",(utc(),"observed 14-category audit and local JSON contract"))
+                              c.execute("INSERT OR IGNORE INTO place_detail_task(place_id,updated_at) SELECT place_id,? FROM place_identity",(utc(),))
+                          verify(c);emit("SQL_V3_VERIFIED",counts=metrics(c),tables=c.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0])
+                          return
+                      INBOX.mkdir(mode=0o700,exist_ok=True)
+                      while not STOP.exists():
+                          for p in sorted(INBOX.glob("*.jsonl")):
+                              if STOP.exists():break
+                              if not p.is_file() or p.is_symlink() or p.stat().st_size>30*1024*1024:continue
+                              try:
+                                  n=ingest(c,p)
+                                  if n:emit("IMPORT_COMMITTED",roots=n)
+                              except Exception as e:
+                                  c.rollback();emit("IMPORT_FAILED",error=type(e).__name__)
+                          verify(c);atomic(HEART,{"time":utc(),"pid":os.getpid(),"state":"WAITING_LOCAL_INPUT","counts":metrics(c)})
+                          if "--once" in sys.argv:return
+                          time.sleep(15)
+          if __name__=="__main__":main()
+          PYCODE
+          # No changes to the unrelated Land runner or Chrome.
+          chmod 700 "$DIR/worker-v3.py"
+          "$PY" -m py_compile "$DIR/worker-v3.py"
+          "$PY" -u "$DIR/worker-v3.py" --test
+          "$PY" -u "$DIR/worker-v3.py" --migrate
+          "$PY" -u "$DIR/worker-v3.py" --migrate
+          "$PY" -u "$DIR/worker-v3.py" --once
+      - name: Verify database and audit without replacing existing ingestion worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" - <<'PY'
+          import sqlite3,json
+          from pathlib import Path
+          d=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          c=sqlite3.connect(d/"place-research-v1.sqlite3")
+          assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+          assert not c.execute("PRAGMA foreign_key_check").fetchall()
+          print("V3_AUDIT",json.dumps({"categories":c.execute("SELECT count(*) FROM category_route").fetchone()[0],"detail_audits":c.execute("SELECT count(*) FROM category_detail_audit").fetchone()[0],"field_paths_with_types":c.execute("SELECT count(*) FROM category_field_audit").fetchone()[0],"distinct_root_paths":c.execute("SELECT count(*) FROM (SELECT DISTINCT root,json_path FROM category_field_audit)").fetchone()[0],"place_count":c.execute("SELECT count(*) FROM place_identity").fetchone()[0],"detail_queue":dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state")),"schema":c.execute("SELECT max(version) FROM schema_revision").fetchone()[0]},ensure_ascii=False))
+          PY
