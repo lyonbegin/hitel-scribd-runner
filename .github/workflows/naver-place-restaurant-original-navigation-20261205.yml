@@ -1,0 +1,86 @@
+name: HITEL Naver Place original restaurant document URL trace
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-restaurant-original-navigation-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  trace:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Observe original public map navigation and redirect chain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qsl,urlencode,urlunsplit,quote
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          assert not (base/"database-v1"/"site-probe-stop.json").exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          query="서울 강서구 등촌동 음식점"
+          target="https://map.naver.com/p/search/"+quote(query,safe="")
+          rows=[];denied=[]
+          def safe_url(url):
+              u=urlsplit(url)
+              public={"query","searchText","svcName","locale","display","ts","additionalHeight","mapUrl","x","y","clientX","clientY","bounds"}
+              coords={"126.817026","37.570366","126.858929","37.555815"}
+              pairs=[];redacted=[]
+              for k,v in parse_qsl(u.query,keep_blank_values=True):
+                  if k not in public:
+                      redacted.append(k);continue
+                  if k in ("query","searchText") and v!=query:
+                      v="[redacted]";redacted.append(k)
+                  if k in ("x","y","clientX","clientY") and v not in coords:
+                      v="[redacted]";redacted.append(k)
+                  if k=="bounds" and v!="126.8521269;37.543243;126.8661603;37.5680447":
+                      v="[redacted]";redacted.append(k)
+                  if k=="mapUrl" and v.rstrip("#")!=target:
+                      v="[redacted]";redacted.append(k)
+                  if k in ("svcName","locale","display","ts","additionalHeight") and not re.fullmatch(r"[A-Za-z0-9_-]{0,30}",v):
+                      v="[redacted]";redacted.append(k)
+                  pairs.append((k,v))
+              return {"url":urlunsplit((u.scheme,u.netloc,u.path,urlencode(pairs,quote_via=quote),"")),"query_parameters":dict(pairs),"redacted_fields":redacted}
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1
+              page=pages[0]
+              def guard():
+                  if denied or any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):raise SystemExit("ACCESS_RESTRICTION_STOP")
+                  f=page.frame(name="searchIframe")
+                  if f:
+                      try:t=f.locator("body").inner_text(timeout=500)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):raise SystemExit("VISIBLE_RESTRICTION")
+              def response(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in ("map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com"):return
+                  if r.status in (401,403,429):denied.append(r.status);return
+                  if r.request.resource_type!="document":return
+                  if u.hostname=="map.naver.com" and not u.path.startswith("/p/search/"):return
+                  if u.hostname=="pcmap.place.naver.com" and u.path not in ("/place/list","/restaurant/list"):return
+                  item={"status":r.status,**safe_url(r.url)}
+                  prev=r.request.redirected_from
+                  if prev:item["redirected_from"]=safe_url(prev.url)
+                  rows.append(item)
+              guard()
+              page.on("response",response)
+              page.goto(target,wait_until="domcontentloaded",timeout=30000)
+              for _ in range(20):
+                  page.wait_for_timeout(500);guard()
+                  if any(x["status"]==200 and "/restaurant/list?" in x["url"] for x in rows):break
+              guard()
+              print("ORIGINAL_NAVIGATION "+json.dumps(rows,ensure_ascii=False),flush=True)
+              assert rows
+          PY
