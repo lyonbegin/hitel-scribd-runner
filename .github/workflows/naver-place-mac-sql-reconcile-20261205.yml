@@ -1,0 +1,132 @@
+name: HITEL Place SQL evidence reconciliation and first-page diagnostic
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-sql-reconcile-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Reconcile verified SQL evidence and inspect one ordinary initial list
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$DIR" <<'PY'
+          import datetime,hashlib,json,sqlite3,subprocess,sys,re
+          from pathlib import Path
+          from urllib.parse import urlsplit,quote
+          from playwright.sync_api import sync_playwright
+          root=Path(sys.argv[1]);db=root/"place-research-v1.sqlite3"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def emit(e,**k):print(json.dumps({"event":e,**k},ensure_ascii=False),flush=True)
+          c=sqlite3.connect(db,timeout=30)
+          c.execute("PRAGMA foreign_keys=ON");c.execute("PRAGMA busy_timeout=30000")
+          backup=root/"place-research-before-reconcile.sqlite3"
+          if not backup.exists():
+              with sqlite3.connect(backup) as dst:c.backup(dst)
+          c.executescript("""
+          CREATE TABLE IF NOT EXISTS initial_list_evidence(
+              observation_id INTEGER PRIMARY KEY, query_text TEXT NOT NULL, observed_at TEXT NOT NULL,
+              list_path TEXT NOT NULL, document_http INTEGER, visible_row_count INTEGER NOT NULL,
+              page2_visible INTEGER NOT NULL, json_list_roots INTEGER NOT NULL,
+              state TEXT NOT NULL, metadata_json TEXT NOT NULL CHECK(json_valid(metadata_json)));
+          CREATE VIEW IF NOT EXISTS v_place_detail_evidence AS
+              SELECT p.place_id,
+                 EXISTS(SELECT 1 FROM relation_evidence r
+                   WHERE r.from_namespace='place' AND r.from_id=p.place_id
+                   AND r.relation_type='detail_json_identity' AND r.verification_state='verified') AS verified_json_identity,
+                 (SELECT COUNT(*) FROM place_detail_section d WHERE d.place_id=p.place_id
+                   AND NOT EXISTS(SELECT 1 FROM response_duplicate x WHERE x.duplicate_response_id=d.response_id)) AS observed_sections
+              FROM place_identity p;
+          CREATE VIEW IF NOT EXISTS v_capture_response_unique AS
+              SELECT r.* FROM capture_response r
+              WHERE NOT EXISTS(SELECT 1 FROM response_duplicate x WHERE x.duplicate_response_id=r.response_id);
+          """)
+          with c:
+              c.execute("INSERT OR IGNORE INTO place_detail_task(place_id,updated_at) SELECT place_id,? FROM place_identity",(utc(),))
+              changed=c.execute("""UPDATE place_detail_task SET state='PARTIAL',updated_at=?,last_error='DETAIL_COMPONENT_COVERAGE_NOT_CONFIRMED'
+                WHERE state='PENDING' AND place_id IN (SELECT place_id FROM v_place_detail_evidence WHERE verified_json_identity=1)""",(utc(),)).rowcount
+          def status():
+              return {"places":c.execute("SELECT count(*) FROM place_identity").fetchone()[0],"detail_queue":dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state")),
+                "verified_detail_places":c.execute("SELECT count(*) FROM v_place_detail_evidence WHERE verified_json_identity=1").fetchone()[0],
+                "unique_capture_responses":c.execute("SELECT count(*) FROM v_capture_response_unique").fetchone()[0],
+                "list_rows":c.execute("SELECT count(*) FROM search_page_member").fetchone()[0]}
+          emit("SQL_RECONCILED",changed=changed,**status())
+          stop=root/"site-probe-stop.json"
+          if stop.exists():
+              emit("FIRST_PAGE_SKIPPED",reason="EXISTING_ACCESS_STOP");sys.exit(0)
+          base=root.parent
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"WRONG_PROFILE"
+          query="서울 강서구 등촌동 펜션"
+          allowed={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          docs=[];responses=[];denied=[]
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for cx in b.contexts for p in cx.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              def response(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in allowed:return
+                  if r.status in (401,403,429):denied.append(r.status)
+                  if r.request.resource_type=="document":
+                      docs.append({"host":u.hostname,"path":re.sub(r"/\d{4,}(?=/|$)","/{id}",u.path),"status":r.status,"type":r.headers.get("content-type","").split(";")[0]})
+              def finished(req):
+                  if denied or req.resource_type not in ("fetch","xhr"):return
+                  u=urlsplit(req.url)
+                  if u.hostname not in allowed:return
+                  try:
+                      if req.frame.page!=page:return
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or 0)>2000000:return
+                      raw=r.json()
+                      roots=[]
+                      for e in raw if isinstance(raw,list) else [raw]:
+                          if not isinstance(e,dict) or not isinstance(e.get("data"),dict):continue
+                          for key in e["data"]:
+                              if key in ("placeList","restaurants","openingRestaurants","accommodations","accommodationList"):roots.append(key)
+                      responses.append({"path":re.sub(r"/\d{4,}(?=/|$)","/{id}",u.path),"list_roots":roots})
+                  except Exception:pass
+              def check():
+                  reason="HTTP_"+str(denied[0]) if denied else None
+                  for f in page.frames:
+                      if urlsplit(f.url).hostname not in allowed:continue
+                      if re.search(r"captcha|challenge",f.url,re.I):reason="CHALLENGE"
+                      try:t=f.locator("body").inner_text(timeout=400)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):reason="VISIBLE_RESTRICTION"
+                  if reason:
+                      stop.write_text(json.dumps({"time":utc(),"reason":reason}));raise SystemExit("ACCESS_RESTRICTION_STOP")
+              page.context.on("response",response);page.context.on("requestfinished",finished)
+              page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=22000)
+              frame=None
+              for _ in range(18):
+                  page.wait_for_timeout(500);check()
+                  f=page.frame(name="searchIframe")
+                  if f and urlsplit(f.url).hostname=="pcmap.place.naver.com" and f.locator("li.Fh8nG.D5NxL a.Q3okc.bmCpZ").count():frame=f;break
+              if not frame:raise RuntimeError("INITIAL_LIST_NOT_RENDERED")
+              page.wait_for_timeout(2500);check()
+              path=urlsplit(frame.url).path
+              visible=sum(x.is_visible() for x in frame.locator("li.Fh8nG.D5NxL a.Q3okc.bmCpZ").all())
+              page2=any(x.is_visible() for x in frame.get_by_role("button",name="2",exact=True).all())
+              n=sum(len(r["list_roots"]) for r in responses)
+              http=next((r["status"] for r in reversed(docs) if r["host"]=="pcmap.place.naver.com" and r["path"]==path),None)
+              state="LIST_JSON_OBSERVED_SHAPE_ONLY" if n else "RENDERED_LIST_WITHOUT_OBSERVED_LIST_JSON"
+              meta={"documents":docs,"json_response_count":len(responses),"list_roots":sorted({k for r in responses for k in r["list_roots"]})}
+              with c:c.execute("INSERT INTO initial_list_evidence(query_text,observed_at,list_path,document_http,visible_row_count,page2_visible,json_list_roots,state,metadata_json) VALUES(?,?,?,?,?,?,?,?,?)",(query,utc(),path,http,visible,int(page2),n,state,json.dumps(meta,ensure_ascii=False)))
+              emit("INITIAL_LIST_EVIDENCE",category="펜션",state=state,document_http=http,visible_rows=visible,page2=page2,list_roots=n,metadata=meta)
+          assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+          assert not c.execute("PRAGMA foreign_key_check").fetchall()
+          emit("FINAL_SQL",integrity="ok",**status())
+          PY
