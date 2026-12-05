@@ -13,16 +13,16 @@ jobs:
     runs-on: [self-hosted, macOS, hitel-kyobo-mac]
     timeout-minutes: 2
     steps:
-      - name: Read current SQL, worker, controller and guardian without site requests
+      - name: Read current V3 collector and SQL maintenance without site requests
         shell: bash
         run: |
-          # Live status check following guardian installation
+          # Live status check following continuous V3 installation
           set -euo pipefail
           test "$RUNNER_NAME" = HITEL-Kyobo-Mac
           ROOT="$HOME/HITEL-Kyobo-mac"
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
-          for LABEL in com.hitel.kyobo.catalog-collector-v1 com.hitel.kyobo.queue-controller-v2 com.hitel.kyobo.progress-watchdog com.hitel.kyobo.recovery-guardian-v1; do
+          for LABEL in com.hitel.kyobo.catalog-collector-v3 com.hitel.kyobo.progress-watchdog com.hitel.kyobo.sql-maintenance-v2; do
             echo "SERVICE $LABEL"
             launchctl print "$DOMAIN/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
           done
@@ -32,7 +32,7 @@ jobs:
           root=Path(sys.argv[1]);dbroot=root/"domestic-db"
           now=datetime.datetime.now(datetime.timezone.utc)
           print("CHECK_UTC",now.isoformat())
-          for label,path in [("COLLECTOR",dbroot/"collector-status.json"),("CONTROLLER",dbroot/"controller-status.json"),("PLAN",dbroot/"controller-plan-v2.json"),("GUARDIAN",dbroot/"guardian-status.json"),("WATCHDOG",root/"progress/status.json"),("ACCESS_STOP",dbroot/"access-stop.json")]:
+          for label,path in [("COLLECTOR",dbroot/"collector-status.json"),("MAINTENANCE",dbroot/"maintenance-status.json"),("STARTS",dbroot/"collector-starts-v3.json"),("TECHNICAL_STOP",dbroot/"technical-stop-v3.json"),("OPERATOR_STOP",dbroot/"operator-stop.json"),("WATCHDOG",root/"progress/status.json"),("ACCESS_STOP",dbroot/"access-stop.json")]:
               if not path.exists():
                   print(label,"MISSING");continue
               data=json.loads(path.read_text())
@@ -47,7 +47,7 @@ jobs:
                       counts["last_page_saved"]=db.execute("SELECT max(observed_at) FROM catalog_pages").fetchone()[0]
                       counts["failed"]=db.execute("SELECT job_id,last_error FROM jobs WHERE status IN ('failed','blocked','partial') ORDER BY updated_at DESC LIMIT 20").fetchall()
                   print("SQL_"+name.upper(),json.dumps(counts,ensure_ascii=False))
-          for name in ("controller-events-v2.jsonl","collector-events.jsonl","guardian-events.jsonl"):
+          for name in ("collector-events.jsonl","maintenance-events.jsonl"):
               p=dbroot/name
               if p.exists():
                   print("EVENTS",name)
