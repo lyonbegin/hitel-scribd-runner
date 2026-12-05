@@ -1,0 +1,152 @@
+name: Kyobo Mac merge verified existing SQL data
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-domestic-db-merge-v1.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  source:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Read pinned verified artifact through GitHub permissions only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 47500537435 --repo lyonbegin/korea-prebook-miniapps --name kyobo-domestic-sql-v1 --dir source-sql
+          python - <<'PY'
+          import sqlite3,json
+          from pathlib import Path
+          root=Path("source-sql")
+          for p in (root/"kyobo.sqlite3",root/"scribd.sqlite3"):
+              assert p.is_file()
+              with sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True) as db:
+                  assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+                  assert not db.execute("PRAGMA foreign_key_check").fetchall()
+          with sqlite3.connect(root/"kyobo.sqlite3") as db:
+              counts={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("books","rankings","categories","catalog_pages")}
+              assert counts=={"books":3239,"rankings":3948,"categories":648,"catalog_pages":200},counts
+              print("PINNED_SOURCE_VERIFIED",json.dumps(counts))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinned-domestic-source-47500537435
+          path: |
+            source-sql/kyobo.sqlite3
+            source-sql/scribd.sqlite3
+          retention-days: 7
+          if-no-files-found: error
+  merge:
+    needs: source
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pinned-domestic-source-47500537435
+          path: ${{ runner.temp }}/kyobo-pinned-47500537435
+      - name: Merge offline preserving original source and current local pages
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac/domestic-db"
+          PY="$HOME/HITEL-Kyobo-mac/.venv/bin/python"
+          SOURCE="$RUNNER_TEMP/kyobo-pinned-47500537435"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          for LABEL in com.hitel.kyobo.catalog-collector-v1 com.hitel.kyobo.queue-controller-v2; do
+            if launchctl print "$DOMAIN/$LABEL" 2>/dev/null | grep -q 'state = running'; then echo ACTIVE_COLLECTOR_NO_MERGE; exit 1; fi
+          done
+          umask 077
+          "$PY" - "$ROOT" "$SOURCE" <<'PY'
+          import datetime,fcntl,json,sqlite3,sys,shutil
+          from pathlib import Path
+          root,source=map(Path,sys.argv[1:])
+          sys.path.insert(0,str(root))
+          import schema_v1 as schema
+          def counts(db,tables):return {t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}
+          def readonly(p):return sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=5)
+          def insert(db,table,row):
+              cols=list(row.keys())
+              db.execute("INSERT OR IGNORE INTO "+table+"("+",".join(cols)+") VALUES("+",".join("?" for _ in cols)+")",tuple(row))
+          def verify(db):
+              assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+              assert not db.execute("PRAGMA foreign_key_check").fetchall()
+          def backup(db,path):
+              with sqlite3.connect(path) as dest:db.backup(dest)
+          with (root/"collector.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              k,s=schema.init(root)
+              k.commit();s.commit()
+              src=readonly(source/"kyobo.sqlite3");ss=readonly(source/"scribd.sqlite3")
+              src.row_factory=sqlite3.Row;ss.row_factory=sqlite3.Row
+              tables=("books","rankings","categories","catalog_pages","category_edges")
+              base=counts(k,tables);old=counts(src,tables)
+              assert old["books"]==3239 and old["rankings"]==3948 and old["catalog_pages"]==200
+              assert ss.execute("SELECT count(*) FROM candidates").fetchone()[0]==0
+              assert k.execute("SELECT count(*) FROM jobs WHERE status='running'").fetchone()[0]==0
+              stamp=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+              arc=root/"backups"/("pre-merge-"+stamp);arc.mkdir(parents=True)
+              backup(k,arc/"kyobo.sqlite3");backup(s,arc/"scribd.sqlite3")
+              saved=root/"backups"/"source-47500537435";saved.mkdir(parents=True,exist_ok=True)
+              for name in ("kyobo.sqlite3","scribd.sqlite3"):
+                  if not (saved/name).exists():shutil.copy2(source/name,saved/name)
+              print("MERGE_BASELINE",json.dumps({"local":base,"source":old}),flush=True)
+              aliases={};existing_pages=0;imported_pages=0;source_rankings_imported=0
+              try:
+                  k.execute("BEGIN IMMEDIATE");s.execute("BEGIN IMMEDIATE")
+                  for row in src.execute("SELECT * FROM categories"):
+                      insert(k,"categories",row)
+                  for row in src.execute("SELECT * FROM category_edges"):insert(k,"category_edges",row)
+                  for row in src.execute("SELECT * FROM legacy_category_state"):insert(k,"legacy_category_state",row)
+                  for row in src.execute("SELECT * FROM books"):
+                      ident=row["identity_key"];insert(k,"books",row)
+                      match=k.execute("SELECT identity_key FROM books WHERE identity_key=?",(ident,)).fetchone()
+                      if not match and row["sale_product_id"]:
+                          match=k.execute("SELECT identity_key FROM books WHERE sale_product_id=?",(row["sale_product_id"],)).fetchone()
+                      if not match:raise ValueError("unresolved_book_identity")
+                      aliases[ident]=match[0]
+                  for row in src.execute("SELECT * FROM catalog_pages ORDER BY category_code,page"):
+                      key=(row["category_code"],row["page"],row["sort"])
+                      if k.execute("SELECT 1 FROM catalog_pages WHERE category_code=? AND page=? AND sort=?",key).fetchone():
+                          existing_pages+=1;continue
+                      insert(k,"catalog_pages",row);imported_pages+=1
+                      rr=src.execute("SELECT * FROM rankings WHERE category_code=? AND page=? AND sort=?",key).fetchall()
+                      assert len(rr)==row["row_count"]
+                      for r in rr:
+                          d=dict(r);d["identity_key"]=aliases[d["identity_key"]]
+                          cols=list(d);k.execute("INSERT INTO rankings("+",".join(cols)+") VALUES("+",".join("?" for _ in cols)+")",tuple(d[c] for c in cols))
+                          source_rankings_imported+=1
+                      jid="page:"+key[0]+":"+str(key[1])
+                      k.execute("INSERT INTO jobs(job_id,kind,category_code,page,status,updated_at) VALUES(?,'catalog_page',?,?,'completed',?) ON CONFLICT(job_id) DO UPDATE SET status='completed',last_error=NULL,updated_at=excluded.updated_at",(jid,key[0],key[1],schema.now()))
+                  for c, in k.execute("SELECT code FROM categories").fetchall():
+                      if not k.execute("SELECT 1 FROM jobs WHERE kind='inventory' AND category_code=?",(c,)).fetchone():
+                          k.execute("INSERT INTO jobs(job_id,kind,category_code,status) VALUES(?,'inventory',?,'pending')",("inventory:"+c,c))
+                      if not k.execute("SELECT 1 FROM catalog_pages WHERE category_code=? AND page=1",(c,)).fetchone():
+                          k.execute("INSERT OR IGNORE INTO jobs(job_id,kind,category_code,page,status) VALUES(?,'catalog_page',?,1,'pending')",("page:"+c+":1",c))
+                  for ident,title in k.execute("SELECT identity_key,title FROM books"):
+                      q,t=schema.title_key(title)
+                      s.execute("INSERT OR IGNORE INTO jobs(query_key,query,status) VALUES(?,?,'pending')",(q,t))
+                      s.execute("INSERT OR IGNORE INTO book_links VALUES(?,?,?)",(ident,q,title))
+                  verify(k);verify(s)
+                  result=counts(k,tables)
+                  assert result["books"]>=max(base["books"],old["books"])
+                  assert result["rankings"]==base["rankings"]+source_rankings_imported
+                  assert result["catalog_pages"]==base["catalog_pages"]+imported_pages
+                  assert s.execute("SELECT count(*) FROM book_links").fetchone()[0]>=result["books"]
+                  k.commit();s.commit()
+              except Exception:
+                  k.rollback();s.rollback();raise
+              summary={"local_before":base,"source":old,"local_after":result,"source_pages_imported":imported_pages,"overlap_pages_preserved_local":existing_pages,"source_rankings_imported":source_rankings_imported,"queue":dict(k.execute("SELECT status,count(*) FROM jobs GROUP BY status")),"scribd":counts(s,("jobs","book_links","candidates")),"integrity":"ok","provider_requests":0,"source_preserved":True,"backup":str(arc)}
+              k.close();s.close();src.close();ss.close()
+              p=root/"merge-summary.json";tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(summary,ensure_ascii=False));tmp.replace(p)
+              print("MAC_MERGE_VERIFIED",json.dumps(summary,ensure_ascii=False),flush=True)
+          PY
