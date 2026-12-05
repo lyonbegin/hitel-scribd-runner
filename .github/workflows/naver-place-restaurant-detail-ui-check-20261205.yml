@@ -1,0 +1,106 @@
+name: HITEL restaurant public detail UI diagnostic
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-restaurant-detail-ui-check-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Observe a single public restaurant title click and response shapes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          assert not (base/"database-v1"/"site-probe-stop.json").exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          url="https://pcmap.place.naver.com/restaurant/list?query=%EC%9D%8C%EC%8B%9D%EC%A0%90&x=126.8764179&y=37.847948&clientX=126.817026&clientY=37.570366&bounds=126.8613976%3B37.841687%3B126.8916529%3B37.854039&display=70&ts=1796471721226&additionalHeight=76&locale=ko&mapUrl=https%3A%2F%2Fmap.naver.com%2Fp%2Fsearch%2F%EC%9D%8C%EC%8B%9D%EC%A0%90#"
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          def keys(x):return [k for k in x if isinstance(k,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}",k)][:60] if isinstance(x,dict) else []
+          def shape(x):
+              return {"type":type(x).__name__,"keys":keys(x),"count":len(x) if isinstance(x,list) else None}
+          with sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              contexts=browser.contexts;assert len(contexts)==1
+              ctx=contexts[0];page=ctx.new_page();denied=[];responses=[];docs=[];errors=[]
+              allowed={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+              def guard():
+                  if denied or any(re.search(r"captcha|challenge",f.url,re.I) for p in ctx.pages for f in p.frames):raise SystemExit("ACCESS_RESTRICTION_STOP")
+                  for p in [page]+[p for p in ctx.pages if p.opener()==page]:
+                      for f in p.frames:
+                          if urlsplit(f.url).hostname not in allowed:continue
+                          try:t=f.locator("body").inner_text(timeout=500)
+                          except Exception:t=""
+                          if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):raise SystemExit("VISIBLE_RESTRICTION")
+              def mask_path(u):return re.sub(r"/[0-9]{4,}(?=/|$)","/{id}",u.path)
+              def on_response(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in allowed:return
+                  if r.status in (401,403,429):denied.append(r.status)
+                  if r.request.resource_type=="document":docs.append({"host":u.hostname,"path":mask_path(u),"status":r.status})
+              def finished(req):
+                  if denied or req.resource_type not in ("xhr","fetch"):return
+                  u=urlsplit(req.url)
+                  if u.hostname not in allowed:return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      body=r.json();ops=[]
+                      if u.path=="/graphql" and req.method=="POST":
+                          x=req.post_data_json
+                          for o in x if isinstance(x,list) else [x]:
+                              if isinstance(o,dict) and isinstance(o.get("operationName"),str):ops.append(o["operationName"])
+                      roots={}
+                      for x in body if isinstance(body,list) else [body]:
+                          if isinstance(x,dict) and isinstance(x.get("data"),dict):
+                              for k,v in x["data"].items():
+                                  if k not in keys(x["data"]):continue
+                                  info=shape(v)
+                                  if isinstance(v,dict):
+                                      info["sections"]={a:shape(v[a]) for a in keys(v) if isinstance(v[a],(dict,list))}
+                                      if k in ("placeDetail","business","restaurant") and re.fullmatch(r"[0-9]{4,20}",str(v.get("id"))):info["public_place_id"]=str(v["id"])
+                                  roots[k]=info
+                      responses.append({"host":u.hostname,"path":mask_path(u),"method":req.method,"operations":ops,"roots":roots,"status":r.status})
+                  except Exception as e:errors.append(type(e).__name__)
+              ctx.on("response",on_response);ctx.on("requestfinished",finished)
+              try:
+                  r=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+                  for _ in range(8):page.wait_for_timeout(500);guard()
+                  # Identify real visible title links from the rendered list, not hidden state.
+                  links=page.evaluate(r"""() => [...document.querySelectorAll('li a')].filter(a=>a.getClientRects().length&&a.innerText.trim().length>1).slice(0,35).map(a=>({text:a.innerText.trim().split('\n')[0].slice(0,100),cls:a.className,href:a.getAttribute('href')?.split('?')[0]?.split('#')[0]||'#',title:!!a.querySelector('.place_bluelink,.TYaxT,.YwYLL'),row:a.closest('li')?.className}))""")
+                  emit("VISIBLE_LINKS",links)
+                  target=page.locator("li a").filter(has=page.locator(".TYaxT,.YwYLL,.place_bluelink")).first
+                  if not target.count():
+                      target=page.locator("li a.place_bluelink").first
+                  if not target.count():
+                      emit("TITLE_NOT_CONFIRMED",True);raise SystemExit("NO_CONFIRMED_TITLE_LOCATOR")
+                  assert target.is_visible()
+                  title=target.inner_text(timeout=2000).splitlines()[0][:100]
+                  before=page.url;index=len(responses);di=len(docs);oldpages=set(ctx.pages)
+                  emit("TITLE_SELECTED",{"name":title})
+                  guard();target.click(timeout=7000)
+                  for _ in range(16):page.wait_for_timeout(500);guard()
+                  frames=[{"host":urlsplit(f.url).hostname,"path":mask_path(urlsplit(f.url))} for p in [page]+[p for p in ctx.pages if p not in oldpages] for f in p.frames if urlsplit(f.url).hostname in allowed]
+                  modal=page.evaluate(r"""() => [...document.querySelectorAll('[role=dialog],[aria-modal=true]')].filter(e=>e.getClientRects().length).map(e=>({role:e.getAttribute('role'),modal:e.getAttribute('aria-modal')}))""")
+                  report={"title":title,"url_changed":before!=page.url,"new_tabs":len(set(ctx.pages)-oldpages),"frames":frames,"visible_dialogs":modal,"documents":docs[di:],"detail_responses":responses[index:],"parse_errors":errors}
+                  (base/"place-survey-20261204"/"restaurant-single-detail-ui-check.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+                  emit("DETAIL_RESULT",report)
+              finally:
+                  for p in list(ctx.pages):
+                      if p==page or p.opener()==page:p.close()
+          PY
