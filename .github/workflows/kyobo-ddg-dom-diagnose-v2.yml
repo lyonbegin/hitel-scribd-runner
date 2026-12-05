@@ -1,0 +1,99 @@
+name: Kyobo DuckDuckGo failed query DOM evidence and real SQL pilot
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-ddg-dom-diagnose-v2.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Analyze captured HTML and inspect real failed query and real catalog query
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          cd "$ROOT/domestic-db"
+          umask 077
+          "$ROOT/.venv/bin/python" - <<'PY'
+          import datetime,fcntl,hashlib,json,re,time
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from html.parser import HTMLParser
+          from playwright.sync_api import sync_playwright
+          import ddg_search_v1 as worker
+          import scribd_result_ingest_v1 as ingest
+          root=Path.cwd()
+          class Titles(HTMLParser):
+              def __init__(self):super().__init__();self.rows=[];self.active=None
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if tag=="a" and a.get("data-testid")=="result-title-a":
+                      self.active={"url":a.get("href"),"title":""}
+              def handle_data(self,data):
+                  if self.active is not None:self.active["title"]+=data
+              def handle_endtag(self,tag):
+                  if tag=="a" and self.active is not None:
+                      self.rows.append(self.active);self.active=None
+          original=root/"ddg-dom-evidence/20261205T151328Z/rendered.html"
+          raw=original.read_text();parser=Titles();parser.feed(raw)
+          print("OFFLINE_HTML_PARSE",json.dumps({"bytes":len(raw.encode()),"rows":parser.rows},ensure_ascii=False),flush=True)
+          assert len(parser.rows)==8
+          with (root/"ddg-search.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              stop=root/"ddg-search-stop.json"
+              assert json.loads(stop.read_text())["reason"]=="THREE_CONSECUTIVE_SEARCH_ERRORS"
+              with ingest.connect(root/"scribd.sqlite3") as db:
+                  failed=db.execute("SELECT query_key,query FROM jobs WHERE status='partial' AND last_error='RESULT_STRUCTURE_NOT_VERIFIED' ORDER BY updated_at DESC LIMIT 1").fetchone()
+                  # Use an actual catalog title, prioritizing a short established literary title.
+                  real=db.execute("SELECT query_key,query FROM jobs WHERE status='pending' AND query IN ('어린왕자','어린 왕자','동물농장','데미안','1984','죄와 벌','수학의 정석','정밀측정공학') ORDER BY CASE WHEN query='어린왕자' THEN 0 WHEN query='어린 왕자' THEN 1 ELSE 2 END LIMIT 1").fetchone()
+                  if real is None:real=db.execute("SELECT query_key,query FROM jobs WHERE status='pending' AND length(query) BETWEEN 3 AND 12 ORDER BY rowid LIMIT 1").fetchone()
+              print("REAL_QUERIES",json.dumps([failed,real],ensure_ascii=False),flush=True)
+              raw_policy,delay=worker.refresh_policy(ingest.search_url("어린왕자"))
+              dest=root/"ddg-dom-evidence"/datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              dest.mkdir(parents=True,mode=0o700)
+              with sync_playwright() as pw:
+                  ctx=pw.chromium.launch_persistent_context(str(root/"ddg-search-profile"),channel="chrome",headless=False,locale="ko-KR",accept_downloads=False)
+                  try:
+                      page=ctx.pages[0] if ctx.pages else ctx.new_page();denied=[]
+                      def response(r):
+                          p=urlsplit(r.url)
+                          if (p.hostname=="duckduckgo.com" or (p.hostname or "").endswith(".duckduckgo.com")) and r.request.resource_type in ("document","xhr","fetch") and r.status in (401,403,429):denied.append(r.status)
+                      page.on("response",response)
+                      for index,job in enumerate((failed,real)):
+                          if not job:continue
+                          if index:time.sleep(delay)
+                          key,q=job;url=ingest.search_url(q)
+                          assert worker.policy(raw_policy,url)[0]
+                          denied.clear()
+                          res=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+                          for _ in range(40):
+                              if denied or page.locator('form[action*="anomaly"],iframe[src*="captcha"],[data-testid="challenge"]').count():break
+                              if re.search(r"captcha|access denied|verify you are human|client challenge|보안 확인",page.title(),re.I):break
+                              if page.locator('a[data-testid="result-title-a"]').count():break
+                              page.wait_for_timeout(500)
+                          html=page.content();f=dest/("query-"+str(index)+".html");f.write_text(html,encoding="utf-8")
+                          body=page.locator("body").inner_text(timeout=5000)
+                          restricted=bool(denied) or bool(page.locator('form[action*="anomaly"],iframe[src*="captcha"],[data-testid="challenge"]').count()) or bool(re.search(r"captcha|access denied|verify you are human|client challenge|보안 확인",page.title(),re.I))
+                          p=Titles();p.feed(html)
+                          buttons=page.locator("button").evaluate_all("""els=>els.filter(a=>a.getClientRects().length).map(a=>({text:(a.innerText||'').trim(),testid:a.getAttribute('data-testid'),aria:a.getAttribute('aria-label')})).filter(x=>x.text||x.testid||x.aria).slice(0,40)""")
+                          # For no-result pages log short diagnostic text, never search snippets from results.
+                          report={"query":q,"http":res.status if res else None,"title":page.title(),"bytes":len(html.encode()),"restricted":restricted,"denied":denied,"rows":p.rows[:12],"buttons":buttons,"body_if_no_rows":body[:2000] if not p.rows else None,"evidence":str(f)}
+                          print("REAL_DOM",json.dumps(report,ensure_ascii=False),flush=True)
+                          if restricted:
+                              ingest.atomic(stop,{"time":ingest.now(),"reason":"OBSERVED_ACCESS_RESTRICTION","denied":denied});break
+                          if res and res.status==200 and index==1 and p.rows and urlsplit(page.url).hostname=="duckduckgo.com" and parse_qs(urlsplit(page.url).query).get("q")==parse_qs(urlsplit(url).query).get("q"):
+                              rows=[{"rank":i,"title":r["title"],"url":r["url"]} for i,r in enumerate(p.rows,1) if r["url"]]
+                              payload={"provider":"duckduckgo","region":"kr-kr","complete":True,"query_key":key,"query":q,"search_url":url,"observed_at":ingest.now(),"source_reference":"observed_public_serp_dom:"+hashlib.sha256(html.encode()).hexdigest(),"results":rows[:100]}
+                              with ingest.connect(root/"scribd.sqlite3") as db:
+                                  result=ingest.ingest(db,payload)
+                                  print("REAL_SQL_PILOT",json.dumps({"result":result,"query":q,"rows":db.execute("SELECT result_rank,document_id,title,reader_url FROM candidates WHERE query_key=? ORDER BY result_rank",(key,)).fetchall()},ensure_ascii=False),flush=True)
+                  finally:ctx.close()
+              print("KYOBO_LIVE",(root/"collector-status.json").read_text(),flush=True)
+          PY
