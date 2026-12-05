@@ -628,7 +628,7 @@ jobs:
           PYTHON_SOURCE
           chmod 700 "$DIR/ops-v1.py"
           "$PY" -m py_compile "$DIR/ops-v1.py"
-          "$PY" "$DIR/ops-v1.py" --once
+          # The existing operations monitor owns ops.lock; validate by compile, then replace its exact service below.
           LABEL=com.hitel.naverplace.local-operations
           if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
               launchctl bootout "$DOMAIN/$LABEL" || true
