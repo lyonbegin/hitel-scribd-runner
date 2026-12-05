@@ -1,0 +1,45 @@
+name: Naver Land stop-event evidence diagnosis
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-stop-event-diagnosis-20261206.yml]
+permissions: {}
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Review only recorded event metadata near the stop
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$D" <<'PY'
+          import sys,json,datetime,re,sqlite3
+          from pathlib import Path
+          d=Path(sys.argv[1])
+          start='2026-12-05T12:42:45';end='2026-12-05T12:44:50'
+          c=sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row
+          print('SNAPSHOTS',json.dumps([dict(r) for r in c.execute("select task_id,started_at,finished_at,list_terminal,scope_verified,last_page,error from collection_snapshot where task_id like '1111013800:%' or task_id like '1111013900:%'")],ensure_ascii=False))
+          for p in sorted(d.rglob('*')):
+              if not p.is_file() or p.is_symlink() or p.suffix.lower() not in ('.log','.jsonl','.out','.err','.txt'):continue
+              if p.stat().st_size>200*1024*1024:continue
+              print('LOCAL_LOG',str(p.relative_to(d)),p.stat().st_size)
+              selected=[]
+              with p.open(errors='replace') as f:
+                  for l in f:
+                      if '2026-12-05T12:4' not in l:continue
+                      try:o=json.loads(l)
+                      except ValueError:continue
+                      if not isinstance(o,dict):continue
+                      t=str(o.get('time',''))
+                      if not start<=t[:19]<=end:continue
+                      evt=str(o.get('event',''))
+                      if not re.fullmatch(r'[A-Z_0-9]+',evt):continue
+                      if evt not in ('TASK_START','TASK_END','COMPLEX_TASK_END','COMPLEX_INVENTORY_COMMITTED','PAGE_WAIT_DIAGNOSTIC','WORKER_FINISHED','PUBLIC_OVERLAY_DISMISSED','COMPLEX_MARKER_FAILED','SQL_LIST_COMMITTED','WATCHDOG_STALE_EXIT'):continue
+                      allowed=('time','event','task','page','target','observed','rows','markers','visible_controls','status','error','reason','list_terminal','scope_verified','verified_markers','coverage','stop','more','detail_pending')
+                      selected.append({k:o[k] for k in allowed if k in o})
+              if selected:print('STOP_WINDOW_EVENTS',json.dumps(selected[-50:],ensure_ascii=False))
+          print('CHECK_TIME',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          PY
