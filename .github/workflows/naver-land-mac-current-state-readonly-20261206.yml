@@ -1,0 +1,116 @@
+name: Naver Land Mac current source and local state inspection (read-only)
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-current-state-readonly-20261206.yml]
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Inspect current Mac source and local state without modifying anything
+        shell: bash
+        env:
+          EXPECTED_GITHUB_SHA: ${{ github.sha }}
+          EXPECTED_COLLECTOR_V1: cd590ac00dbfc7f84cbc82dabf248ac97c6a3fc9
+          EXPECTED_COLLECTOR_V11: 52e6a13fbc5d4e6a02578724ee76d6998fa80587
+          EXPECTED_COLLECTOR_V12: 1d534e1ab7d2db89c7012e347452b7263052b4e9
+        run: |
+          # Intentionally do not use set -e: each check is isolated so one
+          # technical failure cannot suppress the remaining diagnostics.
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import os,sys,json,sqlite3,hashlib,datetime,platform,subprocess,re
+          from pathlib import Path
+          D=Path.home()/'HITEL-NaverLand'/'database-v1'
+          EXPECTED={
+            'collector-v1.py':os.environ.get('EXPECTED_COLLECTOR_V1'),
+            'collector-v1.1-candidate.py':os.environ.get('EXPECTED_COLLECTOR_V11'),
+            'collector-v1.2-diagnostic-candidate.py':os.environ.get('EXPECTED_COLLECTOR_V12'),
+          }
+          def emit(name,status='ok',**data):
+            print('MAC_READONLY_CHECK '+json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'check':name,'status':status,**data},ensure_ascii=False,default=str),flush=True)
+          def safe(name,fn):
+            try: emit(name,'ok',data=fn())
+            except Exception as e: emit(name,'error',error_type=type(e).__name__,error=str(e)[:500])
+          def git_blob_sha(b):
+            return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\\0'+b).hexdigest()
+          def read_json(p):
+            if not p.exists(): return {'exists':False}
+            try:
+              o=json.loads(p.read_text())
+              if isinstance(o,dict):
+                keep=('time','timestamp','status','phase','reason','task','task_id','updated_at','last_progress_at','last_event','pid','heartbeat','event')
+                return {'exists':True,'fields':{k:o.get(k) for k in keep if k in o}}
+              return {'exists':True,'type':type(o).__name__}
+            except Exception as e: return {'exists':True,'parse_error':type(e).__name__}
+          def source_check():
+            out={}
+            for name,expected in EXPECTED.items():
+              p=D/name
+              if not p.exists():
+                out[name]={'exists':False,'expected_git_blob':expected}
+                continue
+              b=p.read_bytes()
+              actual=git_blob_sha(b)
+              st=p.stat()
+              out[name]={'exists':True,'bytes':len(b),'lines':b.count(b'\\n')+1,'git_blob_sha':actual,'expected_git_blob':expected,'matches_branch_source':actual==expected,'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat()}
+            return out
+          def local_status():
+            names=['naverland-research-v1.sqlite3','research-profile-20261206.sqlite3','collector-stop.json','collector-heartbeat.json','sqlite-progress-watchdog.json','sqlite-progress-watchdog-events.jsonl','collector.stdout.log','collector.stderr.log']
+            out={}
+            for name in names:
+              p=D/name
+              if p.exists():
+                st=p.stat()
+                out[name]={'exists':True,'size':st.st_size,'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat()}
+              else: out[name]={'exists':False}
+            out['stop']=read_json(D/'collector-stop.json')
+            out['heartbeat']=read_json(D/'collector-heartbeat.json')
+            out['watchdog']=read_json(D/'sqlite-progress-watchdog.json')
+            return out
+          def db_status():
+            p=D/'naverland-research-v1.sqlite3'
+            if not p.exists(): return {'exists':False}
+            uri=p.as_uri()+'?mode=ro'
+            c=sqlite3.connect(uri,uri=True,timeout=3)
+            c.execute('PRAGMA query_only=ON')
+            c.execute('PRAGMA busy_timeout=3000')
+            tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            wanted=['article','listing_observation','detail_observation','detail_section','capture_payload','response','source_file','capture_task','detail_task','capture_attempt','complex_inventory','complex_collection']
+            counts={t:c.execute('SELECT COUNT(*) FROM "'+t+'"').fetchone()[0] for t in wanted if t in tables}
+            tasks=dict(c.execute('SELECT status,COUNT(*) FROM capture_task GROUP BY status')) if 'capture_task' in tables else {}
+            details=dict(c.execute('SELECT status,COUNT(*) FROM detail_task GROUP BY status')) if 'detail_task' in tables else {}
+            failures=[]
+            if 'capture_task' in tables:
+              failures=[dict(zip(['task_id','region_code','category','status','last_error','attempt_count'],r)) for r in c.execute("SELECT task_id,region_code,category,status,last_error,attempt_count FROM capture_task WHERE status IN ('FAILED','PARTIAL','BLOCKED') ORDER BY status,region_code,category LIMIT 40")]
+            integrity=c.execute('PRAGMA quick_check').fetchone()[0]
+            c.close()
+            return {'exists':True,'tables':len(tables),'counts':counts,'task_status':tasks,'detail_status':details,'recent_incomplete_tasks':failures,'quick_check':integrity}
+          def process_status():
+            p=subprocess.run(['/bin/ps','-axo','pid=,etime=,stat=,comm='],capture_output=True,text=True,timeout=5)
+            rows=[x.strip() for x in p.stdout.splitlines() if re.search(r'python|collector|naverland',x,re.I)]
+            return {'returncode':p.returncode,'matching_processes':rows[:40]}
+          def launchd_status():
+            p=subprocess.run(['/bin/launchctl','list'],capture_output=True,text=True,timeout=5)
+            rows=[x.strip() for x in p.stdout.splitlines() if 'naverland' in x.lower() or 'sqlite-progress' in x.lower()]
+            return {'returncode':p.returncode,'matching_services':rows[:60]}
+          def log_status():
+            out={}
+            for name in ('collector.stdout.log','collector.stderr.log'):
+              p=D/name
+              if not p.exists(): out[name]={'exists':False}; continue
+              lines=p.read_text(errors='replace').splitlines()
+              hits=[x[-500:] for x in lines[-300:] if re.search(r'ERROR|EXCEPTION|FAILED|STOP|Traceback|Timeout|BLOCKED|WATCHDOG',x,re.I)]
+              out[name]={'line_count':len(lines),'recent_diagnostic_lines':hits[-30:]}
+            return out
+          safe('runner_identity',lambda:{'runner_name':os.environ.get('RUNNER_NAME'),'machine':platform.node(),'platform':platform.platform(),'workflow_commit':os.environ.get('EXPECTED_GITHUB_SHA'),'workdir':str(D),'workdir_exists':D.exists()})
+          safe('current_source_hashes',source_check)
+          safe('local_file_state',local_status)
+          safe('sqlite_readonly_status',db_status)
+          safe('collector_processes',process_status)
+          safe('launchd_services',launchd_status)
+          safe('recent_log_errors',log_status)
+          emit('inspection_complete','ok',source_modified=False,db_modified=False,stop_record_modified=False,collector_started=False)
+          PY
