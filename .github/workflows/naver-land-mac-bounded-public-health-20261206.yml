@@ -1,0 +1,64 @@
+name: Naver Land single guest navigation health diagnostic
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-bounded-public-health-20261206.yml]
+permissions: {}
+jobs:
+  health:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Single public navigation metadata diagnostic without collecting records
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$D" <<'PY'
+          import sys,datetime,json,hashlib,re
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from collections import Counter
+          from playwright.sync_api import sync_playwright
+          d=Path(sys.argv[1]);stop=d/'collector-stop.json';before=stop.read_bytes()
+          host='new.land.naver.com';expected='1111013800'
+          statuses=Counter();list_events=Counter();restricted=[]
+          out={'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'probe':'single ordinary guest page navigation; no response bodies read or stored','region':expected}
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+              ctx=b.new_context()
+              try:
+                  assert not ctx.cookies()
+                  page=ctx.new_page()
+                  def route(r):
+                      u=urlsplit(r.request.url)
+                      if restricted or (r.request.is_navigation_request() and u.hostname!=host):
+                          r.abort()
+                      else:r.continue_()
+                  def response(r):
+                      u=urlsplit(r.url)
+                      if u.hostname!=host:return
+                      statuses[str(r.status)]+=1
+                      if r.status in (401,403,429):restricted.append(r.status)
+                      if r.request.resource_type in ('xhr','fetch') and u.path.startswith('/api/articles'):
+                          q=parse_qs(u.query)
+                          key=('target' if q.get('cortarNo')==[expected] else 'other' if q.get('cortarNo') else 'missing')+':'+('page1' if q.get('page')==['1'] else 'other_page')+':'+str(r.status)
+                          list_events[key]+=1
+                  ctx.route('**/*',route)
+                  ctx.on('response',response)
+                  try:
+                      nav=page.goto('https://new.land.naver.com/offices?ms=37.570741,126.986256,17',wait_until='domcontentloaded',timeout=20000)
+                      out['navigation_status']=nav.status if nav else None
+                      for _ in range(10):
+                          if restricted:break
+                          if urlsplit(page.url).hostname!=host:break
+                          if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',page.locator('body').inner_text(timeout=2000),re.I):
+                              out['challenge_visible']=True;break
+                          page.wait_for_timeout(1000)
+                      out['same_host']=urlsplit(page.url).hostname==host
+                  except Exception as e:out['error_type']=type(e).__name__
+              finally:ctx.close()
+          out.update(http_status_counts=dict(statuses),list_request_metadata_counts=dict(list_events),restricted_statuses=restricted,stop_preserved=stop.read_bytes()==before,stored_records=0)
+          print('BOUNDED_PUBLIC_HEALTH',json.dumps(out,ensure_ascii=False))
+          PY
