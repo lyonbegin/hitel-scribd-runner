@@ -1,0 +1,28 @@
+name: Naver Land existing Web2API bridge health check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-web2api-bridge-check-20261206.yml]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read existing user-owned bridge health and existing task status only
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import urllib.request,json
+          base='https://ai-unni-participant.fly.dev'
+          for path in ('/health','/integrations/v1/public/isolated/tasks/artemis-web2-20261129/status'):
+              try:
+                  with urllib.request.urlopen(base+path,timeout=15) as r:
+                      o=json.load(r)
+                      safe={k:v for k,v in o.items() if k in ('status','ok','chrome','cdp','driver','composer_ready','task_id','enabled','counts','worker_heartbeat_recent','worker','ready')}
+                      print('BRIDGE_CHECK',path,r.status,json.dumps(safe,ensure_ascii=False))
+              except Exception as e:
+                  print('BRIDGE_CHECK_ERROR',path,type(e).__name__,getattr(e,'code',None))
+          PY
