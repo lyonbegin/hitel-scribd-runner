@@ -1,0 +1,82 @@
+name: HITEL restaurant public pagination diagnostic
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-restaurant-pagination-check-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Inspect pagination controls and observe one normal page transition
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          assert not (base/"database-v1"/"site-probe-stop.json").exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          url="https://pcmap.place.naver.com/restaurant/list?query=%EC%9D%8C%EC%8B%9D%EC%A0%90&x=126.8764179&y=37.847948&clientX=126.817026&clientY=37.570366&bounds=126.8613976%3B37.841687%3B126.8916529%3B37.854039&display=70&ts=1796471721226&additionalHeight=76&locale=ko&mapUrl=https%3A%2F%2Fmap.naver.com%2Fp%2Fsearch%2F%EC%9D%8C%EC%8B%9D%EC%A0%90#"
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          with sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              contexts=browser.contexts;assert len(contexts)==1
+              page=contexts[0].new_page();denied=[];responses=[]
+              def guard():
+                  if denied or any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):raise SystemExit("ACCESS_RESTRICTION_STOP")
+                  try:t=page.locator("body").inner_text(timeout=1500)
+                  except Exception:t=""
+                  if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):raise SystemExit("VISIBLE_RESTRICTION")
+              def on_response(r):
+                  if urlsplit(r.url).hostname in ("pcmap.place.naver.com","pcmap-api.place.naver.com","map.naver.com") and r.status in (401,403,429):denied.append(r.status)
+              def finished(req):
+                  if denied or req.resource_type not in ("xhr","fetch"):return
+                  u=urlsplit(req.url)
+                  if u.hostname not in ("pcmap.place.naver.com","pcmap-api.place.naver.com"):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      body=r.json();ops=[]
+                      if u.path=="/graphql" and req.method=="POST":
+                          x=req.post_data_json
+                          ops=[o.get("operationName") for o in (x if isinstance(x,list) else [x]) if isinstance(o,dict) and isinstance(o.get("operationName"),str)]
+                      roots=[]
+                      for x in body if isinstance(body,list) else [body]:
+                          if isinstance(x,dict) and isinstance(x.get("data"),dict):roots.extend(x["data"].keys())
+                      responses.append({"path":u.path,"operations":ops,"roots":roots,"status":r.status})
+                  except Exception:pass
+              def controls():
+                  return page.evaluate(r"""() => [...document.querySelectorAll('button,a[role=button]')].filter(e=>e.getClientRects().length).map(e=>({text:e.innerText.trim(),tag:e.tagName,href:e.getAttribute('href'),current:e.getAttribute('aria-current'),pressed:e.getAttribute('aria-pressed'),disabled:e.getAttribute('aria-disabled'),className:e.className})).filter(e=>/^[1-9][0-9]?$/.test(e.text)||/^(이전페이지|다음페이지)$/.test(e.text))""")
+              page.on("response",on_response);page.on("requestfinished",finished)
+              try:
+                  r=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+                  for _ in range(12):
+                      page.wait_for_timeout(500);guard()
+                  before=controls();emit("PAGE1",{"status":r.status if r else None,"controls":before,"query_keys":sorted(parse_qs(urlsplit(page.url).query))})
+                  candidates=[x for x in page.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
+                  if len(candidates)!=1:
+                      emit("PAGE2_UNAVAILABLE",len(candidates));return_value=False
+                  else:
+                      guard();prior=page.url;initial_count=len(responses)
+                      try:
+                          candidates[0].click(timeout=8000)
+                          for _ in range(12):page.wait_for_timeout(500);guard()
+                          emit("PAGE2",{"url_changed":prior!=page.url,"query_keys":sorted(parse_qs(urlsplit(page.url).query)),"controls":controls(),"responses":responses[initial_count:]})
+                      except Exception as e:
+                          guard();emit("CLICK_FAILURE",{"type":type(e).__name__,"message":str(e).splitlines()[0]})
+                  emit("INITIAL_RESPONSES",responses)
+              finally:page.close()
+          PY
