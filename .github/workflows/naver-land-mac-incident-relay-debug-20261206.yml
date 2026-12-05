@@ -1,0 +1,31 @@
+name: Naver Land incident relay process diagnostics
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-incident-relay-debug-20261206.yml]
+permissions: {}
+jobs:
+  debug:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read local relay process diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          LABEL=com.hitel.naverland.incident-relay
+          launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          tail -n 15 "$DIR/incident-relay.stdout.log" || true
+          tail -n 15 "$DIR/incident-relay.stderr.log" || true
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import sys,json,select
+          from pathlib import Path
+          root=Path(sys.argv[1]);print('KQUEUE',hasattr(select,'kqueue'))
+          for folder in ('incident-outbox','incident-delivery'):
+              p=root/folder;print('FOLDER',folder,p.exists(),len(list(p.glob('*.json'))))
+              for f in p.glob('*.json'):
+                  o=json.loads(f.read_text())
+                  print('RELAY_FILE',f.name,json.dumps({k:o.get(k) for k in ('incident_id','status','job_id','error','verified_live','delivery_status')}))
+          PY
