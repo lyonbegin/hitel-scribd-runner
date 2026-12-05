@@ -1,0 +1,78 @@
+name: Naver Land Mac local SQL profiling and watchdog status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-local-profile-20261206.yml]
+permissions: {}
+jobs:
+  profile:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Read existing local data and build separate aggregate research profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import json,sys,sqlite3,datetime,urllib.request,hashlib,os
+          from pathlib import Path
+          from collections import Counter
+          d=Path(sys.argv[1]);now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+          os.umask(0o077)
+          def read(p):
+              return json.loads(p.read_text()) if p.exists() else None
+          stop=d/'collector-stop.json'
+          before=stop.read_bytes() if stop.exists() else None
+          c=sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True)
+          c.execute('BEGIN')
+          tables={r[0] for r in c.execute("select name from sqlite_master where type='table' and name not like 'sqlite_%'")}
+          counts={t:c.execute('SELECT count(*) FROM "'+t.replace('"','""')+'"').fetchone()[0] for t in sorted(tables)}
+          assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+          tasks=dict(c.execute('select status,count(*) from capture_task group by status'))
+          coverage=[]
+          for table,col in [('listing_observation','raw_row_json'),('detail_section','section_json'),('capture_payload','payload_json')]:
+              if table not in tables:continue
+              section='section_name' if table=='detail_section' else None
+              freq=Counter(); totals=Counter();invalid=0
+              for row in c.execute('select '+(section+',' if section else '')+col+' from '+table):
+                  group=str(row[0]) if section else 'all'
+                  try:obj=json.loads(row[-1])
+                  except (TypeError,ValueError):invalid+=1;continue
+                  totals[group]+=1
+                  if isinstance(obj,dict):
+                      for key,v in obj.items():
+                          if v is not None and v!='' and v!=[] and v!={}:freq[(group,str(key),type(v).__name__)]+=1
+              for (group,key,typ),n in sorted(freq.items()):
+                  coverage.append((table,group,key,typ,n,totals[group]))
+              print('PROFILE_SOURCE',table,'valid',sum(totals.values()),'invalid',invalid,'field_types',len(freq))
+          c.rollback();c.close()
+          target=d/'research-profile-20261206.sqlite3'
+          tmp=d/'research-profile-20261206.sqlite3.tmp'
+          assert not target.exists() and not tmp.exists(), 'REFUSE_OVERWRITE'
+          with sqlite3.connect(tmp) as a:
+              a.executescript('CREATE TABLE profile_metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL); CREATE TABLE source_table_counts(table_name TEXT PRIMARY KEY,row_count INTEGER NOT NULL); CREATE TABLE field_coverage(source_table TEXT,section TEXT,field_name TEXT,value_type TEXT,nonempty_count INTEGER,total_records INTEGER,PRIMARY KEY(source_table,section,field_name,value_type)); CREATE TABLE task_status(status TEXT PRIMARY KEY,row_count INTEGER NOT NULL);')
+              a.executemany('INSERT INTO source_table_counts VALUES (?,?)',counts.items())
+              a.executemany('INSERT INTO field_coverage VALUES (?,?,?,?,?,?)',coverage)
+              a.executemany('INSERT INTO task_status VALUES (?,?)',tasks.items())
+              a.executemany('INSERT INTO profile_metadata VALUES (?,?)',[('created_at',now),('source','naverland-research-v1.sqlite3'),('scope','existing_local_records_only')])
+              assert a.execute('pragma quick_check').fetchone()[0]=='ok'
+          os.rename(tmp,target)
+          states=[]
+          for p in sorted((d/'incident-delivery').glob('*.json')):
+              if p.name.endswith('.response.json'):continue
+              o=read(p);v={k:o.get(k) for k in ('job_id','incident_id','status','remote_status','verified_live','time')}
+              if o.get('job_id'):
+                  try:
+                      with urllib.request.urlopen('https://ai-unni-participant.fly.dev/integrations/v1/public/jobs/'+o['job_id'],timeout=8) as f: remote=json.load(f)
+                      v['remote']={k:remote.get(k) for k in ('status','result_ready','verified_live','chatgpt_send_confirmed','assistant_reply_observed','error')}
+                  except Exception as e:v['remote_error']=type(e).__name__
+              states.append(v)
+          assert before==(stop.read_bytes() if stop.exists() else None)
+          print('LOCAL_PROFILE_CREATED',json.dumps({'time':now,'path':str(target),'source_tables':len(counts),'field_profiles':len(coverage),'articles':counts.get('article'),'list_rows':counts.get('listing_observation'),'details':counts.get('detail_observation'),'tasks':tasks,'integrity':'ok','stop_preserved':True,'sha256':hashlib.sha256(target.read_bytes()).hexdigest(),'worker':read(d/'collector-heartbeat.json'),'watchdog':read(d/'sqlite-progress-watchdog.json'),'incidents':states},ensure_ascii=False))
+          PY
+          for LABEL in com.hitel.naverland.incident-relay com.hitel.naverland.incident-outbox com.hitel.naverland.sqlite-progress-watchdog; do
+            echo "$LABEL"
+            launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          done
