@@ -88,6 +88,24 @@ jobs:
             integrity=c.execute('PRAGMA quick_check').fetchone()[0]
             c.close()
             return {'exists':True,'tables':len(tables),'counts':counts,'task_status':tasks,'detail_status':details,'recent_incomplete_tasks':failures,'quick_check':integrity}
+          def local_python_inventory():
+            out=[]
+            for p in sorted(D.glob('*.py')):
+              try:
+                b=p.read_bytes();st=p.stat()
+                out.append({'name':p.name,'bytes':len(b),'lines':b.count(b'\\n')+1,'sha256':hashlib.sha256(b).hexdigest(),'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat(),'readable':True})
+              except Exception as e:out.append({'name':p.name,'readable':False,'error_type':type(e).__name__,'error':repr(e)[:300]})
+            p=D/'sqlite-progress-watchdog.py'
+            detail={'exists':p.exists(),'is_file':p.is_file()}
+            if p.exists():
+              try:
+                st=p.stat();detail.update({'size':st.st_size,'mode':oct(st.st_mode),'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat()})
+                raw=p.read_bytes()
+                lines=raw.decode('utf-8','replace').splitlines()
+                detail['relevant_lines']=[{'line':i+1,'text':x.strip()[:300]} for i,x in enumerate(lines) if re.search(r'launchctl|os\\.(_exit|kill)|subprocess|Popen|restart|STOP|heartbeat|stale|terminate|kill\\(',x,re.I)][:100]
+              except Exception as e:detail.update({'read_error_type':type(e).__name__,'read_error':repr(e)[:500]})
+            out.append({'watchdog_detail':detail})
+            return out
           def process_status():
             p=subprocess.run(['/bin/ps','-axo','pid=,etime=,stat=,comm='],capture_output=True,text=True,timeout=5)
             rows=[x.strip() for x in p.stdout.splitlines() if re.search(r'python|collector|naverland',x,re.I)]
@@ -107,6 +125,7 @@ jobs:
             return out
           safe('runner_identity',lambda:{'runner_name':os.environ.get('RUNNER_NAME'),'machine':platform.node(),'platform':platform.platform(),'workflow_commit':os.environ.get('EXPECTED_GITHUB_SHA'),'workdir':str(D),'workdir_exists':D.exists()})
           safe('current_source_hashes',source_check)
+          safe('local_python_source_inventory',local_python_inventory)
           safe('local_file_state',local_status)
           safe('sqlite_readonly_status',db_status)
           safe('collector_processes',process_status)
