@@ -1,0 +1,25 @@
+name: Naver Land Mac watchdog event relay capability
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-watchdog-event-capability-20261206.yml]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check existing local event relay capability without site requests or credentials disclosure
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v gh >/dev/null 2>&1; then
+            echo GH_AVAILABLE=true
+            if env -u GH_TOKEN -u GITHUB_TOKEN gh auth status --hostname github.com >/dev/null 2>&1; then
+              echo GH_EXISTING_AUTH=true
+              env -u GH_TOKEN -u GITHUB_TOKEN gh repo view lyonbegin/hitel-scribd-runner --json nameWithOwner,viewerPermission,visibility || true
+            else echo GH_EXISTING_AUTH=false; fi
+          else echo GH_AVAILABLE=false; fi
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          if test -f "$DIR/collector-stop.json"; then cat "$DIR/collector-stop.json"; echo; fi
