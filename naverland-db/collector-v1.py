@@ -328,8 +328,8 @@ def run_complex_task(c,b,t,smoke=False):
         emit('COMPLEX_INVENTORY_COMMITTED',task=task,markers=len(markers),visible_controls=len(dom),coverage='viewport_only')
         if not markers:raise Incomplete('NO_COMPLEX_MARKERS_IN_VIEWPORT')
         visited=set()
-        for domid in dom:
-            if smoke and verified>=1:break
+        for idx,domid in enumerate(dom):
+            if smoke and (verified>=1 or idx>=3):break
             g.check();no=None;seq=0;offset=0
             try:
                 no,m,rows=g.select_complex(domid,set(markers))
