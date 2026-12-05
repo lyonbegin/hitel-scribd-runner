@@ -103,7 +103,8 @@ jobs:
                               observed.append({"event":"AJAX_BODY","status":200,"timestamp":now(),"capture_meta":{"operation":name,"root":root,"observed_list_path":path,"query":v.get("query") if isinstance(v.get("query"),str) else None,"start":v.get("start") if type(v.get("start")) is int else None,"display":v.get("display") if type(v.get("display")) is int else None,"projection":True},"body":{"data":{root:{"businesses":{"items":rows,"total":total}}}}})
                   except Exception:pass
               page.context.on("response",on_response);page.context.on("requestfinished",done)
-              r=page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=35000)
+              r=None  # reuse the verified restaurant search tab; no new navigation
+              page.bring_to_front()
               frame=None
               for _ in range(20):
                   page.wait_for_timeout(500);check(page)
@@ -118,7 +119,19 @@ jobs:
               # At most one additional UI action, on the actual observed page control.
               candidates=[x for x in frame.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
               if len(candidates)==1:
-                  check(page,frame);candidates[0].click(timeout=6000);emit("PAGE2_CLICK",True)
+                  check(page,frame)
+                  target=candidates[0]
+                  try:
+                      target.scroll_into_view_if_needed(timeout=5000)
+                      diag=target.evaluate("""e=>{const r=e.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,h=document.elementFromPoint(x,y);return {rect:{x:r.x,y:r.y,w:r.width,h:r.height},viewport:{w:innerWidth,h:innerHeight},hit:h?{tag:h.tagName,role:h.getAttribute('role'),target:e===h||e.contains(h)}:null}}""")
+                      emit("BUTTON_DIAGNOSTIC",diag)
+                      target.click(trial=True,timeout=6000)
+                      check(page,frame)
+                      target.click(timeout=8000);emit("PAGE2_CLICK",True)
+                  except Exception as e:
+                      emit("PAGE2_UI_FAILURE",{"type":type(e).__name__,"reason":str(e).splitlines()[0][:160]})
+                      (base/"place-survey-20261204"/"restaurant-page2-diagnostic.json").write_text(json.dumps({"time":now(),"status":"normal_click_failed","type":type(e).__name__},ensure_ascii=False),encoding="utf-8")
+                      raise
                   for _ in range(20):
                       page.wait_for_timeout(500);check(page,page.frame(name="searchIframe"))
                       if observed:break
