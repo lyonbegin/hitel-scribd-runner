@@ -1,0 +1,131 @@
+name: HITEL Naver Place page-one JSON roundtrip diagnostic
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-pagination-roundtrip-diagnostic-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Test page-two then page-one public list response
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          from urllib.parse import quote,urlsplit
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          stop=base/"database-v1"/"site-probe-stop.json"
+          assert not stop.exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          hosts={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          scope="서울 강서구 등촌동"
+          category="N주문"
+          query=scope+" "+category
+          events=[];denied=[];phase="initial"
+          def emit(name,**values):print(name+" "+json.dumps(values,ensure_ascii=False),flush=True)
+          def item_summary(v):
+              group=v.get("businesses") if isinstance(v,dict) else None
+              group=group if isinstance(group,dict) else v if isinstance(v,dict) else {}
+              rows=group.get("items") if isinstance(group.get("items"),list) else group.get("restaurants") if isinstance(group.get("restaurants"),list) else v if isinstance(v,list) else []
+              ids=[str(x.get("id") or x.get("placeId")) for x in rows if isinstance(x,dict) and re.fullmatch(r"[0-9]{4,20}",str(x.get("id") or x.get("placeId") or ""))]
+              return {"rows":len(rows),"valid_ids":len(ids),"reported_total":group.get("total") if type(group.get("total")) is int else None}
+          with sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in browser.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              def guard():
+                  if denied:raise SystemExit("ACCESS_RESTRICTION_HTTP_"+str(denied[0]))
+                  for f in page.frames:
+                      u=urlsplit(f.url)
+                      if u.hostname not in hosts:continue
+                      if re.search(r"captcha|challenge",f.url,re.I):raise SystemExit("ACCESS_RESTRICTION_CHALLENGE")
+                      try:t=f.locator("body").inner_text(timeout=400)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):raise SystemExit("ACCESS_RESTRICTION_VISIBLE")
+              def on_response(r):
+                  if urlsplit(r.url).hostname in hosts and r.status in (401,403,429):denied.append(r.status)
+              def on_finished(req):
+                  u=urlsplit(req.url)
+                  if denied or u.hostname not in hosts or u.path!="/graphql" or req.resource_type not in ("xhr","fetch"):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      raw=r.json()
+                      try:post=req.post_data_json
+                      except Exception:post=None
+                      ops=post if isinstance(post,list) else [post]
+                      batches=raw if isinstance(raw,list) else [raw]
+                      for i,batch in enumerate(batches):
+                          if not isinstance(batch,dict) or not isinstance(batch.get("data"),dict):continue
+                          op=ops[i] if i<len(ops) and isinstance(ops[i],dict) else {}
+                          variables=op.get("variables") if isinstance(op.get("variables"),dict) else {}
+                          inp=variables.get("input") if isinstance(variables.get("input"),dict) else {}
+                          roots={}
+                          for root,value in batch["data"].items():
+                              if root in ("restaurants","placeList","openingRestaurants") and value is not None:
+                                  roots[root]=item_summary(value)
+                              elif root in ("reverseGeocodingAddr","visitorReviewStats","placeDetail","bizItems","bookingItems","restaurantSchedules"):
+                                  roots[root]={"type":type(value).__name__}
+                          if roots:
+                              events.append({"phase":phase,"host":u.hostname,"operation":op.get("operationName"),"query":inp.get("query"),"start":inp.get("start"),"display":inp.get("display"),"roots":roots})
+                  except Exception as e:
+                      events.append({"phase":phase,"parse_error":type(e).__name__})
+              page.context.on("response",on_response)
+              page.context.on("requestfinished",on_finished)
+              guard()
+              page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=25000)
+              frame=None
+              for _ in range(20):
+                  page.wait_for_timeout(400);guard()
+                  f=page.frame(name="searchIframe")
+                  if f and urlsplit(f.url).hostname=="pcmap.place.naver.com" and urlsplit(f.url).path=="/restaurant/list":
+                      try:
+                          if len(f.locator("body").inner_text(timeout=500))>100:frame=f;break
+                      except Exception:pass
+              if not frame:raise SystemExit("RESTAURANT_LIST_FRAME_NOT_FOUND")
+              def selected_page():
+                  try:return frame.locator("a.mBN2s.qxokY").first.inner_text(timeout=700).strip()
+                  except Exception:return None
+              def visible_rows():
+                  try:return frame.locator("li").count()
+                  except Exception:return 0
+              emit("PAGE1_INITIAL",query=query,path=urlsplit(frame.url).path,selected=selected_page(),visible_li=visible_rows(),graphql_events=len(events))
+              phase="page2"
+              page2=[x for x in frame.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
+              if len(page2)!=1:
+                  emit("PAGE2_CONTROL_NOT_UNIQUE",count=len(page2))
+                  emit("ROUNDTRIP_RESULT",page1_json_confirmed=False,events=events)
+                  raise SystemExit(0)
+              page2[0].click(timeout=8000)
+              for _ in range(20):
+                  page.wait_for_timeout(400);guard()
+                  if selected_page()=="2" and any(e.get("phase")=="page2" for e in events):break
+              emit("PAGE2_AFTER_CLICK",selected=selected_page(),visible_li=visible_rows(),events=[e for e in events if e.get("phase")=="page2"])
+              phase="page1_return"
+              page1=[x for x in frame.get_by_role("button",name="1",exact=True).all() if x.is_visible()]
+              if len(page1)!=1:
+                  emit("PAGE1_CONTROL_NOT_UNIQUE",count=len(page1))
+                  emit("ROUNDTRIP_RESULT",page1_json_confirmed=False,events=events)
+                  raise SystemExit(0)
+              page1[0].click(timeout=8000)
+              for _ in range(20):
+                  page.wait_for_timeout(400);guard()
+                  if selected_page()=="1" and any(e.get("phase")=="page1_return" for e in events):break
+              candidates=[e for e in events if e.get("phase")=="page1_return" and e.get("operation")=="getRestaurantsPcmap" and e.get("query")==query and e.get("start")==1 and any(k in e.get("roots",{}) for k in ("restaurants","placeList","openingRestaurants"))]
+              emit("PAGE1_AFTER_RETURN",selected=selected_page(),visible_li=visible_rows(),events=[e for e in events if e.get("phase")=="page1_return"])
+              emit("ROUNDTRIP_RESULT",page1_json_confirmed=bool(candidates),page1_candidates=candidates,all_events=events,db_modified=False)
+          PY
