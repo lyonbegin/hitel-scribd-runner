@@ -1,0 +1,86 @@
+name: HITEL Naver Place direct restaurant document check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-restaurant-frame-direct-check-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Compare existing iframe and ordinary standalone document
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess,datetime
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          assert not (base/"database-v1"/"site-probe-stop.json").exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          def visible(f):
+              return f.evaluate("""() => {
+                const shown=e=>!!(e.getClientRects().length&&getComputedStyle(e).visibility==='visible');
+                const rows=[...document.querySelectorAll('li')].filter(e=>shown(e)&&e.querySelector('a')&&e.innerText.trim().length>15);
+                const buttons=[...document.querySelectorAll('button,a[role=button]')].filter(shown).map(e=>e.innerText.trim()).filter(t=>/^[1-9][0-9]?$/.test(t)||/^(이전페이지|다음페이지)$/.test(t));
+                return {candidate_rows:rows.length, pagination:[...new Set(buttons)], sample:rows.slice(0,2).map(e=>e.innerText.trim().split('\n').slice(0,2).join(' ').slice(0,120)),document_scripts_json:document.querySelectorAll('script[type="application/json"]').length};
+              }""")
+          def guard(p,denied):
+              if denied or any(re.search(r"captcha|challenge",f.url,re.I) for f in p.frames):raise SystemExit("ACCESS_RESTRICTION_STOP")
+              t=p.locator("body").inner_text(timeout=2500)
+              if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):raise SystemExit("VISIBLE_RESTRICTION")
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              main=pages[0];frame=main.frame(name="searchIframe");assert frame
+              url=frame.url;u=urlsplit(url);q=parse_qs(u.query)
+              assert u.hostname=="pcmap.place.naver.com" and u.path=="/restaurant/list" and q.get("query")==["서울 강서구 등촌동 음식점"],"EXPECTED_EXISTING_RESTAURANT_FRAME"
+              assert not re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",frame.locator("body").inner_text(timeout=2500))
+              before=visible(frame);emit("IFRAME",{"host":u.hostname,"path":u.path,"query_keys":sorted(q),"query":q["query"][0],"display":q.get("display"),"visible":before})
+              # Use the already observed current public document URL; no fabricated parameters, replay, or referrer spoofing.
+              tab=main.context.new_page();denied=[];responses=[]
+              def on_response(r):
+                  if urlsplit(r.url).hostname in ("pcmap.place.naver.com","pcmap-api.place.naver.com","map.naver.com") and r.status in (401,403,429):denied.append(r.status)
+              def finished(req):
+                  ru=urlsplit(req.url)
+                  if denied or ru.hostname not in ("pcmap.place.naver.com","pcmap-api.place.naver.com") or req.resource_type not in ("xhr","fetch"):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      v=r.json();ops=[]
+                      if ru.path=="/graphql" and req.method=="POST":
+                          x=req.post_data_json
+                          ops=[o.get("operationName") for o in (x if isinstance(x,list) else [x]) if isinstance(o,dict) and isinstance(o.get("operationName"),str)]
+                      roots=[]
+                      for x in v if isinstance(v,list) else [v]:
+                          if isinstance(x,dict) and isinstance(x.get("data"),dict):roots.extend(x["data"].keys())
+                      responses.append({"host":ru.hostname,"path":re.sub(r"/\d{4,}(?=/|$)","/{id}",ru.path),"method":req.method,"status":r.status,"operations":ops,"roots":roots})
+                  except Exception:pass
+              tab.on("response",on_response);tab.on("requestfinished",finished)
+              try:
+                  r=tab.goto(url,wait_until="domcontentloaded",timeout=25000)
+                  if denied:raise SystemExit("ACCESS_RESTRICTION_STOP")
+                  for _ in range(12):
+                      tab.wait_for_timeout(500)
+                      if denied:raise SystemExit("ACCESS_RESTRICTION_STOP")
+                  guard(tab,denied)
+                  assert urlsplit(tab.url).hostname=="pcmap.place.naver.com" and urlsplit(tab.url).path=="/restaurant/list","UNEXPECTED_DOCUMENT_REDIRECT"
+                  after=visible(tab)
+                  report={"document_status":r.status if r else None,"iframe":before,"standalone":after,"json_count":len(responses),"responses":responses,"scope":"one public document navigation; no pagination, no raw body retention"}
+                  (base/"place-survey-20261204"/"restaurant-direct-frame-check.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+                  emit("DIRECT_RESULT",report)
+              finally:tab.close()
+          PY
