@@ -1,0 +1,171 @@
+name: HITEL Naver Place local DB and progress watchdog
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-progress-db-install-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Import existing observed records and install local read-only progress monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          BASE="$HOME/HITEL-NaverPlace-mac"
+          DIR="$BASE/database-v1"
+          PY="$BASE/.venv/bin/python"
+          mkdir -p "$DIR"
+          test -s "$BASE/place-survey-20261204/m16-two-page-public-sample.json"
+          test ! -e "$DIR/place-controller-v1.py"
+          cat > "$DIR/place-controller-v1.py" <<'PYTHON_SOURCE'
+          """Offline evidence importer; never opens a browser or makes network requests."""
+          import datetime,hashlib,json,os,re,sqlite3
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          SURVEY=ROOT.parent/"place-survey-20261204"
+          DB=ROOT/"place-research-v1.sqlite3"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          SCHEMA="""
+          CREATE TABLE IF NOT EXISTS source_evidence(sha256 TEXT PRIMARY KEY, filename TEXT NOT NULL, imported_at TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS place(place_id TEXT PRIMARY KEY, name TEXT NOT NULL, first_observed TEXT NOT NULL, last_observed TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS search_observation(observation_id INTEGER PRIMARY KEY, source_sha TEXT NOT NULL REFERENCES source_evidence(sha256), query TEXT NOT NULL, operation TEXT NOT NULL, start INTEGER NOT NULL, display INTEGER NOT NULL, reported_total INTEGER, observed_at TEXT NOT NULL, row_count INTEGER NOT NULL, UNIQUE(source_sha,start));
+          CREATE TABLE IF NOT EXISTS list_membership(observation_id INTEGER REFERENCES search_observation(observation_id), ordinal INTEGER NOT NULL, place_id TEXT NOT NULL REFERENCES place(place_id), PRIMARY KEY(observation_id,ordinal));
+          CREATE TABLE IF NOT EXISTS detail_evidence(place_id TEXT PRIMARY KEY REFERENCES place(place_id), entry_path TEXT NOT NULL, visible_name_match INTEGER NOT NULL, path_id_match INTEGER NOT NULL, json_id_match INTEGER NOT NULL, source_sha TEXT NOT NULL REFERENCES source_evidence(sha256));
+          CREATE TABLE IF NOT EXISTS milestones(id TEXT PRIMARY KEY, title TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','RUNNING','PARTIAL','COMPLETED','FAILED','BLOCKED')), prerequisite TEXT, completion_rule TEXT NOT NULL, evidence TEXT, updated_at TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS events(event_id INTEGER PRIMARY KEY, event TEXT NOT NULL, details TEXT NOT NULL, created_at TEXT NOT NULL);
+          """
+          PLAN=[
+          ("P01","Local SQLite and checkpoint","COMPLETED",None,"integrity ok and 140 independently verified IDs"),
+          ("P02","Progress watchdog","PENDING","P01","LaunchAgent running; heartbeat age <=30 seconds"),
+          ("P03","Evidence import and repeatability","COMPLETED","P01","two pages with 70 IDs each, overlap zero; repeated import unchanged"),
+          ("P04","Beauty pagination verification","COMPLETED","P03","observed start 1 and 71, display 70"),
+          ("P05","Industry response schemas","PENDING","P04","actual list response for additional industry and operation"),
+          ("P06","Category and region scope","PENDING","P05","actual provider identifiers and changed scope verified"),
+          ("P07","Pagination terminal semantics","PENDING","P04","actual last available page and provider limit distinguished"),
+          ("P08","Same-ID detail","PARTIAL","P04","visible detail and response identity confirmed independently"),
+          ("P09","Menu price and booking relations","PENDING","P08","verified same-place product IDs and observations"),
+          ("P10","Queue and data integrity","PARTIAL","P03","offline queue verified; live authorized tasks and resume separately verified"),
+          ("P11","Versioned UI export","PENDING","P09","valid permitted data and contract adapter tested")]
+          def read_source(c,filename):
+              raw=(SURVEY/filename).read_bytes()
+              sha=hashlib.sha256(raw).hexdigest()
+              c.execute("INSERT OR IGNORE INTO source_evidence VALUES(?,?,?)",(sha,filename,utc()))
+              return sha,json.loads(raw)
+          def import_evidence(c):
+              sha,data=read_source(c,"m16-two-page-public-sample.json")
+              assert len(data["pages"])==2 and data["unique_ids"]==140 and data["overlap"]==0
+              ids=[]
+              for pg in data["pages"]:
+                  assert pg["operation"]=="getPlaceListBeauty" and pg["display"]==70 and pg["row_count"]==70
+                  assert pg["start"] in (1,71) and len(pg["records"])==70
+                  records=pg["records"];local=set()
+                  for item in records:
+                      pid=item["id"];name=item["name"]
+                      assert isinstance(pid,str) and re.fullmatch(r"[0-9]{4,20}",pid) and isinstance(name,str) and 0<len(name)<=160
+                      local.add(pid)
+                  assert len(local)==70;ids.append(local)
+                  t=pg["observedAt"]
+                  c.execute("INSERT OR IGNORE INTO search_observation(source_sha,query,operation,start,display,reported_total,observed_at,row_count) VALUES(?,?,?,?,?,?,?,?)",(sha,"서울 강서구 등촌동 미용실",pg["operation"],pg["start"],pg["display"],pg["total"],t,pg["row_count"]))
+                  oid=c.execute("SELECT observation_id FROM search_observation WHERE source_sha=? AND start=?",(sha,pg["start"])).fetchone()[0]
+                  for i,item in enumerate(records):
+                      c.execute("INSERT INTO place VALUES(?,?,?,?) ON CONFLICT(place_id) DO UPDATE SET last_observed=max(last_observed,excluded.last_observed)",(item["id"],item["name"],t,t))
+                      c.execute("INSERT OR IGNORE INTO list_membership VALUES(?,?,?)",(oid,i,item["id"]))
+              assert set(data["pages"][i]["start"] for i in (0,1))=={1,71} and not(ids[0]&ids[1])
+              if (SURVEY/"m20-detail-match.json").is_file():
+                  ds,d=read_source(c,"m20-detail-match.json")
+                  pid=d["list_record"]["id"]
+                  assert pid in ids[0]|ids[1]
+                  c.execute("INSERT OR IGNORE INTO detail_evidence VALUES(?,?,?,?,?,?)",(pid,d["entry_path"],int(d["visible_name_match"]),int(d["path_id_match"]),int(bool(d["json_id_matches"])),ds))
+              return sha
+          def counts(c):
+              return {"places":c.execute("SELECT count(*) FROM place").fetchone()[0],"list_pages":c.execute("SELECT count(*) FROM search_observation").fetchone()[0],"list_memberships":c.execute("SELECT count(*) FROM list_membership").fetchone()[0],"visible_detail_matches":c.execute("SELECT count(*) FROM detail_evidence WHERE path_id_match=1 AND visible_name_match=1").fetchone()[0],"detail_json_matches":c.execute("SELECT count(*) FROM detail_evidence WHERE json_id_match=1").fetchone()[0],"integrity":c.execute("PRAGMA quick_check").fetchone()[0]}
+          def main():
+              os.umask(0o077)
+              c=sqlite3.connect(DB,timeout=15);c.execute("PRAGMA foreign_keys=ON");c.execute("PRAGMA journal_mode=WAL");c.executescript(SCHEMA)
+              with c:
+                  sha=import_evidence(c)
+                  first=counts(c)
+                  import_evidence(c)
+                  second=counts(c)
+                  assert first==second and second["places"]==140 and second["list_pages"]==2 and second["list_memberships"]==140 and second["integrity"]=="ok"
+                  assert c.execute("PRAGMA foreign_key_check").fetchall()==[]
+                  for mid,title,state,dep,rule in PLAN:
+                      c.execute("INSERT OR IGNORE INTO milestones VALUES(?,?,?,?,?,?,?)",(mid,title,state,dep,rule,sha if state=="COMPLETED" else None,utc()))
+                  c.execute("INSERT INTO events(event,details,created_at) VALUES(?,?,?)",("EVIDENCE_IMPORTED",json.dumps(second),utc()))
+              emit("SQL_VERIFIED",second);emit("MILESTONES",dict(c.execute("SELECT state,count(*) FROM milestones GROUP BY state")));emit("IDEMPOTENT",True)
+              c.close()
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          cat > "$DIR/progress_watchdog.py" <<'PYTHON_SOURCE'
+          """Read-only local status aggregation; no network, retries, or execution of jobs."""
+          import datetime,json,os,sqlite3,sys,time
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def snapshot():
+              with sqlite3.connect((ROOT/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=5) as c:
+                  c.row_factory=sqlite3.Row
+                  rows=[dict(x) for x in c.execute("SELECT id,title,state,prerequisite,completion_rule FROM milestones ORDER BY id")]
+                  states={r["id"]:r["state"] for r in rows}
+                  ready=[r["id"] for r in rows if r["state"] in ("PENDING","PARTIAL") and (r["prerequisite"] is None or states.get(r["prerequisite"])=="COMPLETED")]
+                  result={"places":c.execute("SELECT count(*) FROM place").fetchone()[0],"list_pages":c.execute("SELECT count(*) FROM search_observation").fetchone()[0],"list_memberships":c.execute("SELECT count(*) FROM list_membership").fetchone()[0],"detail_json_matches":c.execute("SELECT count(*) FROM detail_evidence WHERE json_id_match=1").fetchone()[0],"visible_detail_matches":c.execute("SELECT count(*) FROM detail_evidence WHERE visible_name_match=1 AND path_id_match=1").fetchone()[0],"milestones":rows,"ready_for_review":ready,"network_requests":0,"automatic_site_execution":False}
+                  return result
+          def atomic(p,o):
+              t=p.with_suffix(".tmp");t.write_text(json.dumps(o,ensure_ascii=False,indent=2),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
+          def main():
+              os.umask(0o077);last=None
+              while True:
+                  try:
+                      s=snapshot()
+                      atomic(ROOT/"progress-watchdog.json",{"heartbeat_utc":utc(),"pid":os.getpid(),"state":"MONITORING","progress":s})
+                      if s!=last:
+                          with (ROOT/"progress-events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":utc(),"event":"PROGRESS_CHANGED","progress":s},ensure_ascii=False)+"\n")
+                          last=s
+                      if "--once" in sys.argv:print(json.dumps(s,ensure_ascii=False),flush=True);return
+                  except Exception as e:
+                      atomic(ROOT/"progress-watchdog.json",{"heartbeat_utc":utc(),"pid":os.getpid(),"state":"ERROR","error":type(e).__name__})
+                      if "--once" in sys.argv:raise
+                  time.sleep(15)
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          chmod 700 "$DIR/place-controller-v1.py" "$DIR/progress_watchdog.py"
+          "$PY" -m py_compile "$DIR/place-controller-v1.py" "$DIR/progress_watchdog.py"
+          "$PY" "$DIR/place-controller-v1.py"
+          "$PY" "$DIR/progress_watchdog.py" --once
+          LABEL=com.hitel.naverplace.progress-watchdog
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          mkdir -p "$HOME/Library/LaunchAgents"
+          test ! -e "$PLIST"
+          "$PY" - "$PLIST" "$PY" "$DIR" "$LABEL" <<'PLIST_SOURCE'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:]
+          d={"Label":label,"ProgramArguments":[py,str(Path(root)/"progress_watchdog.py")],"RunAtLoad":True,"KeepAlive":True,"ThrottleInterval":15,"WorkingDirectory":root,"StandardOutPath":str(Path(root)/"progress-watchdog.stdout.log"),"StandardErrorPath":str(Path(root)/"progress-watchdog.stderr.log")}
+          with open(path,"wb") as f:plistlib.dump(d,f)
+          PLIST_SOURCE
+          chmod 600 "$PLIST"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo ALREADY_RUNNING; exit 1; fi
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          sleep 17
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code' || true
+          "$PY" - "$DIR" <<'VERIFY'
+          import datetime,json,sqlite3,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]);h=json.loads((p/"progress-watchdog.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(h["heartbeat_utc"])).total_seconds()
+          assert h["state"]=="MONITORING" and 0<=age<=30 and h["progress"]["places"]==140 and h["progress"]["network_requests"]==0
+          with sqlite3.connect(p/"place-research-v1.sqlite3") as c:
+              c.execute("UPDATE milestones SET state='COMPLETED',evidence=?,updated_at=? WHERE id='P02'",("launchd heartbeat verified",datetime.datetime.now(datetime.timezone.utc).isoformat()))
+          print("WATCHDOG_LIVE "+json.dumps({"age_seconds":age,"pid":h["pid"],"places":h["progress"]["places"],"list_pages":h["progress"]["list_pages"],"automatic_site_execution":False}))
+          VERIFY
