@@ -1,0 +1,115 @@
+name: Kyobo Mac local queue controller start
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-queue-controller-v1.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  controller:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install bounded continuation controller without touching active collector
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          PY="$ROOT/.venv/bin/python"
+          DB="$ROOT/domestic-db"
+          LABEL=com.hitel.kyobo.queue-controller-v1
+          WORKER=com.hitel.kyobo.catalog-collector-v1
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl print "$DOMAIN/$WORKER" >/dev/null
+          test ! -e "$DB/access-stop.json"
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo CONTROLLER_ALREADY_INSTALLED; exit 1; fi
+          umask 077
+          cat > "$DB/queue_controller_v1.py" <<'PY'
+          """Read local checkpoints; start only the installed Kyobo collector after a normal batch.
+          No provider requests; no automatic access-block retries; initial bounded commissioning budget.
+          """
+          import datetime,fcntl,json,os,sqlite3,subprocess,sys,time
+          from pathlib import Path
+          DB=Path.home()/"HITEL-Kyobo-mac/domestic-db"
+          DOMAIN=sys.argv[1];WORKER="com.hitel.kyobo.catalog-collector-v1"
+          # First batch already started; at most three additional 24-task batches.
+          BUDGET=3
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def read(p):return json.loads(p.read_text()) if p.exists() else {}
+          def save(p,o):
+              t=p.with_suffix(".tmp");t.write_text(json.dumps(o,ensure_ascii=False),encoding="utf-8");t.replace(p)
+          def state(s,**kw):
+              save(DB/"controller-status.json",{"heartbeat_utc":now(),"pid":os.getpid(),"state":s,**kw})
+          def event(e,**kw):
+              with (DB/"controller-events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":now(),"event":e,**kw},ensure_ascii=False)+"\n")
+          def worker_running():
+              r=subprocess.run(["/bin/launchctl","print",DOMAIN+"/"+WORKER],capture_output=True,text=True,timeout=5)
+              if r.returncode!=0:raise RuntimeError("worker_launchagent_unavailable")
+              return any(line.strip()=="state = running" for line in r.stdout.splitlines())
+          def pending():
+              with sqlite3.connect((DB/"kyobo.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as c:return c.execute("SELECT count(*) FROM jobs WHERE status='pending'").fetchone()[0]
+          def main():
+              with (DB/"controller.lock").open("a") as lock:
+                  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  except BlockingIOError:return 2
+                  plan=DB/"controller-plan.json"
+                  cfg=read(plan) or {"max_additional_batches":BUDGET,"launched":0,"last_batch_heartbeat":None,"awaiting_start_since":None}
+                  if cfg.get("max_additional_batches")!=BUDGET:return 2
+                  save(plan,cfg)
+                  while True:
+                      w=read(DB/"collector-status.json");p=pending();live=worker_running()
+                      extra={"remaining_additional_batches":BUDGET-cfg["launched"],"pending_jobs":p,"worker_pid":w.get("pid"),"worker_state":w.get("state"),"worker_running":live}
+                      if (DB/"access-stop.json").exists() or w.get("state")=="BLOCKED":
+                          state("ACCESS_BLOCKED",**extra);event("ACCESS_BLOCKED");return 3
+                      if cfg["awaiting_start_since"]:
+                          if w.get("heartbeat_utc") and w["heartbeat_utc"]!=cfg["last_batch_heartbeat"]:
+                              cfg["awaiting_start_since"]=None;save(plan)
+                          else:
+                              age=time.time()-cfg["awaiting_start_since"]
+                              if age>60:state("START_NOT_VERIFIED",**extra);event("START_NOT_VERIFIED");return 1
+                              state("WAITING_NEW_WORKER",**extra);time.sleep(15);continue
+                      if live:
+                          age=None
+                          if w.get("heartbeat_utc"):age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(w["heartbeat_utc"])).total_seconds()
+                          state("MONITORING",worker_heartbeat_age_seconds=age,**extra)
+                          time.sleep(15);continue
+                      if w.get("state")!="BATCH_COMPLETE":
+                          state("REVIEW_REQUIRED",**extra);event("REVIEW_REQUIRED",worker_state=w.get("state"));return 1
+                      if p==0:state("QUEUE_FINISHED",**extra);event("QUEUE_FINISHED");return 0
+                      if cfg["launched"]>=BUDGET:state("COMMISSIONING_BUDGET_COMPLETE",**extra);event("COMMISSIONING_BUDGET_COMPLETE");return 0
+                      cfg["launched"]+=1;cfg["last_batch_heartbeat"]=w.get("heartbeat_utc");cfg["awaiting_start_since"]=time.time();save(plan,cfg)
+                      state("STARTING_NEXT_BATCH",**extra);event("START_NEXT_BATCH",batch=cfg["launched"],pending=p)
+                      result=subprocess.run(["/bin/launchctl","kickstart",DOMAIN+"/"+WORKER],capture_output=True,text=True,timeout=10)
+                      if result.returncode:state("START_FAILED",**extra);event("START_FAILED",returncode=result.returncode);return 1
+                      time.sleep(15)
+          if __name__=="__main__":
+              try:sys.exit(main())
+              except Exception as e:state("CONTROLLER_ERROR",reason=type(e).__name__);event("CONTROLLER_ERROR",reason=type(e).__name__);raise
+          PY
+          "$PY" -m py_compile "$DB/queue_controller_v1.py"
+          "$PY" - "$PLIST" "$PY" "$DB" "$LABEL" "$DOMAIN" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,db,label,domain=sys.argv[1:]
+          root=Path(db)
+          d={"Label":label,"ProgramArguments":[py,str(root/"queue_controller_v1.py"),domain],"RunAtLoad":True,"KeepAlive":False,"StandardOutPath":str(root/"controller.stdout.log"),"StandardErrorPath":str(root/"controller.stderr.log")}
+          with open(path,"wb") as f:plistlib.dump(d,f)
+          PY
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          sleep 3
+          "$PY" - "$DB" <<'PY'
+          import datetime,json,sys,sqlite3
+          from pathlib import Path
+          root=Path(sys.argv[1]);s=json.loads((root/"controller-status.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s["heartbeat_utc"])).total_seconds()
+          assert age<30 and s["state"] in ("MONITORING","STARTING_NEXT_BATCH","WAITING_NEW_WORKER","QUEUE_FINISHED")
+          print("QUEUE_CONTROLLER_LIVE "+json.dumps({"heartbeat_age":age,**s},ensure_ascii=False))
+          with sqlite3.connect(root/"kyobo.sqlite3") as db:
+              print("SQL_STATUS",json.dumps({"books":db.execute("SELECT count(*) FROM books").fetchone()[0],"rankings":db.execute("SELECT count(*) FROM rankings").fetchone()[0],"pages":db.execute("SELECT count(*) FROM catalog_pages").fetchone()[0],"failed_jobs":db.execute("SELECT job_id,last_error FROM jobs WHERE status='failed' ORDER BY updated_at DESC LIMIT 10").fetchall()},ensure_ascii=False))
+          PY
