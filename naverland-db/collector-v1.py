@@ -176,7 +176,7 @@ class Guest:
                 hit=[(m,o) for m,o in self.details[start:] if str(o['articleDetail'].get('articleNo',''))==expected]
                 if not hit:raise Incomplete('DETAIL_ARTICLE_MISMATCH')
                 self.pg.wait_for_timeout(1000);self.check()
-                return *hit[-1], self.pg.locator('body').inner_text(timeout=5000)
+                return (hit[-1][0],hit[-1][1],self.pg.locator('body').inner_text(timeout=5000))
         raise Incomplete('DETAIL_RESPONSE_NOT_OBSERVED')
     def close(self):self.cx.close()
 def run_task(c,b,t,smoke=False):
@@ -243,22 +243,24 @@ def main():
     # Interrupted work remains recoverable; no duplicate identity rows.
     with c:c.execute("UPDATE capture_task SET status='PARTIAL',last_error='INTERRUPTED',updated_at=? WHERE status='RUNNING'",(utc(),))
     beat('STARTING')
-    if smoke:
-        tasks=c.execute("SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:offices'").fetchall()
-    else:
-        tasks=c.execute("""SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.status IN ('PENDING','PARTIAL','FAILED') AND t.attempt_count<3 ORDER BY CASE WHEN t.task_id='1150010100:offices' THEN 0 WHEN t.category='complexes' THEN 2 ELSE 1 END,t.region_code,t.category""").fetchall()
-    emit('QUEUE_READY',tasks=len(tasks),smoke=smoke)
+    query="""SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.status IN ('PENDING','PARTIAL','FAILED') AND t.attempt_count<3 ORDER BY CASE WHEN t.task_id='1150010100:offices' THEN 0 WHEN t.category='complexes' THEN 2 ELSE 1 END,t.region_code,t.category"""
     with sync_playwright() as p:
         b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
-        fails=0
-        for task in tasks:
+        for round_no in range(1 if smoke else 3):
             if STOP.exists():break
-            try:status,err=run_task(c,b,task,smoke)
-            except Restricted:break
-            fails=fails+1 if status=='FAILED' else 0
-            if fails>=5:
-                atomic(STOP,{'time':utc(),'reason':'REPEATED_TECHNICAL_FAILURE_REVIEW_REQUIRED'});break
-            beat('BETWEEN_TASKS');time.sleep(3)
+            tasks=c.execute("SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:offices'" if smoke else query).fetchall()
+            emit('QUEUE_READY',tasks=len(tasks),smoke=smoke,round=round_no+1)
+            if not tasks:break
+            fails=0
+            for task in tasks:
+                if STOP.exists():break
+                try:status,err=run_task(c,b,task,smoke)
+                except Restricted:break
+                fails=fails+1 if status=='FAILED' else 0
+                if fails>=5:
+                    atomic(STOP,{'time':utc(),'reason':'REPEATED_TECHNICAL_FAILURE_REVIEW_REQUIRED'});break
+                beat('BETWEEN_TASKS');time.sleep(3)
+            if not smoke and not STOP.exists():beat('BETWEEN_PASSES');time.sleep(30)
     beat('STOPPED' if STOP.exists() else ('SMOKE_FINISHED' if smoke else 'QUEUE_PASS_FINISHED'))
     emit('WORKER_FINISHED',stop=STOP.exists(),smoke=smoke)
 if __name__=='__main__':
