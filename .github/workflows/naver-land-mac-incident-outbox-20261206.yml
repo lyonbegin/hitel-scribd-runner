@@ -1,0 +1,87 @@
+name: Naver Land local incident outbox installation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-incident-outbox-20261206.yml]
+permissions: {}
+jobs:
+  outbox:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Persist technical incident evidence locally without changing collector state
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          PY="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          LABEL=com.hitel.naverland.incident-outbox
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          umask 077
+          cat > "$DIR/incident-outbox.py" <<'PYTHON'
+          import datetime,hashlib,json,os,sqlite3,time
+          from pathlib import Path
+          root=Path.home()/'HITEL-NaverLand'/'database-v1'
+          out=root/'incident-outbox';out.mkdir(mode=0o700,exist_ok=True)
+          db=root/'naverland-research-v1.sqlite3'
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def read(name):
+              p=root/name
+              return json.loads(p.read_text()) if p.exists() else None
+          def write(p,o):
+              t=p.with_suffix('.tmp');t.write_text(json.dumps(o,ensure_ascii=False,indent=2));os.chmod(t,0o600);t.replace(p)
+          def capture():
+              stop=read('collector-stop.json');h=read('collector-heartbeat.json')
+              if not stop:return
+              # A durable unique incident is emitted once per stop record; no outbound transport.
+              key=hashlib.sha256(json.dumps(stop,sort_keys=True).encode()).hexdigest()[:20]
+              dest=out/(key+'.json')
+              if dest.exists():return
+              with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=10) as c:
+                  c.row_factory=sqlite3.Row
+                  states=dict(c.execute('SELECT status,count(*) FROM capture_task GROUP BY status'))
+                  tasks=[dict(r) for r in c.execute("SELECT task_id,status,last_success_page,terminal_observed,last_error,updated_at FROM capture_task WHERE status!='PENDING' ORDER BY updated_at DESC LIMIT 30")]
+                  counts={t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('article','listing_observation','detail_observation')}
+                  integrity=c.execute('PRAGMA quick_check').fetchone()[0]
+              allowed={'time','event','task','page','target','observed','status','terminal','list_terminal','scope_verified','rows','detail_pending','error','reason','stop','smoke','markers','visible_controls','coverage'}
+              events=[]
+              log=root/'collector.stdout.log'
+              if log.exists():
+                  with log.open('rb') as f:
+                      f.seek(max(0,log.stat().st_size-262144));raw=f.read().decode('utf-8','replace')
+                  for line in raw.splitlines()[-300:]:
+                      try:
+                          o=json.loads(line)
+                          if isinstance(o,dict):events.append({k:v for k,v in o.items() if k in allowed})
+                      except (ValueError,TypeError):pass
+              incident={'incident_id':key,'created_at':utc(),'stop_event':stop,'heartbeat':h,'counts':counts,'task_states':states,'recent_tasks':tasks,'integrity':integrity,'technical_events':events,'delivery_status':'AWAITING_AUTHORIZED_EVENT_TRANSPORT'}
+              write(dest,incident);print(json.dumps({'incident_id':key,'event':'INCIDENT_RECORDED','tasks':states,'log_events':len(events)},ensure_ascii=False),flush=True)
+          if __name__=='__main__':
+              os.umask(0o077)
+              while True:
+                  try:capture()
+                  except Exception as e:print(json.dumps({'time':utc(),'event':'INCIDENT_CAPTURE_ERROR','type':type(e).__name__}),flush=True)
+                  time.sleep(15)
+          PYTHON
+          "$PY" -m py_compile "$DIR/incident-outbox.py"
+          "$PY" - "$PLIST" "$PY" "$DIR" "$LABEL" <<'PLIST_SOURCE'
+          import sys,plistlib
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:];p=Path(root)
+          with open(path,'wb') as f:plistlib.dump({'Label':label,'ProgramArguments':[py,'-u',str(p/'incident-outbox.py')],'RunAtLoad':True,'KeepAlive':True,'ThrottleInterval':15,'StandardOutPath':str(p/'incident-outbox.stdout.log'),'StandardErrorPath':str(p/'incident-outbox.stderr.log')},f)
+          PLIST_SOURCE
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then launchctl kickstart -k "$DOMAIN/$LABEL"; else launchctl bootstrap "$DOMAIN" "$PLIST"; fi
+          sleep 3
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid ='
+          "$PY" - "$DIR" <<'VERIFY'
+          import json,sys
+          from pathlib import Path
+          d=Path(sys.argv[1]);files=sorted((d/'incident-outbox').glob('*.json'))
+          assert files
+          for p in files:
+              o=json.loads(p.read_text())
+              print('INCIDENT_VERIFIED',json.dumps({'id':o['incident_id'],'reason':o['stop_event']['reason'],'counts':o['counts'],'task_rows':len(o['recent_tasks']),'log_events':len(o['technical_events']),'integrity':o['integrity'],'delivery':o['delivery_status']}))
+          VERIFY
