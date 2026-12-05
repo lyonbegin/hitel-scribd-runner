@@ -78,7 +78,7 @@ jobs:
           def emit(event,**k):
               global LAST_BEAT,LAST_PROGRESS,LAST_PROGRESS_UTC,CURRENT_TASK,LAST_TASK,LAST_EVENT,LAST_RESULT
               now=time.monotonic();LAST_BEAT=now;LAST_EVENT=event
-              if event in ("V10_TASK_CLAIMED","V10_LIST_COMMITTED","V10_DETAIL_ROOTS_SAVED","V10_STAGE_END","V10_RESULT","V10_QUEUE_EMPTY","COLLECTOR_RETRY"):
+              if event in ("V10_TASK_CLAIMED","V10_LIST_COMMITTED","V10_DETAIL_ROOTS_SAVED","V10_STAGE_END","V10_RESULT","V10_QUEUE_EMPTY"):
                   LAST_PROGRESS=now;LAST_PROGRESS_UTC=utc()
               if event=="V10_TASK_CLAIMED":CURRENT_TASK=k.get("task");LAST_TASK=CURRENT_TASK
               if event in ("V10_RESULT","V10_QUEUE_EMPTY"):CURRENT_TASK=None
@@ -431,6 +431,7 @@ jobs:
               assert list_saved,"LIST_STAGE_NOT_CONFIRMED"
           def continuous_main():
               def progress_guard():
+                  global CURRENT_TASK
                   while not STOP.exists():
                       time.sleep(15)
                       if CURRENT_TASK and time.monotonic()-LAST_PROGRESS>120:
@@ -495,6 +496,7 @@ jobs:
               t=p.with_suffix(".tmp");t.write_text(json.dumps(o,ensure_ascii=False,indent=2),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
           def snapshot():
               with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+                  c.row_factory=sqlite3.Row
                   counts={name:c.execute("SELECT count(*) FROM "+name).fetchone()[0] for name in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","review_summary","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture","relation_evidence","place_detail_task")}
                   list_queue=dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state"))
                   detail_queue=dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state"))
