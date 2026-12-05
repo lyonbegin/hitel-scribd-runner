@@ -1,0 +1,53 @@
+name: HITEL Place continuous collector live status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-continuous-collector-status-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read collector, monitor, and SQL queue without changing data
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
+          "$PY" - "$DIR" <<'STATUS'
+          import datetime,json,sqlite3,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          def read(name):
+              try:return json.loads((p/name).read_text())
+              except Exception as e:return {"read_error":type(e).__name__}
+          c=read("collector-heartbeat.json");w=read("progress-watchdog.json");o=read("ops-status.json")
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+              db.row_factory=sqlite3.Row
+              pages=[dict(r) for r in db.execute("SELECT p.query_text,p.start_offset,p.display_count,p.reported_total,p.actual_rows,p.termination_state FROM search_page p WHERE p.query_text LIKE '%N주문' ORDER BY p.start_offset")]
+              listq=dict(db.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state"))
+              detailq=dict(db.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state"))
+              counts={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","review_summary","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture","relation_evidence")}
+              integrity=db.execute("PRAGMA quick_check").fetchone()[0]
+              fk=len(db.execute("PRAGMA foreign_key_check").fetchall())
+              nextrows=[dict(r) for r in db.execute("SELECT task_id,state,attempt_count,scope_json FROM collection_task WHERE kind='category_list_page_v6' AND state IN ('PENDING','PARTIAL','RUNNING') ORDER BY CASE state WHEN 'RUNNING' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,task_id LIMIT 5")]
+          def age(k):
+              try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(c[k])).total_seconds(),2)
+              except Exception:return None
+          print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
+          STATUS
+          echo "COLLECTOR_PROCESS"
+          pgrep -fl '[c]ollector-v1.py --continuous' || true
+          echo "COLLECTOR_STDOUT_TAIL"
+          tail -n 30 "$DIR/collector.stdout.log" || true
+          echo "COLLECTOR_STDERR_TAIL"
+          tail -n 30 "$DIR/collector.stderr.log" || true
