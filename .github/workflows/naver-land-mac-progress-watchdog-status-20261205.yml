@@ -1,0 +1,41 @@
+name: Naver Land Mac live progress report
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-progress-watchdog-status-20261205.yml]
+permissions: {}
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read existing watchdog and checkpoint without site requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$HOME/HITEL-NaverLand/public-capture-20261204"
+          LABEL=com.hitel.naverland.progress-watchdog
+          launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || launchctl print "user/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$ROOT" <<'PY'
+          import datetime,json,sys
+          from pathlib import Path
+          from collections import Counter
+          root=Path(sys.argv[1]); now=datetime.datetime.now(datetime.timezone.utc)
+          print('CHECK_UTC',now.isoformat())
+          p=root/'progress-watchdog.json'
+          if p.exists():
+              o=json.loads(p.read_text())
+              print('HEARTBEAT_AGE_SECONDS',(now-datetime.datetime.fromisoformat(o['heartbeat_utc'])).total_seconds())
+              print('WATCHDOG',json.dumps(o,ensure_ascii=False))
+          else: print('WATCHDOG_FILE_MISSING')
+          p=root/'seoul-public-queue-checkpoint.json'
+          if p.exists():
+              q=json.loads(p.read_text())
+              print('QUEUE_KEYS',list(q) if isinstance(q,dict) else 'list')
+              tasks=q.get('tasks',[]) if isinstance(q,dict) else q
+              if isinstance(tasks,dict):tasks=list(tasks.values())
+              print('QUEUE_COUNT',len(tasks))
+              print('QUEUE_STATES',dict(Counter(str(t.get('status',t.get('state','unknown'))) for t in tasks if isinstance(t,dict))))
+          else: print('CHECKPOINT_FILE_MISSING')
+          PY
