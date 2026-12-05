@@ -1,0 +1,28 @@
+name: Naver Land incident outbox current verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-incident-outbox-verify-20261206.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Inspect incident outbox status
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          tail -n 5 "$DIR/incident-outbox.stdout.log" || true
+          tail -n 5 "$DIR/incident-outbox.stderr.log" || true
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import json,sys
+          from pathlib import Path
+          d=Path(sys.argv[1]);files=sorted((d/'incident-outbox').glob('*.json'))
+          print('INCIDENT_COUNT',len(files))
+          for p in files:
+              o=json.loads(p.read_text())
+              print('INCIDENT_VERIFIED',json.dumps({'id':o['incident_id'],'reason':o['stop_event']['reason'],'counts':o['counts'],'task_rows':len(o['recent_tasks']),'log_events':len(o['technical_events']),'integrity':o['integrity'],'delivery':o['delivery_status']}))
+          PY
