@@ -93,7 +93,7 @@ jobs:
             for p in sorted(D.glob('*.py')):
               try:
                 b=p.read_bytes();st=p.stat()
-                out.append({'name':p.name,'bytes':len(b),'lines':b.count(b'\\n')+1,'sha256':hashlib.sha256(b).hexdigest(),'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat(),'readable':True})
+                out.append({'name':p.name,'bytes':len(b),'lines':len(b.splitlines()),'sha256':hashlib.sha256(b).hexdigest(),'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat(),'readable':True})
               except Exception as e:out.append({'name':p.name,'readable':False,'error_type':type(e).__name__,'error':repr(e)[:300]})
             p=D/'sqlite-progress-watchdog.py'
             detail={'exists':p.exists(),'is_file':p.is_file()}
@@ -102,7 +102,7 @@ jobs:
                 st=p.stat();detail.update({'size':st.st_size,'mode':oct(st.st_mode),'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat()})
                 raw=p.read_bytes()
                 lines=raw.decode('utf-8','replace').splitlines()
-                detail['relevant_lines']=[{'line':i+1,'text':x.strip()[:300]} for i,x in enumerate(lines) if re.search(r'launchctl|os\\.(_exit|kill)|subprocess|Popen|restart|STOP|heartbeat|stale|terminate|kill\\(',x,re.I)][:100]
+                detail['relevant_lines']=[{'line':i+1,'text':x.strip()[:300]} for i,x in enumerate(lines) if any(k.lower() in x.lower() for k in ('launchctl','_exit','os.kill','subprocess','Popen','restart','STOP','heartbeat','stale','terminate','kill('))][:100]
               except Exception as e:detail.update({'read_error_type':type(e).__name__,'read_error':repr(e)[:500]})
             out.append({'watchdog_detail':detail})
             return out
