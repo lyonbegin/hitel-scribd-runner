@@ -1,0 +1,200 @@
+name: HITEL Place continuous collector monitor repair
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-continuous-collector-monitor-repair-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  repair:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Repair existing monitors without interrupting the live collector
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test ! -e "$DIR/ops-stop.json"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
+          "$PY" - "$DIR" <<'PRECHECK'
+          import datetime,json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]);h=json.loads((p/"collector-heartbeat.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(h["time"])).total_seconds()
+          print("COLLECTOR_PRECHECK",json.dumps({"state":h.get("state"),"age":age,"current_task":h.get("current_task"),"last_task":h.get("last_task")},ensure_ascii=False))
+          PRECHECK
+
+          cat > "$DIR/progress_watchdog.py" <<'PYTHON_SOURCE'
+          import datetime,json,os,sqlite3,subprocess,sys,time
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          DB=ROOT/"place-research-v1.sqlite3"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def load(p):
+              try:return json.loads(p.read_text(encoding="utf-8"))
+              except Exception:return {}
+          def age(value):
+              try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(value)).total_seconds(),2)
+              except Exception:return None
+          def atomic(p,o):
+              t=p.with_suffix(".tmp");t.write_text(json.dumps(o,ensure_ascii=False,indent=2),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
+          def snapshot():
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+                  c.row_factory=sqlite3.Row
+                  counts={name:c.execute("SELECT count(*) FROM "+name).fetchone()[0] for name in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","review_summary","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture","relation_evidence","place_detail_task")}
+                  list_queue=dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state"))
+                  detail_queue=dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state"))
+                  next_row=c.execute("SELECT task_id,state,attempt_count,scope_json FROM collection_task WHERE kind='category_list_page_v6' AND state IN ('PENDING','PARTIAL') AND attempt_count<2 ORDER BY CASE state WHEN 'PENDING' THEN 0 ELSE 1 END,attempt_count,task_id LIMIT 1").fetchone()
+                  next_task=None
+                  if next_row:
+                      try:
+                          scope=json.loads(next_row["scope_json"]);next_task={"task_id":next_row["task_id"],"state":next_row["state"],"attempt_count":next_row["attempt_count"],"category":scope.get("category"),"start_offset":scope.get("start_offset")}
+                      except Exception:next_task={"task_id":next_row["task_id"],"state":next_row["state"]}
+                  milestones=[dict(r) for r in c.execute("SELECT id,title,state,prerequisite FROM milestones ORDER BY id")]
+                  schema_version=c.execute("SELECT max(version) FROM schema_revision").fetchone()[0]
+                  table_count=c.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]
+                  integrity=c.execute("PRAGMA quick_check").fetchone()[0]
+                  fk_errors=len(c.execute("PRAGMA foreign_key_check").fetchall())
+                  last_capture=c.execute("SELECT max(observed_at) FROM capture_response").fetchone()[0]
+                  category_routes=c.execute("SELECT count(*) FROM category_route").fetchone()[0]
+                  verified_access=c.execute("SELECT count(*) FROM v7_detail_access WHERE access_state='VERIFIED'").fetchone()[0]
+                  detail_json=c.execute("SELECT count(DISTINCT place_id) FROM place_observation WHERE kind='detail'").fetchone()[0]
+              collector=load(ROOT/"collector-heartbeat.json")
+              collector_age=age(collector.get("time"));progress_age=age(collector.get("last_progress_utc"))
+              stop=(ROOT/"site-probe-stop.json").exists()
+              runner_alive=subprocess.run(["pgrep","-f","[r]unner_watchdog.py"],capture_output=True).returncode==0
+              chrome_alive=subprocess.run(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],capture_output=True).returncode==0
+              collector_state=collector.get("state","NOT_INSTALLED")
+              active=collector_age is not None and 0<=collector_age<=90 and collector_state in ("RUNNING","WAITING_QUEUE","POLLING")
+              live_state="BLOCKED_ACCESS_STOP" if stop else "RUNNING" if active and collector_state=="RUNNING" else "IDLE" if active else "STALE" if collector_age is not None and collector_age>120 else "WAITING"
+              states={x["id"]:x["state"] for x in milestones}
+              ready=[x["id"] for x in milestones if x["state"] in ("PENDING","PARTIAL") and (x["prerequisite"] is None or states.get(x["prerequisite"])=="COMPLETED")]
+              return {"places":counts["place_identity"],"list_pages":counts["search_page"],"list_memberships":counts["search_page_member"],"visible_detail_matches":verified_access,"detail_json_matches":detail_json,"milestones":milestones,"ready_for_review":ready,"network_requests":0,"automatic_site_execution":active,"counts":counts,"list_queue":list_queue,"detail_queue":detail_queue,"next_list_task":next_task,"collector_state":collector_state,"collector_live_state":live_state,"collector_heartbeat_age":collector_age,"collector_last_progress_age":progress_age,"collector_last_task":collector.get("last_task"),"collector_current_task":collector.get("current_task"),"runner_watchdog_alive":runner_alive,"chrome_9555_listening":chrome_alive,"stop_marker":stop,"schema_version":schema_version,"table_count":table_count,"integrity":integrity,"foreign_key_errors":fk_errors,"last_capture_at":last_capture,"category_routes":category_routes}
+          def main():
+              os.umask(0o077);last=None
+              while True:
+                  try:
+                      p=snapshot();state="MONITORING" if p["integrity"]=="ok" and p["foreign_key_errors"]==0 else "DEGRADED"
+                      data={"heartbeat_utc":utc(),"pid":os.getpid(),"state":state,"progress":p}
+                      atomic(ROOT/"progress-watchdog.json",data)
+                      if p!=last:
+                          with (ROOT/"progress-events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":utc(),"event":"PROGRESS_CHANGED","progress":p},ensure_ascii=False)+"\n")
+                          last=p
+                      if "--once" in sys.argv:print(json.dumps(data,ensure_ascii=False),flush=True);return
+                  except Exception as e:
+                      atomic(ROOT/"progress-watchdog.json",{"heartbeat_utc":utc(),"pid":os.getpid(),"state":"ERROR","error":type(e).__name__})
+                      if "--once" in sys.argv:raise
+                  time.sleep(15)
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          chmod 700 "$DIR/progress_watchdog.py"
+          "$PY" -m py_compile "$DIR/progress_watchdog.py"
+          "$PY" "$DIR/progress_watchdog.py" --once
+          if launchctl print "$DOMAIN/com.hitel.naverplace.progress-watchdog" >/dev/null 2>&1; then
+              launchctl kickstart -k "$DOMAIN/com.hitel.naverplace.progress-watchdog"
+          else
+              launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/com.hitel.naverplace.progress-watchdog.plist"
+          fi
+
+          cat > "$DIR/ops-v1.py" <<'PYTHON_SOURCE'
+          import datetime,fcntl,json,os,sqlite3,sys,time
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          DB=ROOT/"place-research-v1.sqlite3"
+          STOP=ROOT/"ops-stop.json"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def J(v):return json.dumps(v,ensure_ascii=False,separators=(",",":"))
+          def atomic(p,v):
+              t=p.with_suffix(".tmp");t.write_text(J(v),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
+          def load(p):
+              try:return json.loads(p.read_text(encoding="utf-8"))
+              except Exception:return {}
+          def age(o,k):
+              try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(o[k])).total_seconds(),2)
+              except Exception:return None
+          def snapshot():
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+                  c.execute("BEGIN")
+                  tables=("place_identity","capture_response","capture_source","search_page","search_page_member","place_observation","category_node","filter_option","booking_item","menu_observation","schedule_observation","beauty_style","fuel_price","relation_evidence","booking_product_capture","booking_date_capture","booking_slot_capture","booking_headcount_capture")
+                  counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}
+                  queue=dict(c.execute("SELECT state,count(*) FROM collection_task GROUP BY state"))
+                  list_queue=dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state"))
+                  detail_queue=dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state"))
+                  milestones=dict(c.execute("SELECT state,count(*) FROM milestones GROUP BY state"))
+                  source_count=c.execute("SELECT COUNT(*) FROM capture_source WHERE filename LIKE '%.jsonl'").fetchone()[0]
+                  detail=c.execute("SELECT COUNT(DISTINCT place_id) FROM place_observation WHERE kind='detail'").fetchone()[0]
+                  missing=c.execute("SELECT COUNT(*) FROM place_identity p WHERE NOT EXISTS(SELECT 1 FROM place_observation o WHERE o.place_id=p.place_id AND o.kind='detail')").fetchone()[0]
+                  checks={"foreign_key_errors":len(c.execute("PRAGMA foreign_key_check").fetchall()),"integrity":c.execute("PRAGMA quick_check").fetchone()[0],"schema_version":c.execute("SELECT max(version) FROM schema_revision").fetchone()[0],"table_count":c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]}
+              worker=load(ROOT/"worker-heartbeat.json");monitor=load(ROOT/"progress-watchdog.json");collector=load(ROOT/"collector-heartbeat.json")
+              wa=age(worker,"time");ma=age(monitor,"heartbeat_utc");ca=age(collector,"time")
+              stop=(ROOT/"site-probe-stop.json").exists();cstate=collector.get("state")
+              collector_active=ca is not None and 0<=ca<=90 and cstate in ("RUNNING","WAITING_QUEUE","POLLING") and not stop
+              healthy=wa is not None and 0<=wa<=90 and ma is not None and 0<=ma<=90 and checks["foreign_key_errors"]==0 and checks["integrity"]=="ok" and collector_active
+              task_status={"DB_SCHEMA_CHECK":"COMPLETED" if checks["schema_version"]==3 and checks["table_count"]>=39 else "FAILED","QUEUE_AND_IDENTITY_CHECK":"COMPLETED" if checks["foreign_key_errors"]==0 and checks["integrity"]=="ok" else "FAILED","LOCAL_INGESTION_MONITOR":"RUNNING" if healthy else "DEGRADED","PC_SOURCE_IMPORT":"PARTIAL" if counts["capture_response"] else "WAITING_LOCAL_INPUT","DETAIL_LINKING":"PARTIAL" if detail else "WAITING_LOCAL_INPUT","LIVE_PROVIDER_COLLECTION":"BLOCKED_ACCESS_STOP" if stop else "RUNNING" if collector_active else "WAITING_COLLECTOR","PROVIDER_UI_DIAGNOSTIC":"ACTIVE" if collector_active else "REVIEW_REQUIRED"}
+              audit={"counts":counts,"queue":queue,"list_queue":list_queue,"detail_queue":detail_queue,"milestones":milestones,"detail_json_ids":detail,"missing_detail_ids":missing,"imported_jsonl_sources":source_count,"checks":checks,"tasks":task_status,"worker":{"pid":worker.get("pid"),"state":worker.get("state"),"heartbeat_age":wa},"progress_monitor":{"pid":monitor.get("pid"),"state":monitor.get("state"),"heartbeat_age":ma},"collector":{"pid":collector.get("pid"),"state":cstate,"heartbeat_age":ca,"last_progress_age":age(collector,"last_progress_utc"),"current_task":collector.get("current_task"),"last_task":collector.get("last_task")},"network_requests":0}
+              return audit,healthy
+          def backup():
+              dst=ROOT/"ops-backup.sqlite3";tmp=ROOT/"ops-backup.tmp.sqlite3"
+              if dst.exists() and time.time()-dst.stat().st_mtime<3600:return False
+              if tmp.exists():tmp.unlink()
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c,sqlite3.connect(tmp) as d:
+                  c.backup(d)
+                  assert d.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+              os.chmod(tmp,0o600);tmp.replace(dst);return True
+          def main():
+              os.umask(0o077)
+              with (ROOT/"ops.lock").open("a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);prior=None
+                  while not STOP.exists():
+                      try:
+                          data,healthy=snapshot();did_backup=backup() if healthy else False
+                          status={"time":utc(),"pid":os.getpid(),"state":"MONITORING" if healthy else "DEGRADED","backup_created":did_backup,**data}
+                          atomic(ROOT/"ops-status.json",status)
+                          marker=J({"counts":data["counts"],"queue":data["queue"],"tasks":data["tasks"],"checks":data["checks"],"collector":data["collector"]})
+                          if marker!=prior or did_backup:
+                              with (ROOT/"ops-events.jsonl").open("a",encoding="utf-8") as f:f.write(J(status)+"\n")
+                              print("OPS_CHANGE "+J(status),flush=True);prior=marker
+                          if "--once" in sys.argv:
+                              assert healthy,"WORKER_OR_COLLECTOR_UNHEALTHY"
+                              return
+                      except Exception as e:
+                          atomic(ROOT/"ops-status.json",{"time":utc(),"pid":os.getpid(),"state":"ERROR","error":type(e).__name__})
+                          print("OPS_ERROR "+type(e).__name__,flush=True)
+                          if "--once" in sys.argv:raise
+                      time.sleep(15)
+                  atomic(ROOT/"ops-status.json",{"time":utc(),"pid":os.getpid(),"state":"STOPPED"})
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          chmod 700 "$DIR/ops-v1.py"
+          "$PY" -m py_compile "$DIR/ops-v1.py"
+          if launchctl print "$DOMAIN/com.hitel.naverplace.local-operations" >/dev/null 2>&1; then
+              launchctl kickstart -k "$DOMAIN/com.hitel.naverplace.local-operations"
+          else
+              launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/com.hitel.naverplace.local-operations.plist"
+          fi
+
+          sleep 17
+          "$PY" - "$DIR" <<'VERIFY'
+          import datetime,json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          c=json.loads((p/"collector-heartbeat.json").read_text())
+          w=json.loads((p/"progress-watchdog.json").read_text())
+          o=json.loads((p/"ops-status.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(c["time"])).total_seconds()
+          page=w["progress"]
+          assert 0<=age<=30 and c["state"] in ("RUNNING","WAITING_QUEUE","POLLING"),("COLLECTOR_HEARTBEAT",c)
+          assert w["state"]=="MONITORING" and page["integrity"]=="ok" and page["foreign_key_errors"]==0
+          assert page["collector_heartbeat_age"] is not None and page["collector_heartbeat_age"]<=30
+          assert o["state"]=="MONITORING" and o["tasks"]["LIVE_PROVIDER_COLLECTION"]=="RUNNING"
+          assert not (p/"site-probe-stop.json").exists()
+          print("PLACE_CONTINUOUS_COLLECTOR_MONITORS_VERIFIED "+json.dumps({"collector":c,"progress":page,"ops":o},ensure_ascii=False))
+          VERIFY
