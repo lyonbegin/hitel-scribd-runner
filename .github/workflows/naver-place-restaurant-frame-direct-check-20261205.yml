@@ -30,7 +30,7 @@ jobs:
           assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
           def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
           def visible(f):
-              return f.evaluate("""() => {
+              return f.evaluate(r"""() => {
                 const shown=e=>!!(e.getClientRects().length&&getComputedStyle(e).visibility==='visible');
                 const rows=[...document.querySelectorAll('li')].filter(e=>shown(e)&&e.querySelector('a')&&e.innerText.trim().length>15);
                 const buttons=[...document.querySelectorAll('button,a[role=button]')].filter(shown).map(e=>e.innerText.trim()).filter(t=>/^[1-9][0-9]?$/.test(t)||/^(이전페이지|다음페이지)$/.test(t));
