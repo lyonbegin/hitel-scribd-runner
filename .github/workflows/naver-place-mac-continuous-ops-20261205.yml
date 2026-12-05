@@ -1,0 +1,124 @@
+name: HITEL Naver Place continuous local operations
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-continuous-ops-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  ops:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Verify local workers and install continuous database audit and backup
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -s "$DIR/place-research-v1.sqlite3"
+          test ! -e "$DIR/ops-v1.py"
+          test ! -e "$DIR/ops-stop.json"
+          cat > "$DIR/ops-v1.py" <<'PYTHON_SOURCE'
+          """Continuous local operations: verify worker, schema, queues, source coverage and backups.
+          Never accesses network or browser. Does not restart failed website tasks."""
+          import datetime,json,os,sqlite3,sys,time,fcntl
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          DB=ROOT/"place-research-v1.sqlite3"
+          STOP=ROOT/"ops-stop.json"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def J(v):return json.dumps(v,ensure_ascii=False,separators=(",",":"))
+          def atomic(p,v):
+              t=p.with_suffix(".tmp");t.write_text(J(v),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
+          def load(p):return json.loads(p.read_text(encoding="utf-8"))
+          def age(o,k):
+              try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(o[k])).total_seconds(),2)
+              except Exception:return None
+          def snapshot():
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+                  c.execute("BEGIN")
+                  counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","capture_source","search_page","search_page_member","place_observation","category_node","filter_option","booking_item","menu_observation","schedule_observation","beauty_style","fuel_price","relation_evidence")}
+                  queue=dict(c.execute("SELECT state,count(*) FROM collection_task GROUP BY state"))
+                  milestones=dict(c.execute("SELECT state,count(*) FROM milestones GROUP BY state"))
+                  source_count=c.execute("SELECT COUNT(*) FROM capture_source WHERE filename LIKE '%.jsonl'").fetchone()[0]
+                  detail=c.execute("SELECT COUNT(DISTINCT place_id) FROM place_observation WHERE kind='detail'").fetchone()[0]
+                  missing=c.execute("SELECT COUNT(*) FROM place_identity p WHERE NOT EXISTS(SELECT 1 FROM place_observation o WHERE o.place_id=p.place_id AND o.kind='detail')").fetchone()[0]
+                  checks={"foreign_key_errors":len(c.execute("PRAGMA foreign_key_check").fetchall()),"integrity":c.execute("PRAGMA quick_check").fetchone()[0],"schema_version":c.execute("SELECT max(version) FROM schema_revision").fetchone()[0],"table_count":c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchone()[0]}
+                  contracts={t:[r[1] for r in c.execute("PRAGMA table_info("+t+")")] for t in counts}
+              worker=load(ROOT/"worker-heartbeat.json")
+              monitor=load(ROOT/"progress-watchdog.json")
+              wa=age(worker,"time");ma=age(monitor,"heartbeat_utc")
+              healthy=wa is not None and 0<=wa<=90 and ma is not None and 0<=ma<=90 and checks["foreign_key_errors"]==0 and checks["integrity"]=="ok"
+              task_status={"DB_SCHEMA_CHECK":"COMPLETED" if checks["schema_version"]==2 and checks["table_count"]==39 else "FAILED","QUEUE_AND_IDENTITY_CHECK":"COMPLETED" if checks["foreign_key_errors"]==0 else "FAILED","LOCAL_INGESTION_MONITOR":"RUNNING" if healthy else "FAILED","PC_SOURCE_IMPORT":"PARTIAL" if source_count else "WAITING_LOCAL_INPUT","DETAIL_LINKING":"PARTIAL" if detail else "WAITING_LOCAL_INPUT","LIVE_PROVIDER_COLLECTION":"BLOCKED_PERMISSION_UNVERIFIED","PROVIDER_UI_DIAGNOSTIC":"REVIEW_REQUIRED"}
+              audit={"counts":counts,"queue":queue,"milestones":milestones,"detail_json_ids":detail,"missing_detail_ids":missing,"imported_jsonl_sources":source_count,"checks":checks,"tasks":task_status,"worker":{"pid":worker.get("pid"),"state":worker.get("state"),"heartbeat_age":wa},"progress_monitor":{"pid":monitor.get("pid"),"state":monitor.get("state"),"heartbeat_age":ma},"network_requests":0}
+              return audit,contracts,healthy
+          def backup():
+              dst=ROOT/"ops-backup.sqlite3";tmp=ROOT/"ops-backup.tmp.sqlite3"
+              if dst.exists() and time.time()-dst.stat().st_mtime<3600:return False
+              if tmp.exists():tmp.unlink()
+              with sqlite3.connect(DB.as_uri()+"?mode=ro",uri=True,timeout=10) as c,sqlite3.connect(tmp) as d:
+                  c.backup(d)
+                  assert d.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+              os.chmod(tmp,0o600);tmp.replace(dst);return True
+          def main():
+              os.umask(0o077)
+              with (ROOT/"ops.lock").open("a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  prior=None
+                  while not STOP.exists():
+                      try:
+                          data,contracts,healthy=snapshot()
+                          did_backup=backup() if healthy else False
+                          status={"time":utc(),"pid":os.getpid(),"state":"MONITORING" if healthy else "DEGRADED","backup_created":did_backup,**data}
+                          atomic(ROOT/"ops-status.json",status)
+                          atomic(ROOT/"schema-contract-v2.json",{"version":2,"fields":contracts})
+                          marker=J({"counts":data["counts"],"queue":data["queue"],"tasks":data["tasks"],"checks":data["checks"]})
+                          if marker!=prior or did_backup:
+                              with (ROOT/"ops-events.jsonl").open("a",encoding="utf-8") as f:f.write(J(status)+"\n")
+                              print("OPS_CHANGE "+J(status),flush=True);prior=marker
+                          if "--once" in sys.argv:
+                              assert healthy,"WORKER_OR_MONITOR_UNHEALTHY"
+                              return
+                      except Exception as e:
+                          atomic(ROOT/"ops-status.json",{"time":utc(),"pid":os.getpid(),"state":"ERROR","error":type(e).__name__})
+                          print("OPS_ERROR "+type(e).__name__,flush=True)
+                          if "--once" in sys.argv:raise
+                      time.sleep(15)
+                  atomic(ROOT/"ops-status.json",{"time":utc(),"pid":os.getpid(),"state":"STOPPED"})
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          chmod 700 "$DIR/ops-v1.py"
+          "$PY" -m py_compile "$DIR/ops-v1.py"
+          "$PY" -u "$DIR/ops-v1.py" --once
+          LABEL=com.hitel.naverplace.local-operations
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          test ! -e "$PLIST"
+          "$PY" - "$PLIST" "$PY" "$DIR" "$LABEL" <<'PLIST_SOURCE'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:];p=Path(root)
+          with open(path,'wb') as f:plistlib.dump({'Label':label,'ProgramArguments':[py,'-u',str(p/'ops-v1.py')],'RunAtLoad':True,'KeepAlive':{'SuccessfulExit':False},'ThrottleInterval':30,'WorkingDirectory':root,'StandardOutPath':str(p/'ops.stdout.log'),'StandardErrorPath':str(p/'ops.stderr.log')},f)
+          PLIST_SOURCE
+          chmod 600 "$PLIST"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then exit 1; fi
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          sleep 17
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code' || true
+          "$PY" - "$DIR" <<'VERIFY'
+          import json,datetime,sys,sqlite3
+          from pathlib import Path
+          p=Path(sys.argv[1]);s=json.loads((p/'ops-status.json').read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s['time'])).total_seconds()
+          assert s['state']=='MONITORING' and 0<=age<=30 and s['network_requests']==0
+          assert (p/'ops-backup.sqlite3').is_file()
+          with sqlite3.connect((p/'ops-backup.sqlite3').as_uri()+'?mode=ro',uri=True) as c:assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+          print('CONTINUOUS_OPS_VERIFIED '+json.dumps({'heartbeat_age':age,'backup_verified':True,**s},ensure_ascii=False))
+          VERIFY
