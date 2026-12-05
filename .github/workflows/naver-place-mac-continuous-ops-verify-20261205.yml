@@ -1,0 +1,63 @@
+name: HITEL Naver Place verify continuous ops and portable backup
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-continuous-ops-verify-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Repair backup portability and verify independent local services
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          LABEL=com.hitel.naverplace.local-operations
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid ='
+          "$PY" - "$DIR" <<'PATCH'
+          import os,sys,sqlite3
+          from pathlib import Path
+          p=Path(sys.argv[1]);f=p/'ops-v1.py';s=f.read_text()
+          old='        c.backup(d)\n        assert d.execute("PRAGMA quick_check").fetchone()[0]=="ok"'
+          new='        c.backup(d)\n        d.execute("PRAGMA journal_mode=DELETE")\n        assert d.execute("PRAGMA quick_check").fetchone()[0]=="ok"'
+          assert s.count(old)==1
+          t=p/'ops-v1.patch.tmp';t.write_text(s.replace(old,new));compile(t.read_text(),str(f),'exec');os.chmod(t,0o700);t.replace(f)
+          # Produce a standalone, validated copy from the live DB; never mutate the source.
+          tmp=p/'ops-portable-backup.tmp.sqlite3';assert not tmp.exists()
+          with sqlite3.connect((p/'place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=15) as c:
+              d=sqlite3.connect(tmp)
+              try:
+                  c.backup(d)
+                  mode=d.execute('PRAGMA journal_mode=DELETE').fetchone()[0]
+                  assert mode=='delete' and d.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+              finally:d.close()
+          dest=p/'ops-backup.sqlite3'
+          if dest.exists():
+              oldfile=p/'ops-backup-before-portable-fix.sqlite3';assert not oldfile.exists();dest.replace(oldfile)
+          tmp.replace(dest)
+          with sqlite3.connect(dest.as_uri()+'?mode=ro&immutable=1',uri=True) as c:
+              assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+              print('PORTABLE_BACKUP_VERIFIED',c.execute('select count(*) from place_identity').fetchone()[0])
+          PATCH
+          launchctl kickstart -k "$DOMAIN/$LABEL"
+          sleep 17
+          "$PY" - "$DIR" <<'CHECK'
+          import json,sys,datetime
+          from pathlib import Path
+          p=Path(sys.argv[1]);s=json.loads((p/'ops-status.json').read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s['time'])).total_seconds()
+          assert s['state']=='MONITORING' and 0<=age<=30 and s['checks']['integrity']=='ok'
+          assert s['worker']['heartbeat_age']<=90 and s['progress_monitor']['heartbeat_age']<=90
+          print('OPS_LIVE_VERIFIED '+json.dumps({'ops_age_seconds':age,**s},ensure_ascii=False))
+          CHECK
