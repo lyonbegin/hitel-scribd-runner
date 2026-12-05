@@ -588,7 +588,8 @@ jobs:
               wa=age(worker,"time");ma=age(monitor,"heartbeat_utc");ca=age(collector,"time")
               stop=(ROOT/"site-probe-stop.json").exists();cstate=collector.get("state")
               collector_active=ca is not None and 0<=ca<=90 and cstate in ("RUNNING","WAITING_QUEUE","POLLING") and not stop
-              healthy=wa is not None and 0<=wa<=90 and ma is not None and 0<=ma<=90 and checks["foreign_key_errors"]==0 and checks["integrity"]=="ok" and collector_active
+              db_healthy=checks["foreign_key_errors"]==0 and checks["integrity"]=="ok"
+          healthy=ma is not None and 0<=ma<=90 and db_healthy and collector_active
               task_status={"DB_SCHEMA_CHECK":"COMPLETED" if checks["schema_version"]==3 and checks["table_count"]>=39 else "FAILED","QUEUE_AND_IDENTITY_CHECK":"COMPLETED" if checks["foreign_key_errors"]==0 and checks["integrity"]=="ok" else "FAILED","LOCAL_INGESTION_MONITOR":"RUNNING" if healthy else "DEGRADED","PC_SOURCE_IMPORT":"PARTIAL" if counts["capture_response"] else "WAITING_LOCAL_INPUT","DETAIL_LINKING":"PARTIAL" if detail else "WAITING_LOCAL_INPUT","LIVE_PROVIDER_COLLECTION":"BLOCKED_ACCESS_STOP" if stop else "RUNNING" if collector_active else "WAITING_COLLECTOR","PROVIDER_UI_DIAGNOSTIC":"ACTIVE" if collector_active else "REVIEW_REQUIRED"}
               audit={"counts":counts,"queue":queue,"list_queue":list_queue,"detail_queue":detail_queue,"milestones":milestones,"detail_json_ids":detail,"missing_detail_ids":missing,"imported_jsonl_sources":source_count,"checks":checks,"tasks":task_status,"worker":{"pid":worker.get("pid"),"state":worker.get("state"),"heartbeat_age":wa},"progress_monitor":{"pid":monitor.get("pid"),"state":monitor.get("state"),"heartbeat_age":ma},"collector":{"pid":collector.get("pid"),"state":cstate,"heartbeat_age":ca,"last_progress_age":age(collector,"last_progress_utc"),"current_task":collector.get("current_task"),"last_task":collector.get("last_task")},"network_requests":0}
               return audit,healthy
@@ -606,7 +607,7 @@ jobs:
                   fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);prior=None
                   while not STOP.exists():
                       try:
-                          data,healthy=snapshot();did_backup=backup() if healthy else False
+                          data,healthy=snapshot();did_backup=backup() if data["checks"]["integrity"]=="ok" and data["checks"]["foreign_key_errors"]==0 else False
                           status={"time":utc(),"pid":os.getpid(),"state":"MONITORING" if healthy else "DEGRADED","backup_created":did_backup,**data}
                           atomic(ROOT/"ops-status.json",status)
                           marker=J({"counts":data["counts"],"queue":data["queue"],"tasks":data["tasks"],"checks":data["checks"],"collector":data["collector"]})
@@ -629,10 +630,14 @@ jobs:
           "$PY" "$DIR/ops-v1.py" --once
           LABEL=com.hitel.naverplace.local-operations
           if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-              launchctl kickstart -k "$DOMAIN/$LABEL"
-          else
-              launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist"
+              launchctl bootout "$DOMAIN/$LABEL"
+              for _ in $(seq 1 20); do
+                  if ! /usr/sbin/lsof -nP "$DIR/ops.lock" >/dev/null 2>&1; then break; fi
+                  sleep 1
+              done
+              if /usr/sbin/lsof -nP "$DIR/ops.lock" >/dev/null 2>&1; then echo "OPS_LOCK_STILL_HELD"; exit 1; fi
           fi
+          launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist"
 
           sleep 17
           "$PY" - "$DIR" <<'VERIFY'
