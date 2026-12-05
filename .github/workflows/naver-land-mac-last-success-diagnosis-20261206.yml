@@ -1,0 +1,32 @@
+name: Naver Land last successful checkpoint diagnosis
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-last-success-diagnosis-20261206.yml]
+permissions: {}
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Compare actual latest attempts and local source fingerprints
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$D" <<'PY'
+          import sys,json,sqlite3,datetime,hashlib,os
+          from pathlib import Path
+          d=Path(sys.argv[1]);c=sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row
+          cols=[x[1] for x in c.execute('pragma table_info(capture_attempt)')]
+          print('ATTEMPT_COLUMNS',json.dumps(cols))
+          fields=[k for k in ('attempt_id','task_id','started_at','finished_at','page_no','result','error_code') if k in cols]
+          rows=[dict(x) for x in c.execute('select '+','.join(fields)+' from capture_attempt order by started_at desc limit 12')]
+          print('LAST_ATTEMPTS',json.dumps(rows,ensure_ascii=False))
+          print('LAST_COMPLETED',json.dumps([dict(x) for x in c.execute("select "+','.join(fields)+" from capture_attempt where result='COMPLETED' order by started_at desc limit 5")],ensure_ascii=False))
+          print('LOCAL_FILES',json.dumps({p.name:{'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in [d/'collector-v1.py',d/'collector-v1.1-candidate.py',d/'collector-stop.json',d/'local-error-replay-20261206.json'] if p.is_file()}))
+          print('CURRENT_STOP',(d/'collector-stop.json').read_text())
+          print('CHECK_TIME',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          print('INTEGRITY',c.execute('pragma quick_check').fetchone()[0])
+          PY
