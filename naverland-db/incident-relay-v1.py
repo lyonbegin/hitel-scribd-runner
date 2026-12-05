@@ -60,7 +60,8 @@ def run_incident(p):
 def main():
     os.umask(0o077);OUT.mkdir(mode=0o700,exist_ok=True);DELIVERY.mkdir(mode=0o700,exist_ok=True)
     fd=os.open(str(OUT),os.O_RDONLY)
-    with select.kqueue() as kq:
+    kq=select.kqueue()
+    try:
         kq.control([select.kevent(fd,filter=select.KQ_FILTER_VNODE,flags=select.KQ_EV_ADD|select.KQ_EV_CLEAR,fflags=select.KQ_NOTE_WRITE|select.KQ_NOTE_RENAME|select.KQ_NOTE_EXTEND)],0,None)
         # Process existing incident once, then block on the Mac filesystem event.
         while True:
@@ -68,4 +69,6 @@ def main():
                 try:run_incident(p)
                 except Exception as e:log('INCIDENT_READ_ERROR',error=type(e).__name__)
             kq.control(None,1,None)
+    finally:
+        kq.close();os.close(fd)
 if __name__=='__main__':main()
