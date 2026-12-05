@@ -1,0 +1,64 @@
+name: Naver Land SQLite progress watchdog installation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-sqlite-watchdog-20261205.yml]
+permissions: {}
+jobs:
+  monitor:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Monitor actual SQL writes and worker heartbeat locally
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          PY="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          LABEL=com.hitel.naverland.sqlite-progress-watchdog
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          umask 077
+          cat > "$DIR/sqlite-progress-watchdog.py" <<'WATCHDOG'
+          import json,sqlite3,datetime,os,time
+          from pathlib import Path
+          d=Path.home()/'HITEL-NaverLand'/'database-v1'
+          db=d/'naverland-research-v1.sqlite3'
+          status=d/'sqlite-progress-watchdog.json'
+          events=d/'sqlite-progress-watchdog-events.jsonl'
+          prev=None
+          def utc():return datetime.datetime.now(datetime.timezone.utc)
+          while True:
+              try:
+                  with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=10) as c:
+                      counts={'articles':c.execute('select count(*) from article').fetchone()[0],'list_rows':c.execute('select count(*) from listing_observation').fetchone()[0],'details':c.execute('select count(*) from detail_observation').fetchone()[0],'live_pages':c.execute("select count(*) from response r join source_file s using(source_id) where s.source_kind='live_sqlite_payload' and page_no is not null").fetchone()[0],'task_status':dict(c.execute('select status,count(*) from capture_task group by status')),'detail_status':dict(c.execute('select status,count(*) from detail_task group by status')),'last_sql_commit':c.execute("select max(r.captured_at) from response r join source_file s using(source_id) where s.source_kind='live_sqlite_payload'").fetchone()[0]}
+                      names={r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+                      if 'complex_inventory' in names:counts['complex_markers']=c.execute('select count(*) from complex_inventory').fetchone()[0]
+                  h=json.loads((d/'collector-heartbeat.json').read_text())
+                  age=(utc()-datetime.datetime.fromisoformat(h['time'])).total_seconds()
+                  stop=(d/'collector-stop.json').exists()
+                  state='STOPPED' if stop else ('ACTIVE' if age<=120 and h.get('state')=='RUNNING' else ('STALE' if age>120 else h.get('state')))
+                  o={'time':utc().isoformat(),'pid':os.getpid(),'worker_state':state,'worker_heartbeat_age':age,'worker':h,'progress':counts}
+                  p=status.with_suffix('.tmp');p.write_text(json.dumps(o,ensure_ascii=False));os.chmod(p,0o600);p.replace(status)
+                  if counts!=prev:
+                      with events.open('a') as f:f.write(json.dumps(o,ensure_ascii=False)+'\n')
+                      prev=counts
+              except Exception as e:
+                  with events.open('a') as f:f.write(json.dumps({'time':utc().isoformat(),'error':type(e).__name__})+'\n')
+              time.sleep(15)
+          WATCHDOG
+          "$PY" -m py_compile "$DIR/sqlite-progress-watchdog.py"
+          "$PY" - "$PLIST" "$PY" "$DIR" "$LABEL" <<'PLIST'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:];p=Path(root)
+          v={'Label':label,'ProgramArguments':[py,'-u',str(p/'sqlite-progress-watchdog.py')],'RunAtLoad':True,'KeepAlive':True,'ThrottleInterval':15,'StandardOutPath':str(p/'sqlite-watchdog.stdout.log'),'StandardErrorPath':str(p/'sqlite-watchdog.stderr.log')}
+          with open(path,'wb') as f:plistlib.dump(v,f)
+          PLIST
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then launchctl kickstart -k "$DOMAIN/$LABEL"; else launchctl bootstrap "$DOMAIN" "$PLIST"; fi
+          sleep 17
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code'
+          cat "$DIR/sqlite-progress-watchdog.json"
+          echo
