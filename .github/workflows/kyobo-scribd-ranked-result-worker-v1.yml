@@ -1,0 +1,141 @@
+name: Kyobo independent ranked search result ingestion worker
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-scribd-ranked-result-worker-v1.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install isolated search-result SQL ingestion and test without provider traffic
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          PY="$ROOT/.venv/bin/python"
+          DB="$ROOT/domestic-db"
+          LABEL=com.hitel.kyobo.scribd-result-ingest-v1
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo ALREADY_INSTALLED; exit 1; fi
+          umask 077
+          cat > "$DB/scribd_result_ingest_v1.py" <<'PY'
+          """Ranked metadata ingestion, independently of the catalog collector.
+          Accepts only a supplied ordered DuckDuckGo Korea result envelope, never fetches a search or document page.
+          """
+          import datetime,fcntl,json,os,re,sqlite3,sys,tempfile,time
+          from pathlib import Path
+          from urllib.parse import urlsplit,urlencode
+          import schema_v1 as schema
+          ROOT=Path.home()/"HITEL-Kyobo-mac/domestic-db"
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def atomic(p,data):
+              t=p.with_suffix(".tmp");t.write_text(json.dumps(data,ensure_ascii=False));t.replace(p)
+          def connect(path):
+              c=sqlite3.connect(path,timeout=20);c.execute("PRAGMA foreign_keys=ON");c.execute("PRAGMA busy_timeout=20000");return c
+          def search_url(q):
+              return "https://duckduckgo.com/?"+urlencode({"q":'site:scribd.com/document "'+q+'"',"kl":"kr-kr"})
+          def ingest(db,payload):
+              assert payload.get("provider")=="duckduckgo" and payload.get("region")=="kr-kr","provider/region mismatch"
+              assert payload.get("complete") is True,"incomplete response; not an empty result"
+              key,q=payload["query_key"],payload["query"]
+              assert payload["search_url"]==search_url(q),"search URL mismatch"
+              assert payload.get("observed_at") and payload.get("source_reference"),"missing evidence"
+              dt=datetime.datetime.fromisoformat(payload["observed_at"].replace("Z","+00:00"))
+              assert dt.tzinfo is not None
+              rows=payload["results"];assert isinstance(rows,list) and len(rows)<=100
+              positions=[x["rank"] for x in rows]
+              assert all(type(x) is int and x>0 for x in positions) and positions==sorted(set(positions)),"rank ordering invalid"
+              accepted=[];seen=set()
+              for r in rows:
+                  p=urlsplit(r["url"])
+                  m=re.fullmatch(r"/document/(\d+)(?:/[^?#]*)?",p.path)
+                  if p.scheme!="https" or p.hostname not in ("www.scribd.com","scribd.com") or p.username or p.password or p.port or not m:continue
+                  title=r["title"].strip()
+                  if not title or m[1] in seen:continue
+                  seen.add(m[1])
+                  metadata={"provider":"duckduckgo","region":"kr-kr","provider_rank":r["rank"],"search_url":payload["search_url"],"observed_at":payload["observed_at"],"source_reference":payload["source_reference"]}
+                  accepted.append((key,m[1],len(accepted)+1,title[:1000],"https://www.scribd.com"+p.path,None,None,schema.js(metadata),"not_reviewed"))
+                  if len(accepted)==10:break
+              db.execute("BEGIN IMMEDIATE")
+              try:
+                  job=db.execute("SELECT query,status FROM jobs WHERE query_key=?",(key,)).fetchone()
+                  assert job and job[0]==q,"unknown query"
+                  if job[1] in ("candidates_ready","no_result"):db.rollback();return {"state":"already_processed","saved":0}
+                  assert job[1]=="pending","job not pending"
+                  assert not db.execute("SELECT 1 FROM candidates WHERE query_key=?",(key,)).fetchone(),"existing candidates require review"
+                  db.executemany("INSERT INTO candidates(query_key,document_id,result_rank,title,reader_url,page_count,image_url,metadata_json,match_status) VALUES(?,?,?,?,?,?,?,?,?)",accepted)
+                  state="candidates_ready" if accepted else "no_result"
+                  db.execute("UPDATE jobs SET status=?,attempts=attempts+1,updated_at=?,last_error=NULL,source_document_count=? WHERE query_key=?",(state,now(),len(rows),key))
+                  db.execute("INSERT INTO job_events(query_key,time_utc,event,detail_json) VALUES(?,?,?,?)",(key,now(),"RANKED_SEARCH_IMPORTED",schema.js({"provider":"duckduckgo","region":"kr-kr","saved":len(accepted),"source_reference":payload["source_reference"]})))
+                  db.commit();return {"state":state,"saved":len(accepted)}
+              except BaseException:db.rollback();raise
+          def selftest():
+              with tempfile.TemporaryDirectory() as t:
+                  with connect(Path(t)/"test.sqlite3") as db:
+                      db.executescript(schema.SEARCH_SQL)
+                      key=q="TEST_ONLY"
+                      db.execute("INSERT INTO jobs(query_key,query,status) VALUES(?,?,'pending')",(key,q));db.commit()
+                      p={"provider":"duckduckgo","region":"kr-kr","complete":True,"query_key":key,"query":q,"search_url":search_url(q),"observed_at":now(),"source_reference":"synthetic_selftest_not_real","results":[{"rank":i,"title":"synthetic "+str(i),"url":"https://www.scribd.com/document/"+str(i)} for i in range(1,13)]}
+                      assert ingest(db,p)["saved"]==10
+                      assert ingest(db,p)["state"]=="already_processed"
+                      assert db.execute("SELECT count(*) FROM candidates").fetchone()[0]==10
+                      assert db.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+                      assert not db.execute("PRAGMA foreign_key_check").fetchall()
+                      print("SYNTHETIC_SELFTEST_OK cap=10 idempotence=true isolated_db=true",flush=True)
+          def run():
+              inbox=ROOT/"scribd-ranked-inbox";done=ROOT/"scribd-ranked-imported";bad=ROOT/"scribd-ranked-review"
+              for p in (inbox,done,bad):p.mkdir(mode=0o700,exist_ok=True)
+              with (ROOT/"scribd-ranked-ingest.lock").open("a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  while True:
+                      try:
+                          with connect(ROOT/"scribd.sqlite3") as db:
+                              for f in sorted(inbox.glob("*.json"))[:10]:
+                                  try:
+                                      if f.stat().st_size>1000000:raise ValueError("oversize envelope")
+                                      payload=json.loads(f.read_text());result=ingest(db,payload)
+                                      f.rename(done/(str(time.time_ns())+"-"+f.name))
+                                      print("IMPORTED",schema.js(result),flush=True)
+                                  except sqlite3.OperationalError as e:
+                                      print("SQL_RETRY",type(e).__name__,flush=True);break
+                                  except (ValueError,TypeError,KeyError,AssertionError,sqlite3.IntegrityError) as e:
+                                      f.rename(bad/(str(time.time_ns())+"-"+f.name))
+                                      print("INPUT_REVIEW",type(e).__name__,flush=True)
+                              pending=db.execute("SELECT query_key,query FROM jobs WHERE status='pending' ORDER BY rowid LIMIT 5").fetchall()
+                              atomic(ROOT/"scribd-ranked-next-five.json",[{"query_key":k,"query":q,"search_url":search_url(q),"region":"kr-kr"} for k,q in pending])
+                              states=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+                              atomic(ROOT/"scribd-ranked-ingest-status.json",{"time":now(),"pid":os.getpid(),"state":"WAITING_SEARCH_RESULTS" if pending else "QUEUE_EMPTY","jobs":states,"candidates":db.execute("SELECT count(*) FROM candidates").fetchone()[0],"network_requests":0})
+                      except sqlite3.OperationalError as e:print("SQL_RETRY",type(e).__name__,flush=True)
+                      time.sleep(15)
+          if __name__=="__main__":
+              if "--selftest" in sys.argv:selftest()
+              else:run()
+          PY
+          "$PY" -m py_compile "$DB/scribd_result_ingest_v1.py"
+          "$PY" "$DB/scribd_result_ingest_v1.py" --selftest
+          "$PY" - "$PLIST" "$PY" "$DB" "$LABEL" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          p,py,db,label=sys.argv[1:];root=Path(db)
+          with open(p,"wb") as f:plistlib.dump({"Label":label,"ProgramArguments":[py,"-u",str(root/"scribd_result_ingest_v1.py")],"RunAtLoad":True,"KeepAlive":True,"ThrottleInterval":60,"StandardOutPath":str(root/"scribd-ranked-ingest.stdout.log"),"StandardErrorPath":str(root/"scribd-ranked-ingest.stderr.log")},f)
+          PY
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          sleep 4
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid ='
+          "$PY" - "$DB" <<'PY'
+          import json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          print("SCRIBD_LIVE", (root/"scribd-ranked-ingest-status.json").read_text())
+          print("NEXT_FIVE", (root/"scribd-ranked-next-five.json").read_text())
+          print("KYOBO_UNCHANGED", (root/"collector-status.json").read_text())
+          PY
