@@ -1,0 +1,131 @@
+name: HITEL hospital single detail response diagnostic
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-hospital-detail-diagnostic-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect one normal hospital detail navigation without collecting payloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,json,re,subprocess,sqlite3,fcntl
+          from pathlib import Path
+          from urllib.parse import urlsplit,quote
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          d=base/"database-v1";stop=d/"site-probe-stop.json"
+          assert not stop.exists(),"SITE_REVIEW_REQUIRED"
+          lock=(d/"direct-sql-v5.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"WRONG_PROFILE"
+          def emit(e,**kw):print(json.dumps({"event":e,**kw},ensure_ascii=False),flush=True)
+          def obj(x):return x if isinstance(x,dict) else {}
+          def pid(x):return str(x) if type(x) in (str,int) and re.fullmatch(r"\d{4,20}",str(x)) else None
+          def pathid(url):
+              m=re.search(r"/(\d{4,20})(?:/|$)",urlsplit(url).path)
+              return m.group(1) if m else None
+          def token(x):return x if isinstance(x,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,100}",x) else None
+          query="서울 강서구 등촌동 병원"
+          c=sqlite3.connect("file:"+str(d/"place-research-v1.sqlite3")+"?mode=ro",uri=True)
+          rows=c.execute("""SELECT m.place_id,o.name FROM search_page p JOIN search_page_member m USING(page_id)
+            LEFT JOIN place_observation o ON o.response_id=p.response_id AND o.row_no=m.row_no AND o.kind='list'
+            WHERE p.query_text=? AND p.start_offset=71 ORDER BY p.page_id DESC,m.row_no""",(query,)).fetchall()
+          saved={i for i,n in rows};emit("PRIOR_LIST_EVIDENCE",saved_ids=len(saved),first_saved_id=rows[0][0] if rows else None,first_saved_name=rows[0][1] if rows else None)
+          allowed={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com","m.booking.naver.com"}
+          public={"visitorReviewStats","placeDetail","business","announcements","houseBanners","noticeHouseBanners","aiBriefing","bizItems","restaurantSchedules","bookingItems","menus","menu"}
+          observations=[];denied=[];errors=[];docs=[];phase="search"
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for cx in b.contexts for p in cx.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              def status(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in allowed:return
+                  if r.status in (401,403,429):denied.append(r.status)
+                  if phase=="detail" and r.request.resource_type=="document":
+                      docs.append({"host":u.hostname,"status":r.status,"path":re.sub(r"/\d{4,}(?=/|$)","/{id}",u.path),"id":pathid(r.url)})
+              def guard():
+                  reason="HTTP_"+str(denied[0]) if denied else None
+                  for f in page.frames:
+                      if urlsplit(f.url).hostname not in allowed:continue
+                      if re.search(r"captcha|challenge",f.url,re.I):reason="CHALLENGE"
+                      try:t=f.locator("body").inner_text(timeout=400)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):reason="VISIBLE_RESTRICTION"
+                  if reason:
+                      stop.write_text(json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"reason":reason}))
+                      raise SystemExit("ACCESS_RESTRICTION_STOP")
+              def finished(req):
+                  if phase!="detail" or denied or req.resource_type not in ("xhr","fetch"):return
+                  u=urlsplit(req.url)
+                  if u.hostname not in allowed or not u.path.endswith("/graphql"):return
+                  try:
+                      f=req.frame
+                      if f.page!=page:return
+                      r=req.response()
+                      if not r:return
+                      if r.status!=200 or "json" not in r.headers.get("content-type","").lower():
+                          observations.append({"http":r.status,"json":False});return
+                      if int(r.headers.get("content-length","0") or 0)>2000000:
+                          observations.append({"http":r.status,"size_limited":True});return
+                      data=r.json()
+                      try:post=req.post_data_json
+                      except Exception:post=None
+                      ops=post if isinstance(post,list) else [post]
+                      for j,x in enumerate(data if isinstance(data,list) else [data]):
+                          if not isinstance(x,dict):continue
+                          op=obj(ops[j]) if j<len(ops) else {}
+                          roots={}
+                          for k,v in obj(x.get("data")).items():
+                              if k not in public:continue
+                              detail={"type":type(v).__name__,"top_level_fields":[a for a in obj(v) if token(a) and not re.search(r"user|member|profile|author|writer|nickname|reviewer|token|session|password|email|phone|account|cookie|customer|login",a,re.I)][:60]}
+                              if k in ("visitorReviewStats","placeDetail","business"):
+                                  detail["identity"]={a:pid(obj(v).get(a)) for a in ("id","placeId","businessId") if a in obj(v)}
+                              if isinstance(v,list):detail["count"]=len(v)
+                              roots[k]=detail
+                          if roots or x.get("errors"):
+                              observations.append({"host":u.hostname,"frame":f.name,"frame_id":pathid(f.url),"operation":token(op.get("operationName")) if roots else None,"http":r.status,"graphql_errors":bool(x.get("errors")),"roots":roots})
+                  except Exception as e:errors.append(type(e).__name__)
+              page.context.on("response",status);page.context.on("requestfinished",finished)
+              def wait(seconds):
+                  for _ in range(int(seconds*2)):page.wait_for_timeout(500);guard()
+              page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=22000)
+              f=None;sel="li.DWs4Q.z23xh a.uD1F4.gADnZ"
+              for _ in range(14):
+                  wait(.5);x=page.frame(name="searchIframe")
+                  if x and urlsplit(x.url).hostname=="pcmap.place.naver.com" and x.locator(sel).count():f=x;break
+              assert f,"LIST_FRAME_NOT_FOUND"
+              buttons=[x for x in f.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
+              assert len(buttons)==1,"PAGE2_CONTROL_NOT_UNIQUE"
+              buttons[0].click(timeout=8000);wait(6)
+              assert f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()=="2","PAGE2_NOT_CONFIRMED"
+              links=[x for x in f.locator(sel).all()[:12] if x.is_visible()]
+              assert links,"NO_VISIBLE_TITLE"
+              link=links[0];title=link.locator("span.q2LdB").first.inner_text(timeout=1500).strip()
+              phase="detail";link.click(timeout=10000)
+              entry=None
+              for _ in range(20):
+                  wait(.5);e=page.frame(name="entryIframe")
+                  if e and pathid(e.url):
+                      entry=e
+                      if any("visitorReviewStats" in a.get("roots",{}) for a in observations):break
+              assert entry,"DETAIL_NOT_OPENED"
+              wait(2);p=pathid(entry.url);visible=title in entry.locator("body").inner_text(timeout=2000)
+              stats=[a["roots"]["visitorReviewStats"] for a in observations if "visitorReviewStats" in a.get("roots",{})]
+              matched=[x for x in stats if x.get("identity",{}).get("id")==p]
+              reason="MATCHED_IN_REPRODUCTION" if matched else "ROOT_ABSENT" if not stats else "NULL_ROOT" if all(x["type"]=="NoneType" for x in stats) else "ID_ABSENT_OR_DIFFERENT"
+              emit("HOSPITAL_DIAGNOSTIC",title=title,place_id=p,visible_name_match=visible,in_prior_saved_list=p in saved,first_saved_place_match=bool(rows and rows[0][0]==p),reason=reason,review_stats_count=len(stats),matched=len(matched),responses=observations,document_events=docs,callback_errors=errors,stored_payloads=0)
+          PY
