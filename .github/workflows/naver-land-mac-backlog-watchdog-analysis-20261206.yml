@@ -102,6 +102,25 @@ jobs:
                     out['targets']={'count':len(data),'types':dict(Counter(x.get('type') for x in data)),'hosts':dict(Counter(re.sub(r'^https?://([^/]+).*',r'\\1',x.get('url','')) for x in data if x.get('url')))}
               except Exception as e:out[endpoint+'_error']={'type':type(e).__name__,'message':str(e)[:200]}
             return out
+          def controller_files():
+            import plistlib
+            out={'launch_agents':{},'watchdog_script':{}}
+            base=Path.home()/'Library'/'LaunchAgents'
+            for name in ('com.hitel.naverland.sqlite-collector.plist','com.hitel.naverland.sqlite-progress-watchdog.plist','com.hitel.naverland.progress-watchdog.plist'):
+              p=base/name
+              if not p.exists():out['launch_agents'][name]={'exists':False};continue
+              try:
+                o=plistlib.loads(p.read_bytes())
+                out['launch_agents'][name]={k:o.get(k) for k in ('Label','Program','ProgramArguments','RunAtLoad','KeepAlive','ThrottleInterval','StartInterval','StandardOutPath','StandardErrorPath') if k in o}
+              except Exception as e:out['launch_agents'][name]={'parse_error':type(e).__name__}
+            p=D/'sqlite-progress-watchdog.py'
+            if p.exists():
+              try:
+                lines=p.read_text(errors='replace').splitlines()
+                out['watchdog_script']={'exists':True,'lines':len(lines),'relevant_lines':[{'line':i+1,'text':x.strip()[:300]} for i,x in enumerate(lines) if re.search(r'launchctl|os\\.(_exit|kill)|subprocess|Popen|restart|STOP|heartbeat|stale|terminate|kill\\(',x,re.I)][:100]}
+              except Exception as e:out['watchdog_script']={'read_error':type(e).__name__}
+            else:out['watchdog_script']={'exists':False}
+            return out
           def processes():
             p=subprocess.run(['/bin/ps','-axo','pid=,etime=,stat=,command='],capture_output=True,text=True,timeout=5)
             rows=[x.strip() for x in p.stdout.splitlines() if re.search(r'collector-v1|sqlite-progress-watchdog|com.hitel.naverland.sqlite-collector',x,re.I)]
@@ -109,6 +128,7 @@ jobs:
           safe('watchdog_and_stop',watchdog)
           safe('database_backlog_and_provenance',database)
           safe('launchd_state',launchd)
+          safe('controller_restart_policy',controller_files)
           safe('local_cdp_9777',cdp)
           safe('collector_processes',processes)
           emit('inspection_complete','ok',source_modified=False,db_modified=False,stop_record_modified=False,collector_started=False)
