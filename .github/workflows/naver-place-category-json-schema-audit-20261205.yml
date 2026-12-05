@@ -1,0 +1,193 @@
+name: HITEL public detail field schema audit
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-category-json-schema-audit-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  matrix:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 8
+    steps:
+      - name: Check each category with one search and at most one ordinary business title click
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,json,re,subprocess,time
+          from pathlib import Path
+          from urllib.parse import urlsplit,quote,parse_qs
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          stop=base/"database-v1"/"site-probe-stop.json"
+          assert not stop.exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          categories=["헤어샵","편의점","약국","병원","은행","펜션","캠핑장","쿠폰","음식점","N주문","팝업스토어","호텔","모텔","마트"]
+          selectors={"헤어샵":("li.p0FrU.hpMQd a.ZLKCq.Vhvqp","span.O_Uah"),"편의점":("li.m9OIy a.sX9jf.C9BGD","span.M4IMT"),"약국":("li.wijZm.s1DiO a.uGvfS.l1OFx","span.LXDFi"),"병원":("li.DWs4Q.z23xh a.uD1F4.gADnZ","span.q2LdB"),"은행":("li.VLTHu.OW9LQ a.U70Fj.k4f_J","span.YwYLL"),"펜션":("li.Fh8nG.D5NxL a.Q3okc.bmCpZ","span.moQ_p"),"캠핑장":("li.Fh8nG.D5NxL a.Q3okc.bmCpZ","span.moQ_p"),"쿠폰":("li.NWl8E.jNL72 a.aE1Cy","div.qZCfp")}
+          public_roots={"bizItems","restaurantSchedules","aiBriefing","visitorReviewStats","announcements","noticeHouseBanners","houseBanners","business","placeDetail","restaurant","menus","menu","bookingItems","bookableSchedules","styleImagesAndReviews","placeList","restaurants","openingRestaurants","reverseGeocodingAddr","photoViewer","themeLists"}
+          def field_schema(v):
+              fields={}
+              def walk(x,p,depth):
+                  if depth>8 or len(fields)>=300:return
+                  typ="null" if x is None else "boolean" if isinstance(x,bool) else "integer" if isinstance(x,int) else "number" if isinstance(x,float) else "string" if isinstance(x,str) else "array" if isinstance(x,list) else "object"
+                  fields.setdefault(p,set()).add(typ)
+                  if isinstance(x,dict):
+                      for k,z in x.items():
+                          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}",str(k)):continue
+                          if re.search(r"user|member|profile|author|writer|nickname|reviewer|token|session|password|email|phone|account|cookie|hashed|customer|login",k,re.I):continue
+                          walk(z,p+"."+k,depth+1)
+                  elif isinstance(x,list):
+                      for z in x[:8]:walk(z,p+"[]",depth+1)
+              walk(v,"$",0)
+              return {k:sorted(t) for k,t in fields.items()}
+          def identity_paths(v):
+              # IDs only when equal to the selected public business ID; no unrelated values.
+              paths={}
+              def walk(x,p,depth):
+                  if depth>6:return
+                  if isinstance(x,dict):
+                      for k,z in x.items():
+                          if k in ("id","placeId","businessId","restaurantId") and re.fullmatch(r"[0-9]{4,20}",str(z)):
+                              paths.setdefault(p+"."+k,set()).add(str(z))
+                          elif k in ("base","basicInfo","business","place","restaurant","items","businesses","bookingBusiness","bookingItems","summary","info"):walk(z,p+"."+k,depth+1)
+                  elif isinstance(x,list):
+                      for z in x[:8]:walk(z,p+"[]",depth+1)
+              walk(v,"$",0)
+              return paths
+          observed_ids={}
+          scope="서울 강서구 등촌동"
+          allowed={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com","m.booking.naver.com"}
+          report=base/"place-survey-20261204"/"category-json-schema-audit-20261205.json"
+          results=[];denied=[];events=[];docs=[];phase="search"
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def save():
+              p=report.with_suffix(".tmp");p.write_text(json.dumps({"scope":scope,"results":results,"time":now(),"planned":len(categories)},ensure_ascii=False,indent=2),encoding="utf-8");p.replace(report)
+          def safe_token(x):return x if isinstance(x,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,100}",x) else None
+          def safe_path(u):return re.sub(r"/\d{4,}(?=/|$)","/{id}",u.path)
+          def stop_access(reason):
+              stop.write_text(json.dumps({"time":now(),"reason":reason},ensure_ascii=False))
+              raise SystemExit("ACCESS_RESTRICTION_STOP")
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              page.bring_to_front()
+              def guard():
+                  if denied:stop_access("HTTP_"+str(denied[0]))
+                  if any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):stop_access("challenge")
+                  for f in page.frames:
+                      if urlsplit(f.url).hostname not in allowed:continue
+                      try:t=f.locator("body").inner_text(timeout=400)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):stop_access("visible_restriction")
+              def response(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in allowed:return
+                  if r.status in (401,403,429):denied.append(r.status)
+                  if r.request.resource_type=="document":
+                      docs.append({"phase":phase,"host":u.hostname,"path":safe_path(u),"status":r.status})
+              def finished(req):
+                  if denied or req.resource_type not in ("xhr","fetch"):return
+                  u=urlsplit(req.url)
+                  if u.hostname not in allowed or not u.path.endswith("/graphql"):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      data=r.json();roots={}
+                      for x in data if isinstance(data,list) else [data]:
+                          if not isinstance(x,dict) or not isinstance(x.get("data"),dict):continue
+                          for k,v in x["data"].items():
+                              if not safe_token(k) or k not in public_roots:continue
+                              # Exclude account-specific and reviewer-level data entirely.
+                              if k in ("user","naverTalk","myPlaceProfile","visitorReviews","blogReviews","unifiedCoupons"):continue
+                              roots[k]={"type":type(v).__name__,"count":len(v) if isinstance(v,list) else None,"fields":field_schema(v)}
+                              observed_ids[id(roots[k])]=identity_paths(v)
+                      if not roots:return
+                      ops=[]
+                      if req.method=="POST":
+                          try:raw=req.post_data_json
+                          except Exception:raw=None
+                          for op in raw if isinstance(raw,list) else [raw]:
+                              if isinstance(op,dict) and safe_token(op.get("operationName")) and op["operationName"] not in ("getMyPlaceProfile","getUnifiedCoupons","getVisitorReviews"):
+                                  ops.append(op["operationName"])
+                      events.append({"phase":phase,"host":u.hostname,"operations":ops,"roots":roots})
+                  except Exception:pass
+              page.context.on("response",response);page.context.on("requestfinished",finished)
+              # One normal search and one title click per explicitly requested category.
+              for category in categories:
+                  guard()
+                  q=scope+" "+category
+                  phase="search";events.clear();docs.clear();observed_ids.clear()
+                  result={"category":category,"query":q,"status":"NOT_CONFIRMED","list_path":None,"selected_title":None,"entry_path":None,"visible_name_match":False,"detail_graphql":[]}
+                  try:
+                      r=page.goto("https://map.naver.com/p/search/"+quote(q,safe=""),wait_until="domcontentloaded",timeout=22000)
+                      result["main_http"]=r.status if r else None
+                      frame=None
+                      for _ in range(14):
+                          page.wait_for_timeout(500);guard()
+                          f=page.frame(name="searchIframe")
+                          if f and urlsplit(f.url).hostname=="pcmap.place.naver.com":
+                              try:
+                                  if len(f.locator("body").inner_text(timeout=500))>100:frame=f;break
+                              except Exception:pass
+                      if not frame:
+                          result["status"]="NO_LIST_FRAME"
+                          continue
+                      result["list_path"]=urlsplit(frame.url).path
+                      result["search_graphql"]=[x for x in events if x["phase"]=="search"]
+                      # Only explicitly recognized visible title anchors; no guessed clicks.
+                      selector,sub=selectors.get(category,("li a.YTJkH, li a.place_bluelink, li a:has(.place_bluelink), li a:has(.TYaxT), li a:has(.YwYLL)",None))
+                      links=frame.locator(selector)
+                      candidates=[]
+                      for link in links.all()[:30]:
+                          if not link.is_visible():continue
+                          name=(link.locator(sub).first.inner_text(timeout=800) if sub and link.locator(sub).count() else link.inner_text(timeout=800)).splitlines()[0].strip()
+                          if name and name not in ("저장","예약","더보기","길찾기","전화") and len(name)<=120:
+                              candidates.append((link,name))
+                      result["candidate_title_count"]=len(candidates)
+                      if not candidates:
+                          result["status"]="NO_CONFIRMED_TITLE"
+                          continue
+                      target,title=candidates[0];result["selected_title"]=title
+                      phase="detail";guard();target.click(timeout=10000)
+                      entry=None
+                      for _ in range(20):
+                          page.wait_for_timeout(500);guard()
+                          e=page.frame(name="entryIframe")
+                          if e and re.search(r"/[0-9]{4,20}(?:/|$)",urlsplit(e.url).path):
+                              entry=e
+                              if any(x["phase"]=="detail" and any(k in x["roots"] for k in ("bizItems","placeDetail","restaurantSchedules","visitorReviewStats","business")) for x in events):break
+                      if not entry:
+                          result["status"]="DETAIL_NOT_OPENED"
+                          continue
+                      page.wait_for_timeout(2500);guard()
+                      result["entry_path"]=urlsplit(entry.url).path
+                      txt=entry.locator("body").inner_text(timeout=2500)
+                      result["visible_name_match"]=title in txt or (len(title)>5 and title[:len(title)//2] in txt)
+                      result["status"]="DETAIL_OPENED"
+                      m=re.search(r"/(\d{4,20})(?:/|$)",result["entry_path"])
+                      pid=m.group(1) if m else None
+                      for ev in events:
+                          for k,v in ev["roots"].items():
+                              v["matched_id_paths"]=[p for p,ids in observed_ids.get(id(v),{}).items() if pid and pid in ids]
+                  except Exception as e:
+                      result["status"]="TECHNICAL_FAILURE"
+                      result["error"]=type(e).__name__
+                  finally:
+                      result["detail_graphql"]=[x for x in events if x["phase"]=="detail"]
+                      result["documents"]=list(docs)
+                      results.append(result);save();emit("CATEGORY_RESULT",{"category":category,"status":result["status"],"list_path":result["list_path"],"selected_title":result["selected_title"],"entry_path":result["entry_path"],"visible_name_match":result["visible_name_match"],"error":result.get("error"),"detail_graphql":[{"host":x["host"],"operations":x["operations"],"roots":{k:{"count":v["count"],"field_count":len(v["fields"]),"matched_id_paths":v.get("matched_id_paths",[]),"fields":v["fields"]} for k,v in x["roots"].items()}} for x in result["detail_graphql"]]})
+                  guard()
+                  page.wait_for_timeout(1000)
+          emit("MATRIX_FINISHED",{"planned":len(categories),"tested":len(results),"detail_opened":sum(x["status"]=="DETAIL_OPENED" for x in results),"graphql_detail_seen":sum(bool(x["detail_graphql"]) for x in results)})
+          PY
