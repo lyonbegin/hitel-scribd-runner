@@ -1,0 +1,79 @@
+name: Kyobo DuckDuckGo public rendered DOM inspection
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-ddg-dom-inspection-v1.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Observe one user-provided public search, preserve actual rendered HTML and inspect link structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/com.hitel.kyobo.ddg-search-v1" 2>/dev/null | grep -q 'state = running'; then echo SEARCH_WORKER_ACTIVE; exit 1; fi
+          cd "$ROOT/domestic-db"
+          umask 077
+          "$ROOT/.venv/bin/python" - <<'PY'
+          import datetime,fcntl,hashlib,json,re,time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          import ddg_search_v1 as worker
+          import scribd_result_ingest_v1 as ingest
+          root=Path.cwd()
+          with (root/"ddg-search.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              stop=root/"ddg-search-stop.json"
+              if stop.exists():
+                  reason=json.loads(stop.read_text()).get("reason")
+                  assert reason=="THREE_CONSECUTIVE_SEARCH_ERRORS", "Existing restriction; not proceeding"
+              url=ingest.search_url("어린왕자")
+              worker.refresh_policy(url)
+              dest=root/"ddg-dom-evidence"/datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+              dest.mkdir(parents=True,mode=0o700)
+              with sync_playwright() as pw:
+                  ctx=pw.chromium.launch_persistent_context(str(root/"ddg-search-profile"),channel="chrome",headless=False,locale="ko-KR",accept_downloads=False)
+                  try:
+                      page=ctx.pages[0] if ctx.pages else ctx.new_page()
+                      denied=[]
+                      def response(r):
+                          p=urlsplit(r.url)
+                          if (p.hostname=="duckduckgo.com" or (p.hostname or "").endswith(".duckduckgo.com")) and r.request.resource_type in ("document","xhr","fetch") and r.status in (401,403,429):
+                              denied.append({"host":p.hostname,"path":p.path,"status":r.status})
+                      page.on("response",response)
+                      res=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+                      for i in range(20):
+                          if denied:break
+                          if page.locator('form[action*="anomaly"],iframe[src*="captcha"],[data-testid="challenge"]').count():break
+                          if re.search(r"captcha|access denied|verify you are human|client challenge|보안 확인",page.title(),re.I):break
+                          page.wait_for_timeout(500)
+                      html=page.content()
+                      (dest/"rendered.html").write_text(html,encoding="utf-8")
+                      body=page.locator("body").inner_text(timeout=5000)
+                      anchors=page.locator("a[href]").evaluate_all("""els=>els.filter(a=>a.getClientRects().length).map(a=>({text:(a.innerText||'').trim().slice(0,350),href:a.getAttribute('href'),class:a.className,testid:a.getAttribute('data-testid'),outer:a.outerHTML.slice(0,700)}))""")
+                      restricted=bool(denied) or bool(page.locator('form[action*="anomaly"],iframe[src*="captcha"],[data-testid="challenge"]').count()) or bool(re.search(r"captcha|access denied|verify you are human|client challenge|보안 확인",page.title(),re.I))
+                      # Do not log query tokens, cookies or unrelated browser state.
+                      report={"http":res.status if res else None,"final_host":urlsplit(page.url).hostname,"final_path":urlsplit(page.url).path,"title":page.title(),"html_bytes":len(html.encode()),"html_sha256":hashlib.sha256(html.encode()).hexdigest(),"visible_anchor_count":len(anchors),"previous_selector_count":page.locator('a[data-testid="result-title-a"]').count(),"restricted":restricted,"denied":denied,"body_excerpt":body[:1800]}
+                      (dest/"report.json").write_text(json.dumps(report,ensure_ascii=False))
+                      print("DOM_REPORT",json.dumps(report,ensure_ascii=False),flush=True)
+                      if not restricted:
+                          doc=[a for a in anchors if "scribd.com/document/" in (a["href"] or "").lower()]
+                          print("DOC_ANCHOR_EVIDENCE",json.dumps(doc[:10],ensure_ascii=False),flush=True)
+                          print("VISIBLE_ANCHOR_SHAPES",json.dumps([{"text":a["text"],"host":urlsplit(a["href"] or "").hostname,"path":urlsplit(a["href"] or "").path[:150],"class":a["class"],"testid":a["testid"]} for a in anchors[:30]],ensure_ascii=False),flush=True)
+                      else:
+                          ingest.atomic(stop,{"time":ingest.now(),"reason":"OBSERVED_ACCESS_RESTRICTION","denied":denied})
+                      print("LOCAL_EVIDENCE",str(dest),flush=True)
+                  finally:ctx.close()
+              print("KYOBO_UNCHANGED",(root/"collector-status.json").read_text(),flush=True)
+          PY
