@@ -1,0 +1,95 @@
+name: HITEL Naver Place schema v2 observed data
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-schema-v2-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  schema:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install additive schema, back up DB, test idempotent migration
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -s "$DIR/place-research-v1.sqlite3"
+          test ! -e "$DIR/schema-v2.sql"
+          cat > "$DIR/schema-v2.sql" <<'SQL_SOURCE'
+          -- HITEL schema v2: additive to the existing Mac evidence DB.
+          -- Basis: observed PC placeList/placeDetail/menu/bookingItems/bookableSchedules/
+          -- styleImagesAndReviews/photoViewer/visitorReviewStats/promotionCoupons and geocode.
+          -- Shapes without values are not evidence of records. No guessed cross-namespace joins.
+          PRAGMA foreign_keys=ON;
+          BEGIN IMMEDIATE;
+          CREATE TABLE IF NOT EXISTS schema_revision(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, basis TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS capture_source(source_id INTEGER PRIMARY KEY, sha256 TEXT NOT NULL UNIQUE, filename TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('authorized_input','fixture')), imported_at TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS capture_response(response_id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES capture_source, source_line INTEGER NOT NULL, batch_index INTEGER NOT NULL DEFAULT 0, root TEXT NOT NULL, operation TEXT, endpoint_path TEXT, http_status INTEGER, observed_at TEXT, value_state TEXT NOT NULL CHECK(value_state IN ('observed','shape_only','redacted','not_observed','error')), public_payload_json TEXT CHECK(public_payload_json IS NULL OR json_valid(public_payload_json)), UNIQUE(source_id,source_line,batch_index,root));
+          CREATE TABLE IF NOT EXISTS field_inventory(response_id INTEGER NOT NULL REFERENCES capture_response, json_path TEXT NOT NULL, value_type TEXT NOT NULL, PRIMARY KEY(response_id,json_path,value_type));
+          CREATE TABLE IF NOT EXISTS place_identity(place_id TEXT PRIMARY KEY, first_observed TEXT, last_observed TEXT);
+          CREATE TABLE IF NOT EXISTS place_observation(observation_id INTEGER PRIMARY KEY, place_id TEXT NOT NULL REFERENCES place_identity, response_id INTEGER REFERENCES capture_response, legacy_search_id INTEGER REFERENCES search_observation, kind TEXT NOT NULL CHECK(kind IN ('list','detail','summary','legacy_list')), row_no INTEGER NOT NULL DEFAULT 0, observed_at TEXT, name TEXT, business_type TEXT, road_address TEXT, address TEXT, common_address TEXT, public_phone TEXT, longitude REAL, latitude REAL, distance REAL, has_booking INTEGER CHECK(has_booking IN (0,1)), has_npay INTEGER CHECK(has_npay IN (0,1)), representative_price REAL, price_name TEXT, visitor_review_count INTEGER, visitor_review_score REAL, blog_cafe_review_count INTEGER, description TEXT, public_fields_json TEXT CHECK(public_fields_json IS NULL OR json_valid(public_fields_json)), CHECK(response_id IS NOT NULL OR legacy_search_id IS NOT NULL));
+          CREATE UNIQUE INDEX IF NOT EXISTS uq_place_obs_source ON place_observation(response_id,kind,row_no) WHERE response_id IS NOT NULL;
+          CREATE UNIQUE INDEX IF NOT EXISTS uq_place_obs_legacy ON place_observation(legacy_search_id,row_no) WHERE legacy_search_id IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS ix_place_obs_identity ON place_observation(place_id,kind,observed_at);
+          CREATE TABLE IF NOT EXISTS region_observation(region_obs_id INTEGER PRIMARY KEY, response_id INTEGER REFERENCES capture_response, provider_code TEXT NOT NULL, code_type TEXT, mapping_id TEXT, area0 TEXT, area1 TEXT, area2 TEXT, area3 TEXT, area4 TEXT, longitude REAL, latitude REAL, UNIQUE(response_id,provider_code));
+          CREATE TABLE IF NOT EXISTS category_node(namespace TEXT NOT NULL, path TEXT NOT NULL, code TEXT NOT NULL, parent_path TEXT, label TEXT, response_id INTEGER REFERENCES capture_response, PRIMARY KEY(namespace,path), FOREIGN KEY(namespace,parent_path) REFERENCES category_node(namespace,path));
+          CREATE TABLE IF NOT EXISTS place_category_path(place_id TEXT NOT NULL REFERENCES place_identity, response_id INTEGER NOT NULL REFERENCES capture_response, namespace TEXT NOT NULL, slot TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(place_id,response_id,namespace,slot,path), FOREIGN KEY(namespace,path) REFERENCES category_node(namespace,path));
+          CREATE TABLE IF NOT EXISTS search_page(page_id INTEGER PRIMARY KEY, response_id INTEGER NOT NULL UNIQUE REFERENCES capture_response, query_text TEXT, region_obs_id INTEGER REFERENCES region_observation, category_namespace TEXT, category_path TEXT, start_offset INTEGER, display_count INTEGER, reported_total INTEGER, actual_rows INTEGER, bound_json TEXT CHECK(bound_json IS NULL OR json_valid(bound_json)), termination_state TEXT NOT NULL DEFAULT 'unknown' CHECK(termination_state IN ('unknown','more','terminal','limited')), FOREIGN KEY(category_namespace,category_path) REFERENCES category_node(namespace,path));
+          CREATE TABLE IF NOT EXISTS search_page_member(page_id INTEGER NOT NULL REFERENCES search_page, row_no INTEGER NOT NULL, place_id TEXT NOT NULL REFERENCES place_identity, PRIMARY KEY(page_id,row_no));
+          CREATE TABLE IF NOT EXISTS search_filter(filter_id INTEGER PRIMARY KEY, response_id INTEGER NOT NULL REFERENCES capture_response, filter_key TEXT NOT NULL, label TEXT, selected_value TEXT, separator TEXT, UNIQUE(response_id,filter_key));
+          CREATE TABLE IF NOT EXISTS filter_option(filter_id INTEGER NOT NULL REFERENCES search_filter, option_path TEXT NOT NULL, parent_path TEXT, provider_option_id TEXT, label TEXT, value TEXT, item_count INTEGER, disabled INTEGER CHECK(disabled IN (0,1)), PRIMARY KEY(filter_id,option_path), FOREIGN KEY(filter_id,parent_path) REFERENCES filter_option(filter_id,option_path));
+          CREATE TABLE IF NOT EXISTS place_detail_section(section_id INTEGER PRIMARY KEY, place_id TEXT NOT NULL REFERENCES place_identity, response_id INTEGER NOT NULL REFERENCES capture_response, section_name TEXT NOT NULL, public_value_json TEXT CHECK(public_value_json IS NULL OR json_valid(public_value_json)), UNIQUE(place_id,response_id,section_name));
+          CREATE TABLE IF NOT EXISTS booking_business(business_id TEXT PRIMARY KEY, name TEXT);
+          CREATE TABLE IF NOT EXISTS booking_item(business_id TEXT NOT NULL REFERENCES booking_business, item_id TEXT NOT NULL, PRIMARY KEY(business_id,item_id));
+          CREATE TABLE IF NOT EXISTS booking_item_observation(response_id INTEGER NOT NULL REFERENCES capture_response, business_id TEXT NOT NULL, item_id TEXT NOT NULL, name TEXT, item_type TEXT, time_unit INTEGER, is_npay_used INTEGER, post_paid INTEGER, PRIMARY KEY(response_id,business_id,item_id), FOREIGN KEY(business_id,item_id) REFERENCES booking_item(business_id,item_id));
+          CREATE TABLE IF NOT EXISTS menu_observation(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, provider_menu_id TEXT, option_id TEXT, booking_business_id TEXT REFERENCES booking_business, place_id TEXT REFERENCES place_identity, name TEXT, description TEXT, normal_price REAL, price REAL, sum_price REAL, discount_rate REAL, price_description TEXT, min_booking_count INTEGER, max_booking_count INTEGER, remain_stock INTEGER, has_sub_option INTEGER, price_by_order_type_json TEXT CHECK(price_by_order_type_json IS NULL OR json_valid(price_by_order_type_json)), PRIMARY KEY(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS menu_category_mapping(response_id INTEGER NOT NULL, menu_row_no INTEGER NOT NULL, ordinal INTEGER NOT NULL, category_id TEXT, sort_order INTEGER, PRIMARY KEY(response_id,menu_row_no,ordinal), FOREIGN KEY(response_id,menu_row_no) REFERENCES menu_observation(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS booking_option_observation(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, business_id TEXT, item_id TEXT, option_id TEXT, name TEXT, price REAL, public_fields_json TEXT CHECK(public_fields_json IS NULL OR json_valid(public_fields_json)), PRIMARY KEY(response_id,row_no), FOREIGN KEY(business_id,item_id) REFERENCES booking_item(business_id,item_id));
+          CREATE TABLE IF NOT EXISTS schedule_observation(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, business_id TEXT, item_id TEXT, service_date TEXT, start_time TEXT, is_bookable INTEGER CHECK(is_bookable IN (0,1)), is_scheduled INTEGER CHECK(is_scheduled IN (0,1)), PRIMARY KEY(response_id,row_no), FOREIGN KEY(business_id,item_id) REFERENCES booking_item(business_id,item_id));
+          CREATE TABLE IF NOT EXISTS beauty_style(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, place_id TEXT REFERENCES place_identity, provider_style_id TEXT, sid TEXT, style_num TEXT, title TEXT, gender TEXT, is_popular INTEGER, PRIMARY KEY(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS beauty_style_option(response_id INTEGER NOT NULL, style_row_no INTEGER NOT NULL, ordinal INTEGER NOT NULL, provider_option_id TEXT, category TEXT, name TEXT, PRIMARY KEY(response_id,style_row_no,ordinal), FOREIGN KEY(response_id,style_row_no) REFERENCES beauty_style(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS fuel_price(response_id INTEGER NOT NULL REFERENCES capture_response, place_id TEXT NOT NULL REFERENCES place_identity, ordinal INTEGER NOT NULL, name TEXT, display_name TEXT, short_display_name TEXT, price REAL, is_min_price INTEGER, PRIMARY KEY(response_id,place_id,ordinal));
+          CREATE TABLE IF NOT EXISTS fuel_attribute(response_id INTEGER NOT NULL REFERENCES capture_response, place_id TEXT NOT NULL REFERENCES place_identity, ordinal INTEGER NOT NULL, code TEXT,name TEXT, PRIMARY KEY(response_id,place_id,ordinal));
+          CREATE TABLE IF NOT EXISTS review_summary(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, place_id TEXT REFERENCES place_identity, provider_id TEXT, visitor_reviews_total INTEGER, rating_reviews_total INTEGER, average_rating REAL, image_review_count INTEGER, total_count INTEGER, PRIMARY KEY(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS media_observation(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, place_id TEXT REFERENCES place_identity, provider_media_id TEXT, media_format TEXT, width INTEGER,height INTEGER, display_permission TEXT NOT NULL DEFAULT 'unverified', permitted_url TEXT, PRIMARY KEY(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS promotion_observation(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, place_id TEXT REFERENCES place_identity, coupon_id TEXT, promotion_id TEXT, title TEXT, promotion_title TEXT, coupon_type TEXT, status TEXT, PRIMARY KEY(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS hotel_observation(response_id INTEGER NOT NULL REFERENCES capture_response, row_no INTEGER NOT NULL, place_id TEXT REFERENCES place_identity, room_id TEXT, room_name TEXT, agency_name TEXT, room_total INTEGER, minimum_price REAL, price REAL, PRIMARY KEY(response_id,row_no));
+          CREATE TABLE IF NOT EXISTS relation_evidence(relation_id INTEGER PRIMARY KEY, from_namespace TEXT NOT NULL, from_id TEXT NOT NULL, to_namespace TEXT NOT NULL, to_id TEXT NOT NULL, relation_type TEXT NOT NULL, response_id INTEGER REFERENCES capture_response, verification_state TEXT NOT NULL CHECK(verification_state IN ('candidate','verified','rejected')), evidence_note TEXT NOT NULL, UNIQUE(from_namespace,from_id,to_namespace,to_id,relation_type,response_id));
+          CREATE TABLE IF NOT EXISTS collection_task(task_id TEXT PRIMARY KEY, kind TEXT NOT NULL, scope_json TEXT NOT NULL CHECK(json_valid(scope_json)), state TEXT NOT NULL CHECK(state IN ('PENDING','RUNNING','PARTIAL','COMPLETED','FAILED','BLOCKED')), last_success_offset INTEGER, attempt_count INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS collection_attempt(attempt_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES collection_task, started_at TEXT NOT NULL, finished_at TEXT, result TEXT NOT NULL, response_id INTEGER REFERENCES capture_response, error_code TEXT);
+          CREATE INDEX IF NOT EXISTS ix_collection_task_state ON collection_task(state,kind);
+          CREATE VIEW IF NOT EXISTS v2_verified_place_details AS SELECT * FROM place_observation WHERE kind='detail' AND response_id IS NOT NULL;
+          INSERT OR IGNORE INTO place_identity SELECT place_id,first_observed,last_observed FROM place;
+          INSERT OR IGNORE INTO place_observation(place_id,legacy_search_id,kind,row_no,observed_at,name)
+           SELECT m.place_id,m.observation_id,'legacy_list',m.ordinal,s.observed_at,p.name FROM list_membership m JOIN search_observation s ON s.observation_id=m.observation_id JOIN place p ON p.place_id=m.place_id;
+          INSERT OR IGNORE INTO schema_revision VALUES(2,strftime('%Y-%m-%dT%H:%M:%SZ','now'),'Observed PC JSON fields and verified Mac list evidence; no guessed joins');
+          COMMIT;
+          SQL_SOURCE
+          "$PY" - "$DIR" <<'PYTHON_SOURCE'
+          import datetime,json,sqlite3,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]);db=p/'place-research-v1.sqlite3';backup=p/'place-research-before-v2.sqlite3'
+          assert not backup.exists()
+          c=sqlite3.connect(db,timeout=20);c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA busy_timeout=20000')
+          with sqlite3.connect(backup) as dst:c.backup(dst)
+          before={t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('place','search_observation','list_membership','detail_evidence','milestones')}
+          schema=(p/'schema-v2.sql').read_text()
+          def tables():return sorted(x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"))
+          old=tables();c.executescript(schema);new=tables()
+          def counts():return {t:c.execute('SELECT count(*) FROM "'+t+'"').fetchone()[0] for t in tables()}
+          first=counts();c.executescript(schema);second=counts();assert first==second
+          assert all(second[t]==n for t,n in before.items())
+          assert second['place_identity']==before['place'] and second['place_observation']==before['list_membership']
+          assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok' and not c.execute('PRAGMA foreign_key_check').fetchall()
+          print('SCHEMA_V2 '+json.dumps({'old_tables':len(old),'new_tables':len(new),'added_tables':sorted(set(new)-set(old)),'legacy_preserved':before,'identity_rows':second['place_identity'],'observation_rows':second['place_observation'],'integrity':'ok','repeat_migration_equal':True,'backup':backup.name,'network_requests':0},ensure_ascii=False))
+          print('SCHEMA_COUNTS '+json.dumps(second,ensure_ascii=False))
+          c.close()
+          PYTHON_SOURCE
