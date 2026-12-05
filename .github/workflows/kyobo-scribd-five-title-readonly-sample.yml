@@ -23,7 +23,7 @@ jobs:
           from pathlib import Path
           root=Path.home()/"HITEL-Kyobo-mac/domestic-db"
           with sqlite3.connect((root/"kyobo.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=5) as k,sqlite3.connect((root/"scribd.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=5) as s:
-              rows=k.execute("SELECT identity_key,title,contributor_display,publisher,isbn FROM books ORDER BY identity_key").fetchall()
+              rows=k.execute("SELECT identity_key,title,contributor_display,publisher FROM books ORDER BY identity_key").fetchall()
               byid={r[0]:r for r in rows}
               choices=[];seen=set()
               # Select established, short Korean titles across the queue for a representative smoke test.
@@ -33,7 +33,7 @@ jobs:
                   if not links or links[0] not in byid:continue
                   r=byid[links[0]]
                   if len(q)<3:continue
-                  choices.append(dict(zip(("identity_key","title","author","publisher","isbn"),r),query_key=key,query=q));seen.add(q)
+                  choices.append(dict(zip(("identity_key","title","author","publisher"),r),query_key=key,query=q));seen.add(q)
                   if len(choices)==5:break
               assert len(choices)==5
               print("SAMPLE_TITLES",json.dumps(choices,ensure_ascii=False))
