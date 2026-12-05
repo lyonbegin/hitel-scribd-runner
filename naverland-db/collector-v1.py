@@ -34,6 +34,9 @@ def connect():
     CREATE TABLE IF NOT EXISTS detail_task(article_no TEXT PRIMARY KEY REFERENCES article(article_no),status TEXT NOT NULL DEFAULT 'PENDING',attempt_count INTEGER NOT NULL DEFAULT 0,last_error TEXT,updated_at TEXT);
     CREATE TABLE IF NOT EXISTS collection_snapshot(snapshot_id TEXT PRIMARY KEY,task_id TEXT REFERENCES capture_task(task_id),started_at TEXT NOT NULL,finished_at TEXT,list_terminal INTEGER NOT NULL DEFAULT 0,scope_verified INTEGER NOT NULL DEFAULT 0,last_page INTEGER NOT NULL DEFAULT 0,error TEXT);
     CREATE INDEX IF NOT EXISTS idx_detail_task_status ON detail_task(status);
+    CREATE TABLE IF NOT EXISTS complex_inventory(region_code TEXT REFERENCES region(region_code),marker_id TEXT,observed_at TEXT NOT NULL,marker_json TEXT NOT NULL CHECK(json_valid(marker_json)),viewport_json TEXT NOT NULL CHECK(json_valid(viewport_json)),PRIMARY KEY(region_code,marker_id));
+    CREATE TABLE IF NOT EXISTS complex_collection(region_code TEXT REFERENCES region(region_code),complex_no TEXT,status TEXT NOT NULL,listing_terminal INTEGER NOT NULL DEFAULT 0,last_page INTEGER NOT NULL DEFAULT 0,error TEXT,updated_at TEXT,PRIMARY KEY(region_code,complex_no));
+
     """)
     c.execute("INSERT OR IGNORE INTO detail_task(article_no,status,updated_at) SELECT article_no,'PENDING',? FROM article",(utc(),))
     c.execute("UPDATE detail_task SET status='COMPLETED' WHERE article_no IN (SELECT article_no FROM detail_observation)")
@@ -48,7 +51,7 @@ def identify(c,no,ts):
     c.execute("INSERT OR IGNORE INTO detail_task(article_no,status,updated_at) VALUES(?,'PENDING',?)",(no,ts))
 def response(c,snapshot,kind,payload,meta,code,cat,seq=None):
     ts=utc();raw=J(payload);digest=hashlib.sha256(raw.encode()).hexdigest()
-    ref='sqlite://capture/'+snapshot+'/'+kind+'/'+str(seq or uuid.uuid4())
+    ref='sqlite://capture/'+snapshot+'/'+kind+'/'+str(meta.get('complex_no','region'))+'/'+str(seq or uuid.uuid4())
     old=c.execute('SELECT r.response_id FROM source_file s JOIN response r USING(source_id) WHERE s.relative_path=? AND s.sha256=?',(ref,digest)).fetchone()
     if old:return old[0],False
     sid=add(c,'source_file',{'relative_path':ref,'sha256':digest,'size_bytes':len(raw.encode()),'source_kind':'live_sqlite_payload','guest_status':'verified','captured_at':ts})
@@ -110,7 +113,7 @@ def detail_fail(c,no,reason):
     with c:c.execute("UPDATE detail_task SET status='FAILED',attempt_count=attempt_count+1,last_error=?,updated_at=? WHERE article_no=? AND status!='COMPLETED'",(reason,utc(),no))
 class Guest:
     def __init__(self,b):
-        self.cx=b.new_context();assert not self.cx.cookies();self.pg=self.cx.new_page();self.denied=[];self.lists=[];self.details=[];self.list_start=0;self.filter_signature=None
+        self.cx=b.new_context();assert not self.cx.cookies();self.pg=self.cx.new_page();self.denied=[];self.lists=[];self.details=[];self.list_start=0;self.filter_signature=None;self.markers=[];self.overviews=[]
         self.cx.route('**/*',self.route);self.cx.on('response',self.on_response);self.cx.on('requestfinished',self.done)
     def route(self,r):
         u=urlsplit(r.request.url)
@@ -125,11 +128,17 @@ class Guest:
             r=req.response()
             if not r or r.status!=200 or 'json' not in r.headers.get('content-type','').lower():return
             obj=r.json()
-            if not isinstance(obj,dict):return
             q=parse_qs(u.query)
+            if isinstance(obj,list) and u.path=='/api/complexes/single-markers/2.0':
+                self.markers.append((q,obj));return
+            if not isinstance(obj,dict):return
+            if u.path.startswith('/api/complexes/overview/') and obj.get('complexNo') is not None:
+                self.overviews.append(obj);return
             f={k:q[k][0] for k in ('cortarNo','realEstateType','tradeType','priceType','page') if k in q}
             meta={'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path),'filters':f}
             if isinstance(obj.get('articleList'),list):
+                if u.path.startswith('/api/articles/complex/'):
+                    meta['complex_no']=u.path.rsplit('/',1)[-1]
                 meta.update(rows=len(obj['articleList']),more=obj.get('isMoreData'))
                 self.lists.append((meta,obj['articleList']))
             elif isinstance(obj.get('articleDetail'),dict):
@@ -188,6 +197,48 @@ class Guest:
         if n!=1:raise Incomplete('SCROLL_CONTAINER_NOT_UNIQUE')
         self.pg.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
         return self.wait_list(start,code,seq)
+    def open_complex(self,code,x,y):
+        lat,lon=(x,y) if 37<x<38 and 126<y<128 else (y,x)
+        if not(37<lat<38 and 126<lon<128):raise Incomplete('INVALID_REGION_COORDINATE')
+        nav=self.pg.goto(f'https://{HOST}/complexes?ms={lat},{lon},17',wait_until='domcontentloaded',timeout=30000)
+        self.check()
+        if nav and nav.status>=400:raise Incomplete('COMPLEX_NAVIGATION_FAILED')
+        for _ in range(15):
+            self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',phase='COMPLEX_MARKERS')
+            matches=[(q,a) for q,a in self.markers if q.get('cortarNo')==[code]]
+            if matches:
+                self.dismiss_overlay()
+                q,arr=matches[-1]
+                dom=self.pg.locator('a.marker_complex--apart:visible,button.marker_complex--apart:visible').evaluate_all("es=>es.map(e=>e.id).filter(Boolean)")
+                return q,arr,dom
+        raise Incomplete('COMPLEX_REGION_INVENTORY_NOT_CONFIRMED')
+    def select_complex(self,dom_id,marker_ids):
+        self.check()
+        if not re.fullmatch(r'[\w:-]+',dom_id):raise Incomplete('MARKER_ID_NOT_SAFE')
+        link=self.pg.locator('[id="'+dom_id+'"]:visible')
+        if link.count()!=1:raise Incomplete('VISIBLE_MARKER_NOT_FOUND')
+        before=len(self.lists);ov=len(self.overviews);link.click(timeout=5000)
+        for _ in range(15):
+            self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',phase='COMPLEX_LIST')
+            for m,rows in self.lists[before:]:
+                no=m.get('complex_no')
+                if m['filters'].get('page')=='1' and no in marker_ids and any(str(o.get('complexNo'))==no for o in self.overviews[ov:]):
+                    self.list_start=before;self.filter_signature=self.signature(m)
+                    return no,m,rows
+        raise Incomplete('COMPLEX_ID_LIST_NOT_CONFIRMED')
+    def next_complex(self,no,seq):
+        def hit():
+            matches=[(m,r) for m,r in self.lists[self.list_start:] if m.get('complex_no')==no and m['filters'].get('page')==str(seq) and self.signature(m)==self.filter_signature]
+            return matches[-1] if matches else None
+        if hit():return hit()
+        self.pg.wait_for_timeout(2500);self.check()
+        n=self.pg.evaluate("""() => [...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link')).length""")
+        if n!=1:raise Incomplete('COMPLEX_SCROLL_CONTAINER_NOT_UNIQUE')
+        self.pg.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
+        for _ in range(15):
+            self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',phase='COMPLEX_PAGE')
+            if hit():return hit()
+        raise Incomplete('COMPLEX_PAGE_NOT_CONFIRMED')
     def detail(self,idx,expected):
         beat('RUNNING',phase='DETAIL_CLICK');self.dismiss_overlay();links=self.pg.locator('a.item_link:visible')
         if idx>=links.count():raise Incomplete('VISIBLE_ROW_NOT_FOUND')
@@ -259,24 +310,93 @@ def run_task(c,b,t,smoke=False):
     active_task=None
     if blocked:raise Restricted(err)
     return status,err
+def run_complex_task(c,b,t,smoke=False):
+    global active_task
+    task=t['task_id'];code=t['region_code'];active_task=task;sid=uuid.uuid4().hex;ts=utc()
+    with c:
+        c.execute("UPDATE capture_task SET status='RUNNING',attempt_count=attempt_count+1,updated_at=? WHERE task_id=?",(ts,task))
+        ai=add(c,'capture_attempt',{'task_id':task,'started_at':ts,'result':'RUNNING'})
+        add(c,'collection_snapshot',{'snapshot_id':sid,'task_id':task,'started_at':ts})
+    g=None;error=None;blocked=False;count=0;verified=0
+    try:
+        g=Guest(b);q,arr,dom=g.open_complex(code,float(t['map_x_raw']),float(t['map_y_raw']))
+        markers={str(r['markerId']):r for r in arr if isinstance(r,dict) and r.get('markerId') is not None}
+        allowed={'markerId','markerType','latitude','longitude','complexName','realEstateTypeCode','realEstateTypeName','completionYearMonth','totalDongCount','totalHouseholdCount','minArea','maxArea','dealCount','leaseCount','rentCount','shortTermRentCount','totalArticleCount'}
+        with c:
+            for mid,r in markers.items():
+                c.execute("INSERT INTO complex_inventory VALUES(?,?,?,?,?) ON CONFLICT(region_code,marker_id) DO UPDATE SET observed_at=excluded.observed_at,marker_json=excluded.marker_json,viewport_json=excluded.viewport_json",(code,mid,utc(),J({k:v for k,v in r.items() if k in allowed}),J(q)))
+        emit('COMPLEX_INVENTORY_COMMITTED',task=task,markers=len(markers),visible_controls=len(dom),coverage='viewport_only')
+        if not markers:raise Incomplete('NO_COMPLEX_MARKERS_IN_VIEWPORT')
+        visited=set()
+        for domid in dom:
+            if smoke and verified>=1:break
+            g.check();no=None;seq=0;offset=0
+            try:
+                no,m,rows=g.select_complex(domid,set(markers))
+                if no in visited:continue
+                visited.add(no);verified+=1
+                existing=c.execute('SELECT status FROM complex_collection WHERE region_code=? AND complex_no=?',(code,no)).fetchone()
+                if existing and existing[0]=='LIST_TERMINAL' and not smoke:continue
+                terminal=False
+                while True:
+                    seq=int(m['filters']['page']);m={**m,'verified_region_code':code,'region_proof':'guest marker inventory response'}
+                    saved=store_list(c,sid,t,m,rows);count+=len(saved)
+                    for i,r in enumerate(saved):
+                        article=r['articleNo'];d=c.execute('SELECT status,attempt_count FROM detail_task WHERE article_no=?',(article,)).fetchone()
+                        if d['status']=='COMPLETED' or d['attempt_count']>=2:continue
+                        if smoke and i>0:break
+                        try:dm,obj,visible=g.detail(offset+i,article);store_detail(c,sid,t,dm,obj,article,visible)
+                        except Restricted:raise
+                        except Exception as e:detail_fail(c,article,str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__)
+                        g.pg.wait_for_timeout(1500);g.check()
+                    offset+=len(saved)
+                    if m['more'] is False:terminal=True;break
+                    if smoke:break
+                    if m['more'] is not True:raise Incomplete('COMPLEX_TERMINAL_FLAG_UNKNOWN')
+                    m,rows=g.next_complex(no,seq+1)
+                with c:c.execute("INSERT INTO complex_collection VALUES(?,?,?,?,?,?,?) ON CONFLICT(region_code,complex_no) DO UPDATE SET status=excluded.status,listing_terminal=excluded.listing_terminal,last_page=excluded.last_page,error=excluded.error,updated_at=excluded.updated_at",(code,no,'LIST_TERMINAL' if terminal else 'PARTIAL',int(terminal),seq,None,utc()))
+                emit('COMPLEX_LIST_COMMITTED',task=task,pages=seq,terminal=terminal,rows=offset)
+            except Restricted:raise
+            except Exception as e:
+                reason=str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__
+                if no:
+                    with c:c.execute("INSERT INTO complex_collection VALUES(?,?,?,?,?,?,?) ON CONFLICT(region_code,complex_no) DO UPDATE SET status=excluded.status,error=excluded.error,updated_at=excluded.updated_at",(code,no,'PARTIAL',0,seq,reason,utc()))
+                emit('COMPLEX_MARKER_FAILED',task=task,error=reason)
+        error='MAP_VIEWPORT_COVERAGE_UNVERIFIED'
+    except Restricted as e:
+        blocked=True;error=str(e);atomic(STOP,{'time':utc(),'reason':error,'task':task})
+    except Exception as e:error=str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__
+    finally:
+        if g:
+            try:g.close()
+            except Exception:pass
+    status='BLOCKED' if blocked else ('PARTIAL' if verified or count else 'FAILED')
+    with c:
+        c.execute('UPDATE collection_snapshot SET finished_at=?,error=? WHERE snapshot_id=?',(utc(),error,sid))
+        c.execute('UPDATE capture_task SET status=?,last_error=?,updated_at=? WHERE task_id=?',(status,error,utc(),task))
+        c.execute('UPDATE capture_attempt SET finished_at=?,result=?,error_code=? WHERE attempt_id=?',(utc(),status,error,ai))
+    emit('COMPLEX_TASK_END',task=task,status=status,verified_markers=verified,rows=count,error=error)
+    beat('BLOCKED' if blocked else 'IDLE');active_task=None
+    if blocked:raise Restricted(error)
+    return status,error
 def main():
     if STOP.exists():beat('STOPPED');return
-    c=connect();smoke=('--smoke' in sys.argv or '--smoke-page2' in sys.argv)
+    c=connect();smoke=('--smoke' in sys.argv or '--smoke-page2' in sys.argv or '--complex-smoke' in sys.argv)
     # Interrupted work remains recoverable; no duplicate identity rows.
     with c:c.execute("UPDATE capture_task SET status='PARTIAL',last_error='INTERRUPTED',updated_at=? WHERE status='RUNNING'",(utc(),))
     beat('STARTING')
-    query="""SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.status IN ('PENDING','PARTIAL','FAILED') AND t.attempt_count<3 ORDER BY CASE WHEN t.task_id='1150010100:offices' THEN 0 WHEN t.category='complexes' THEN 2 ELSE 1 END,t.region_code,t.category"""
+    query="""SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.status IN ('PENDING','PARTIAL','FAILED') AND t.attempt_count<3 ORDER BY CASE WHEN t.task_id='1150010100:offices' THEN 0 ELSE 1 END,t.region_code,t.category"""
     with sync_playwright() as p:
         b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
         for round_no in range(1 if smoke else 3):
             if STOP.exists():break
-            tasks=c.execute("SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:offices'" if smoke else query).fetchall()
+            tasks=c.execute("SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:complexes'" if '--complex-smoke' in sys.argv else "SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:offices'" if smoke else query).fetchall()
             emit('QUEUE_READY',tasks=len(tasks),smoke=smoke,round=round_no+1)
             if not tasks:break
             fails=0
             for task in tasks:
                 if STOP.exists():break
-                try:status,err=run_task(c,b,task,smoke)
+                try:status,err=(run_complex_task(c,b,task,smoke) if task['category']=='complexes' else run_task(c,b,task,smoke))
                 except Restricted:break
                 fails=fails+1 if status=='FAILED' else 0
                 if fails>=5:
