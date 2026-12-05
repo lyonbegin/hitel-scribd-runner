@@ -1,0 +1,28 @@
+name: Naver Land live SQLite status report 2
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-db-live-status-20261205-report2.yml]
+permissions: {}
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read database and watchdog state without site requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import sqlite3,json,sys,datetime
+          from pathlib import Path
+          p=Path(sys.argv[1]);now=datetime.datetime.now(datetime.timezone.utc)
+          c=sqlite3.connect((p/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True)
+          h=json.loads((p/'collector-heartbeat.json').read_text())
+          w=json.loads((p/'sqlite-progress-watchdog.json').read_text())
+          result={'time':now.isoformat(),'heartbeat':h,'heartbeat_age':(now-datetime.datetime.fromisoformat(h['time'])).total_seconds(),'watchdog':w,'watchdog_age':(now-datetime.datetime.fromisoformat(w['time'])).total_seconds(),'stop':json.loads((p/'collector-stop.json').read_text()) if (p/'collector-stop.json').exists() else None,'articles':c.execute('SELECT count(*) FROM article').fetchone()[0],'rows':c.execute('SELECT count(*) FROM listing_observation').fetchone()[0],'details':c.execute('SELECT count(*) FROM detail_observation').fetchone()[0],'tasks':dict(c.execute('SELECT status,count(*) FROM capture_task GROUP BY status')),'detail_status':dict(c.execute('SELECT status,count(*) FROM detail_task GROUP BY status')),'live_pages':c.execute("SELECT count(*) FROM response r JOIN source_file s USING(source_id) WHERE s.source_kind='live_sqlite_payload' AND page_no IS NOT NULL").fetchone()[0],'last_commit':c.execute("SELECT max(r.captured_at) FROM response r JOIN source_file s USING(source_id) WHERE s.source_kind='live_sqlite_payload'").fetchone()[0],'recent_tasks':c.execute("SELECT task_id,status,last_success_page,terminal_observed,last_error,updated_at FROM capture_task WHERE status!='PENDING' ORDER BY updated_at DESC LIMIT 12").fetchall(),'integrity':c.execute('PRAGMA quick_check').fetchone()[0]}
+          print('LIVE_REPORT '+json.dumps(result,ensure_ascii=False))
+          PY
+          tail -n 12 "$DIR/collector.stdout.log"
