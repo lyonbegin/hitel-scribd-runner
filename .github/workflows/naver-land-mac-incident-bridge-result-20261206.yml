@@ -1,0 +1,33 @@
+name: Naver Land incident bridge result verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-incident-bridge-result-20261206.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read already submitted request without duplicate submission
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import json,sys,urllib.request,hashlib,datetime,os
+          from pathlib import Path
+          d=Path(sys.argv[1]);iid='fbc423b876c12d3205b4';p=d/'incident-delivery'/(iid+'.json');o=json.loads(p.read_text())
+          job=o['job_id'];url='https://ai-unni-participant.fly.dev/integrations/v1/public/jobs/'+job
+          with urllib.request.urlopen(url,timeout=20) as r:v=json.load(r)
+          print('REMOTE_STATUS',json.dumps({k:v.get(k) for k in ('status','result_ready','verified_live','chatgpt_send_confirmed','assistant_reply_observed','error')}))
+          if v.get('status')=='completed' and v.get('verified_live') and v.get('chatgpt_send_confirmed') and v.get('assistant_reply_observed') and v.get('result_text'):
+              result=v['result_text'];dest=d/'incident-delivery'/(iid+'.response.json')
+              raw={'incident_id':iid,'job_id':job,'verified_live':True,'response_text':result,'sha256':hashlib.sha256(result.encode()).hexdigest(),'received_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'executable':False}
+              def save(p,o):
+                  t=p.with_suffix('.tmp');t.write_text(json.dumps(o,ensure_ascii=False));os.chmod(t,0o600);t.replace(p)
+              save(dest,raw);o.update(status='COMPLETED',verified_live=True,result_path=dest.name);save(p,o)
+              print('INCIDENT_RESULT_RECOVERED',json.dumps({'job_id':job,'response_bytes':len(result.encode()),'sha256':raw['sha256']}))
+          PY
+          launchctl print "gui/$(id -u)/com.hitel.naverland.incident-relay" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
