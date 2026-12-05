@@ -1,0 +1,43 @@
+name: Naver Land live incident and DB status report
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-incident-relay-status-20261206-report.yml]
+permissions: {}
+jobs:
+  report:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read existing incident delivery and SQLite status without initiating collection or new AI jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import json,sys,sqlite3,datetime,urllib.request
+          from pathlib import Path
+          d=Path(sys.argv[1]);now=datetime.datetime.now(datetime.timezone.utc)
+          def read(p):
+              return json.loads(p.read_text()) if p.exists() else None
+          w=read(d/'sqlite-progress-watchdog.json')
+          states=[]
+          for p in sorted((d/'incident-delivery').glob('*.json')):
+              if p.name.endswith('.response.json'):continue
+              o=read(p);v={k:o.get(k) for k in ('incident_id','job_id','status','error','remote_status','verified_live','time')}
+              if o.get('job_id'):
+                  try:
+                      with urllib.request.urlopen('https://ai-unni-participant.fly.dev/integrations/v1/public/jobs/'+o['job_id'],timeout=12) as r:a=json.load(r)
+                      v['remote']={k:a.get(k) for k in ('status','result_ready','verified_live','chatgpt_send_confirmed','assistant_reply_observed','error')}
+                      if a.get('verified_live') and a.get('result_text'):v['response_bytes']=len(a['result_text'].encode())
+                  except Exception as e:v['remote_error']=type(e).__name__
+              states.append(v)
+          c=sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True)
+          o={'now':now.isoformat(),'worker':read(d/'collector-heartbeat.json'),'watchdog':w,'stop':read(d/'collector-stop.json'),'incidents':states,'articles':c.execute('select count(*) from article').fetchone()[0],'details':c.execute('select count(*) from detail_observation').fetchone()[0],'tasks':dict(c.execute('select status,count(*) from capture_task group by status')),'integrity':c.execute('pragma quick_check').fetchone()[0]}
+          print('CURRENT_REPORT '+json.dumps(o,ensure_ascii=False))
+          PY
+          for LABEL in com.hitel.naverland.incident-relay com.hitel.naverland.incident-outbox com.hitel.naverland.sqlite-progress-watchdog; do
+            echo "$LABEL"
+            launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          done
