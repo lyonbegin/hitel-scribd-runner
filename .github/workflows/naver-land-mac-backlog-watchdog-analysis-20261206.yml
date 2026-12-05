@@ -59,6 +59,8 @@ jobs:
             out['complex_collection_status']=dict(c.execute("SELECT status,COUNT(*) FROM complex_collection GROUP BY status"))
             out['complex_coverage_by_region']=[dict(r) for r in c.execute("SELECT ci.region_code,COUNT(*) marker_count,COUNT(cc.complex_no) visited_count,SUM(CASE WHEN cc.status='LIST_TERMINAL' THEN 1 ELSE 0 END) terminal_count,SUM(CASE WHEN cc.status='PARTIAL' THEN 1 ELSE 0 END) partial_count,SUM(CASE WHEN cc.complex_no IS NULL THEN 1 ELSE 0 END) unvisited_count FROM complex_inventory ci LEFT JOIN complex_collection cc ON cc.region_code=ci.region_code AND cc.complex_no=ci.marker_id GROUP BY ci.region_code ORDER BY unvisited_count DESC,ci.region_code LIMIT 40")]
             out['unvisited_complex_marker_samples']=[dict(r) for r in c.execute("SELECT ci.region_code,ci.marker_id FROM complex_inventory ci LEFT JOIN complex_collection cc ON cc.region_code=ci.region_code AND cc.complex_no=ci.marker_id WHERE cc.complex_no IS NULL ORDER BY ci.region_code,ci.marker_id LIMIT 40")]
+            inventory={(str(r[0]),str(r[1])) for r in c.execute('SELECT region_code,marker_id FROM complex_inventory')}
+            collections={(str(r[0]),str(r[1])) for r in c.execute('SELECT region_code,complex_no FROM complex_collection')}
             reasons=Counter();by_category=Counter();samples=[]
             q="SELECT r.response_id,r.region_code,r.category,r.page_no,r.endpoint_path,r.row_count,r.metadata_json FROM response r JOIN capture_payload p USING(response_id) WHERE r.page_no IS NOT NULL ORDER BY r.response_id"
             for row in c.execute(q):
@@ -67,15 +69,20 @@ jobs:
                 reason='metadata_invalid';meta={}
               else:
                 f=meta.get('filters',{}) if isinstance(meta,dict) else {}
-                code=f.get('cortarNo');page=f.get('page')
-                if not isinstance(f,dict) or not f:reason='filters_missing'
-                elif code is None:reason='region_missing'
-                elif str(code)!=str(row['region_code']):reason='region_mismatch'
-                elif page is None:reason='page_missing'
-                elif str(page)!=str(row['page_no']):reason='page_mismatch'
-                else:reason='exact_region_page'
+                if row['category']=='complexes':
+                  no=str(meta.get('complex_no') or '')
+                  proof=(str(meta.get('verified_region_code') or '')==str(row['region_code']) and meta.get('region_proof')=='guest marker inventory response')
+                  reason='verified_complex_marker' if no and proof and (str(row['region_code']),no) in inventory and (str(row['region_code']),no) in collections else 'complex_proof_missing'
+                else:
+                  code=f.get('cortarNo');page=f.get('page')
+                  if not isinstance(f,dict) or not f:reason='filters_missing'
+                  elif code is None:reason='region_missing'
+                  elif str(code)!=str(row['region_code']):reason='region_mismatch'
+                  elif page is None:reason='page_missing'
+                  elif str(page)!=str(row['page_no']):reason='page_mismatch'
+                  else:reason='exact_region_page'
               reasons[reason]+=1;by_category[(row['category'],reason)]+=1
-              if reason!='exact_region_page' and len(samples)<80:
+              if reason not in ('exact_region_page','verified_complex_marker') and len(samples)<80:
                 f=meta.get('filters',{}) if isinstance(meta,dict) else {}
                 samples.append({'response_id':row['response_id'],'region':row['region_code'],'category':row['category'],'db_page':row['page_no'],'path':row['endpoint_path'],'filter_region':f.get('cortarNo'),'filter_page':f.get('page'),'realEstateType':f.get('realEstateType'),'tradeType':f.get('tradeType'),'priceType':f.get('priceType'),'rows':row['row_count'],'reason':reason})
             out['saved_response_provenance']={'total':sum(reasons.values()),'by_reason':dict(reasons),'by_category_reason':[{'category':k[0],'reason':k[1],'count':v} for k,v in sorted(by_category.items())],'unmatched_samples':samples[:40]}
