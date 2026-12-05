@@ -88,7 +88,7 @@ jobs:
                 "component_states":dict(c.execute("SELECT state,count(*) FROM v9_component_status GROUP BY state"))})
               return m
           def main():
-              lock=(ROOT/"direct-sql-v5.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              lock=(ROOT/"place-db-writer.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
               c=q.db(ROOT/"place-research-v1.sqlite3")
               backup=ROOT/"place-research-before-evidence-v9.sqlite3"
               if not backup.exists():
