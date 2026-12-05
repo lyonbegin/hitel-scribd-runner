@@ -35,7 +35,7 @@ jobs:
             try: emit(name,'ok',data=fn())
             except Exception as e: emit(name,'error',error_type=type(e).__name__,error=str(e)[:500])
           def git_blob_sha(b):
-            return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\\0'+b).hexdigest()
+            return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
           def read_json(p):
             if not p.exists(): return {'exists':False}
             try:
@@ -55,7 +55,7 @@ jobs:
               b=p.read_bytes()
               actual=git_blob_sha(b)
               st=p.stat()
-              out[name]={'exists':True,'bytes':len(b),'lines':b.count(b'\\n')+1,'git_blob_sha':actual,'expected_git_blob':expected,'matches_branch_source':actual==expected,'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat()}
+              out[name]={'exists':True,'bytes':len(b),'lines':b.count(b'\n')+1,'git_blob_sha':actual,'expected_git_blob':expected,'matches_branch_source':actual==expected,'mtime':datetime.datetime.fromtimestamp(st.st_mtime,datetime.timezone.utc).isoformat()}
             return out
           def local_status():
             names=['naverland-research-v1.sqlite3','research-profile-20261206.sqlite3','collector-stop.json','collector-heartbeat.json','sqlite-progress-watchdog.json','sqlite-progress-watchdog-events.jsonl','collector.stdout.log','collector.stderr.log']
