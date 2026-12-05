@@ -631,7 +631,15 @@ jobs:
           "$PY" "$DIR/ops-v1.py" --once
           LABEL=com.hitel.naverplace.local-operations
           if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
-              launchctl bootout "$DOMAIN/$LABEL"
+              launchctl bootout "$DOMAIN/$LABEL" || true
+              OPS_PID="$(/usr/sbin/lsof -t "$DIR/ops.lock" 2>/dev/null | head -n 1 || true)"
+              if [ -n "$OPS_PID" ]; then
+                  OPS_CMD="$(ps -p "$OPS_PID" -o command= || true)"
+                  case "$OPS_CMD" in
+                      *"$DIR/ops-v1.py"*) kill -TERM "$OPS_PID" ;;
+                      *) echo "UNEXPECTED_OPS_LOCK_OWNER"; exit 1 ;;
+                  esac
+              fi
               for _ in $(seq 1 20); do
                   if ! /usr/sbin/lsof -nP "$DIR/ops.lock" >/dev/null 2>&1; then break; fi
                   sleep 1
