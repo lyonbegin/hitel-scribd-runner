@@ -1,0 +1,37 @@
+name: Naver Land Web2API bridge verified acknowledgement smoke
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-web2api-bridge-smoke-20261206.yml]
+permissions: {}
+jobs:
+  smoke:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Submit one inert nonce to existing authorized bridge and verify AI completion
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import urllib.request,json,time,uuid
+          base='https://ai-unni-participant.fly.dev/integrations/v1/public'
+          task='artemis-web2-20261129'
+          nonce='WATCHDOG_ACK_'+uuid.uuid4().hex[:12]
+          rid='naverland-bridge-smoke-'+uuid.uuid4().hex
+          def call(path,body=None):
+              req=urllib.request.Request(base+path,data=json.dumps(body).encode() if body else None,headers={'Content-Type':'application/json'} if body else {})
+              with urllib.request.urlopen(req,timeout=15) as r:return r.status,json.load(r)
+          status,o=call('/isolated/tasks/'+task+'/chat',{'request_id':rid,'room_name':'naverland-watchdog-connectivity-smoke','text':'This is a harmless connectivity test. Reply with exactly '+nonce+' and do not perform any other action.'})
+          job=o['job_id'];print('BRIDGE_SUBMISSION',status,job,flush=True)
+          previous=None
+          for _ in range(35):
+              time.sleep(3);status,o=call('/jobs/'+job)
+              if o.get('status')!=previous:
+                  print('BRIDGE_JOB',json.dumps({k:o.get(k) for k in ('status','result_ready','verified_live','chatgpt_send_confirmed','assistant_reply_observed','error')},ensure_ascii=False),flush=True);previous=o.get('status')
+              if o.get('status') in ('completed','failed','abandoned','stalled'):break
+          verified=bool(o.get('verified_live') and o.get('chatgpt_send_confirmed') and o.get('assistant_reply_observed') and o.get('result_text','').strip()==nonce)
+          print('BRIDGE_ACK_VERIFIED',verified)
+          assert verified,'BRIDGE_AI_ACK_NOT_CONFIRMED'
+          PY
