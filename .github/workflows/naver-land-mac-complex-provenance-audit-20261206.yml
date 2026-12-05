@@ -1,0 +1,57 @@
+name: Naver Land complex response provenance audit (read-only)
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-complex-provenance-audit-20261206.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Verify complex article lists against local region marker inventory
+        shell: bash
+        run: |
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import sqlite3,json,datetime
+          from pathlib import Path
+          from collections import Counter
+          D=Path.home()/'HITEL-NaverLand'/'database-v1';DB=D/'naverland-research-v1.sqlite3'
+          def emit(event,**kw):print('COMPLEX_PROVENANCE '+json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'event':event,**kw},ensure_ascii=False,default=str),flush=True)
+          try:
+            c=sqlite3.connect(DB.as_uri()+'?mode=ro',uri=True,timeout=3);c.execute('PRAGMA query_only=ON');c.row_factory=sqlite3.Row
+            inv={(r['region_code'],str(r['marker_id'])) for r in c.execute('SELECT region_code,marker_id FROM complex_inventory')}
+            coll={(r['region_code'],str(r['complex_no'])):r['status'] for r in c.execute('SELECT region_code,complex_no,status FROM complex_collection')}
+            totals=Counter();by_region=Counter();bad=[]
+            rows=c.execute("SELECT response_id,region_code,category,page_no,endpoint_path,row_count,metadata_json FROM response WHERE category='complexes' ORDER BY response_id").fetchall()
+            for r in rows:
+              totals['responses']+=1
+              try:m=json.loads(r['metadata_json'])
+              except Exception:
+                totals['metadata_invalid']+=1;continue
+              f=m.get('filters',{}) if isinstance(m,dict) else {}
+              no=str(m.get('complex_no') or r['endpoint_path'].rsplit('/',1)[-1])
+              if no in ('','{id}'):no=''
+              proof_code=str(m.get('verified_region_code') or '')
+              proof=m.get('region_proof')
+              has_inventory=(str(r['region_code']),no) in inv if no else False
+              has_collection=(str(r['region_code']),no) in coll if no else False
+              checks={
+                'complex_no_present':bool(no),
+                'verified_region_matches':proof_code==str(r['region_code']),
+                'marker_proof_label':proof=='guest marker inventory response',
+                'inventory_marker_exists':has_inventory,
+                'complex_collection_exists':has_collection,
+              }
+              for k,v in checks.items():
+                totals[k+('_yes' if v else '_no')]+=1
+              if all(checks.values()):totals['fully_verified']+=1
+              else:
+                totals['not_fully_verified']+=1
+                if len(bad)<30:bad.append({'response_id':r['response_id'],'region':r['region_code'],'page':r['page_no'],'path':r['endpoint_path'],'rows':r['row_count'],'complex_no':no,'filters_region':f.get('cortarNo'),'verified_region_code':proof_code,'region_proof':proof,'inventory_exists':has_inventory,'collection_status':coll.get((str(r['region_code']),no)),'checks':checks})
+              by_region[str(r['region_code'])]+=1
+            emit('summary',total=len(rows),counts=dict(totals),inventory_markers=len(inv),complex_collections=len(coll),by_region=dict(by_region),unverified_samples=bad,quick_check=c.execute('PRAGMA quick_check').fetchone()[0])
+            c.close()
+          except Exception as e:emit('error',error_type=type(e).__name__,error=str(e)[:500])
+          PY
