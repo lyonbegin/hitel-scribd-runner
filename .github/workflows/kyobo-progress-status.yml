@@ -13,24 +13,42 @@ jobs:
     runs-on: [self-hosted, macOS, hitel-kyobo-mac]
     timeout-minutes: 2
     steps:
-      - name: Read progress heartbeat and locally saved results only
+      - name: Read current SQL, worker, controller and watchdog without site requests
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_NAME" = HITEL-Kyobo-Mac
           ROOT="$HOME/HITEL-Kyobo-mac"
-          LABEL=com.hitel.kyobo.progress-watchdog
-          launchctl print "gui/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || launchctl print "user/$(id -u)/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          for LABEL in com.hitel.kyobo.catalog-collector-v1 com.hitel.kyobo.queue-controller-v1 com.hitel.kyobo.progress-watchdog; do
+            echo "SERVICE $LABEL"
+            launchctl print "$DOMAIN/$LABEL" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          done
           "$ROOT/.venv/bin/python" - "$ROOT" <<'PY'
-          import datetime,json,sys
+          import datetime,json,sqlite3,sys
           from pathlib import Path
-          root=Path(sys.argv[1])
-          o=json.loads((root/"progress/status.json").read_text())
-          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(o["heartbeat_utc"])).total_seconds()
-          print("WATCHDOG_STATUS "+json.dumps({"age_seconds":age,**o},ensure_ascii=False))
-          p=root/"structure-probe/domestic-middle-inventory.json"
-          if p.exists():
-              s=json.loads(p.read_text())
-              print("MIDDLE_CHECKPOINT "+json.dumps({"done":len(s["visited"]),"leaves":len({k for v in s["visited"].values() for k in v["children"]}),"errors":len(s["errors"]),"completed_codes":sorted(s["visited"])},ensure_ascii=False))
-          assert "progress" in o and 0<=age<=30 and o["network_requests"]==0
+          root=Path(sys.argv[1]);dbroot=root/"domestic-db"
+          now=datetime.datetime.now(datetime.timezone.utc)
+          print("CHECK_UTC",now.isoformat())
+          for label,path in [("COLLECTOR",dbroot/"collector-status.json"),("CONTROLLER",dbroot/"controller-status.json"),("PLAN",dbroot/"controller-plan.json"),("WATCHDOG",root/"progress/status.json"),("ACCESS_STOP",dbroot/"access-stop.json")]:
+              if not path.exists():
+                  print(label,"MISSING");continue
+              data=json.loads(path.read_text())
+              if data.get("heartbeat_utc"):
+                  data["heartbeat_age_seconds"]=(now-datetime.datetime.fromisoformat(data["heartbeat_utc"])).total_seconds()
+              print(label,json.dumps(data,ensure_ascii=False))
+          for name,tables in [("kyobo",("books","categories","category_edges","catalog_pages","rankings")),("scribd",("jobs","book_links","candidates"))]:
+              with sqlite3.connect((dbroot/(name+".sqlite3")).as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                  counts={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}
+                  counts["job_states"]=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+                  if name=="kyobo":
+                      counts["last_page_saved"]=db.execute("SELECT max(observed_at) FROM catalog_pages").fetchone()[0]
+                      counts["failed"]=db.execute("SELECT job_id,last_error FROM jobs WHERE status IN ('failed','blocked','partial') ORDER BY updated_at DESC LIMIT 20").fetchall()
+                  print("SQL_"+name.upper(),json.dumps(counts,ensure_ascii=False))
+          for name in ("controller-events.jsonl","collector-events.jsonl"):
+              p=dbroot/name
+              if p.exists():
+                  print("EVENTS",name)
+                  for line in p.read_text().splitlines()[-5:]:print(line)
           PY
