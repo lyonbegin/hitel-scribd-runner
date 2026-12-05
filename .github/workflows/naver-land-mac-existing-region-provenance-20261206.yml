@@ -1,0 +1,52 @@
+name: Naver Land existing local region provenance reconciliation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-existing-region-provenance-20261206.yml]
+permissions: {}
+jobs:
+  reconcile:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Reconcile existing stored metadata in separate local research database
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$D" <<'PY'
+          import sys,sqlite3,json,datetime,re
+          from pathlib import Path
+          from collections import Counter
+          d=Path(sys.argv[1])
+          src=sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True)
+          src.row_factory=sqlite3.Row
+          known={r[0] for r in src.execute('select region_code from region')}
+          def classify(requested,meta,known):
+              f=meta.get('filters',{});actual=f.get('cortarNo')
+              if not isinstance(actual,str) or not re.fullmatch(r'\d{10}',actual):
+                  return None,'UNCONFIRMED'
+              if actual not in known:return actual,'CODE_NOT_IN_REGION_TABLE'
+              return actual,'MATCHED' if actual==requested else 'DIFFERENT_REGION'
+          assert classify('1111013800',{'filters':{'cortarNo':'1111013700'}},known)==('1111013700','DIFFERENT_REGION')
+          assert classify('1111013800',{'filters':{'cortarNo':'1111013800'}},known)==('1111013800','MATCHED')
+          assert classify('1111013800',{},known)==(None,'UNCONFIRMED')
+          before=(d/'collector-stop.json').read_bytes()
+          rows=[]
+          for row in src.execute("select r.response_id,r.region_code,r.category,r.page_no,r.metadata_json,r.row_count from response r join capture_payload p using(response_id) where r.page_no is not null"):
+              try:meta=json.loads(row['metadata_json'])
+              except (ValueError,TypeError):meta={}
+              actual,classification=classify(row['region_code'],meta,known)
+              rows.append((row['response_id'],row['region_code'],actual,row['category'],row['page_no'],row['row_count'],classification))
+          counts=Counter(x[-1] for x in rows)
+          a=sqlite3.connect(d/'research-profile-20261206.sqlite3')
+          with a:
+              a.execute("CREATE TABLE IF NOT EXISTS response_region_provenance(response_id INTEGER PRIMARY KEY,requested_region_code TEXT,observed_region_code TEXT,category TEXT,page_no INTEGER,row_count INTEGER,classification TEXT NOT NULL CHECK(classification IN ('MATCHED','DIFFERENT_REGION','UNCONFIRMED','CODE_NOT_IN_REGION_TABLE')))")
+              a.executemany("INSERT INTO response_region_provenance VALUES(?,?,?,?,?,?,?) ON CONFLICT(response_id) DO UPDATE SET requested_region_code=excluded.requested_region_code,observed_region_code=excluded.observed_region_code,category=excluded.category,page_no=excluded.page_no,row_count=excluded.row_count,classification=excluded.classification",rows)
+              a.execute("CREATE VIEW IF NOT EXISTS observed_region_summary AS SELECT observed_region_code,category,count(*) response_count,sum(coalesce(row_count,0)) row_count FROM response_region_provenance WHERE classification IN ('MATCHED','DIFFERENT_REGION') GROUP BY observed_region_code,category")
+              assert a.execute('pragma quick_check').fetchone()[0]=='ok'
+          assert (d/'collector-stop.json').read_bytes()==before
+          assert src.execute('pragma quick_check').fetchone()[0]=='ok'
+          print('REGION_PROVENANCE_VERIFIED',json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'existing_response_rows':len(rows),'classification':dict(counts),'classification_tests':3,'original_db_read_only':True,'stop_preserved':True,'profile_integrity':'ok','profile_path':str(d/'research-profile-20261206.sqlite3')},ensure_ascii=False))
+          PY
