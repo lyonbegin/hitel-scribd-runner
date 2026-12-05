@@ -16,7 +16,7 @@ jobs:
       - name: Read current V3 collector and SQL maintenance without site requests
         shell: bash
         run: |
-          # Inspect V4 startup exception, CDP state and live SQL
+          # Fresh combined Kyobo wait-state and DuckDuckGo live SQL check
           set -euo pipefail
           test "$RUNNER_NAME" = HITEL-Kyobo-Mac
           ROOT="$HOME/HITEL-Kyobo-mac"
