@@ -27,7 +27,7 @@ jobs:
           def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
           stop_before=STOP.read_bytes() if STOP.exists() else None
           src_before=SRC.read_bytes() if SRC.exists() else None
-          stats={'fixture_cases':0,'passed':0,'failed':0,'unmatched_saved_rows':0,'exact_saved_rows':0,'wrong_region_rejected':0,'wrong_page_rejected':0,'wrong_filter_rejected':0}
+          stats={'fixture_cases':0,'passed':0,'failed':0,'unmatched_saved_rows':0,'exact_saved_rows':0,'complex_marker_verified':0,'wrong_region_rejected':0,'wrong_page_rejected':0,'wrong_filter_rejected':0}
           try:
             if not SRC.exists():raise FileNotFoundError(str(SRC))
             module=types.ModuleType('naverland_v12_offline')
@@ -80,18 +80,28 @@ jobs:
               c=sqlite3.connect(DB.as_uri()+'?mode=ro',uri=True,timeout=3);c.execute('PRAGMA query_only=ON');c.row_factory=sqlite3.Row
               tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
               if 'capture_payload' not in tables or 'response' not in tables:raise RuntimeError('required tables missing')
+              inventory={(str(r[0]),str(r[1])) for r in c.execute('SELECT region_code,marker_id FROM complex_inventory')}
+              collections={(str(r[0]),str(r[1])) for r in c.execute('SELECT region_code,complex_no FROM complex_collection')}
               rows=c.execute("SELECT r.region_code,r.category,r.page_no,r.metadata_json FROM response r JOIN capture_payload p USING(response_id) WHERE r.page_no IS NOT NULL ORDER BY r.response_id").fetchall()
               for idx,row in enumerate(rows):
                 def replay(row=row,idx=idx):
                   try:meta=json.loads(row['metadata_json'])
-                  except Exception:
+                  except Exception as e:
                     stats['unmatched_saved_rows']+=1
+                    raise AssertionError('saved metadata invalid: '+type(e).__name__)
+                  if row['category']=='complexes':
+                    no=str(meta.get('complex_no') or '')
+                    proof=(str(meta.get('verified_region_code') or '')==str(row['region_code']) and meta.get('region_proof')=='guest marker inventory response')
+                    if not no or not proof or (str(row['region_code']),no) not in inventory or (str(row['region_code']),no) not in collections:
+                      stats['unmatched_saved_rows']+=1
+                      raise AssertionError('complex marker provenance missing')
+                    stats['complex_marker_verified']+=1
                     return True
                   f=meta.get('filters',{}) if isinstance(meta,dict) else {}
                   code=f.get('cortarNo');seq=f.get('page')
                   if str(code or '')!=str(row['region_code'] or '') or str(seq or '')!=str(row['page_no'] or ''):
                     stats['unmatched_saved_rows']+=1
-                    return True
+                    raise AssertionError('saved list region/page provenance mismatch')
                   g=Fake(meta)
                   if m.Guest.find_list(g,0,str(code),int(seq)) is None:raise AssertionError('exact saved response rejected')
                   stats['exact_saved_rows']+=1
