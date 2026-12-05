@@ -23,6 +23,12 @@ jobs:
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
+          echo "LOCK_OWNER_DIAGNOSTIC"
+          /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
+          echo "COLLECTOR_PROCESSES"
+          pgrep -fl "[c]ollector-v1.py" || true
+          echo "LAUNCHD_COLLECTOR"
+          launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" | head -n 35 || true
           "$PY" - "$DIR" <<'STATUS'
           import datetime,json,sqlite3,sys
           from pathlib import Path
