@@ -1,0 +1,67 @@
+name: Naver Land local source schema audit
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-schema-audit-20261205.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Inventory local JSON and SQLite structures only
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import json, sqlite3, re, os
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          from datetime import datetime,timezone
+          root=Path.home()/'HITEL-NaverLand'
+          stats=defaultdict(lambda:defaultdict(Counter)); files=Counter(); errors=[]; dbs=[]; totals=Counter()
+          def kind(path):
+              rel=path.relative_to(root); name=path.name
+              if re.fullmatch(r'page-\d+\.json',name): return rel.parts[0]+'/page'
+              if re.fullmatch(r'detail-\d+\.json',name): return rel.parts[0]+('/detail-article' if len(name.split('-')[1].split('.')[0])>=7 else '/detail-other')
+              if re.fullmatch(r'\d{10}\.json',name): return rel.parts[0]+'/region-code'
+              return str(rel.parent)+'/'+re.sub(r'\d{5,}','{id}',name)
+          def walk(obj, p, st):
+              t='null' if obj is None else type(obj).__name__
+              st[p][t]+=1
+              if isinstance(obj,dict):
+                  for k,v in obj.items():
+                      k=str(k)
+                      if re.fullmatch(r'\d{5,}',k):k='{id}'
+                      walk(v,p+'.'+k,st)
+              elif isinstance(obj,list):
+                  for v in obj:walk(v,p+'[]',st)
+          for p in sorted(root.rglob('*')):
+              if not p.is_file() or p.is_symlink():continue
+              if p.suffix.lower() in ('.sqlite','.sqlite3','.db'):
+                  try:
+                      c=sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
+                      s=c.execute("select type,name,sql from sqlite_master where type in ('table','view') and name not like 'sqlite_%'").fetchall()
+                      dbs.append({'path':str(p.relative_to(root)),'schema':s});c.close()
+                  except Exception as e: errors.append([str(p.relative_to(root)),type(e).__name__])
+              if p.suffix.lower() not in ('.json','.jsonl'):continue
+              k=kind(p);files[k]+=1;totals['files']+=1
+              try:
+                  if p.suffix.lower()=='.jsonl':
+                      with p.open() as f:
+                          for line in f:
+                              if line.strip():walk(json.loads(line),'$',stats[k]);totals['jsonl_records']+=1
+                  else:
+                      obj=json.loads(p.read_text()); walk(obj,'$',stats[k]);totals['json_files']+=1
+                  totals['bytes']+=p.stat().st_size
+              except Exception as e:errors.append([str(p.relative_to(root)),type(e).__name__])
+          out={'checked_utc':datetime.now(timezone.utc).isoformat(),'totals':dict(totals),'files_by_group':dict(files),'errors':errors,'sqlite':dbs,'groups':{k:{p:dict(v) for p,v in sorted(st.items())} for k,st in sorted(stats.items())}}
+          dest=root/'schema-audit-20261205.json'
+          dest.write_text(json.dumps(out,ensure_ascii=False,indent=2));os.chmod(dest,0o600)
+          print('AUDIT_SUMMARY '+json.dumps({k:v for k,v in out.items() if k!='groups'},ensure_ascii=False))
+          for k,st in out['groups'].items():
+              if 'watchdog' in k or 'robots' in k or 'summary' in k or 'checkpoint' in k: continue
+              print('AUDIT_GROUP '+json.dumps({'group':k,'paths':st},ensure_ascii=False))
+          
+          PY
