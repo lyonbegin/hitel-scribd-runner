@@ -1,0 +1,97 @@
+name: HITEL inspect category-specific visible list DOM
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-category-dom-inspect-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 6
+    steps:
+      - name: Inspect rendered category DOM without guessing title selectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit,quote
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          stop=base/"database-v1"/"site-probe-stop.json"
+          assert not stop.exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          categories=["헤어샵","편의점","약국","병원","은행","펜션","캠핑장","쿠폰"]
+          allowed={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          out=base/"place-survey-20261204"/"category-dom-inspect-20261205.json"
+          results=[];denied=[]
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          def save():
+              tmp=out.with_suffix(".tmp");tmp.write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding="utf-8");tmp.replace(out)
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              def on_response(r):
+                  if urlsplit(r.url).hostname in allowed and r.status in (401,403,429):denied.append(r.status)
+              page.context.on("response",on_response)
+              def guard():
+                  restricted=bool(denied) or any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames)
+                  for f in page.frames:
+                      if urlsplit(f.url).hostname not in allowed:continue
+                      try:t=f.locator("body").inner_text(timeout=400)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):restricted=True
+                  if restricted:
+                      stop.write_text(json.dumps({"reason":"access_restriction","status":denied}))
+                      raise SystemExit("ACCESS_RESTRICTION_STOP")
+              for category in categories:
+                  guard()
+                  q="서울 강서구 등촌동 "+category
+                  item={"category":category,"query":q}
+                  try:
+                      r=page.goto("https://map.naver.com/p/search/"+quote(q,safe=""),wait_until="domcontentloaded",timeout=20000)
+                      item["http"]=r.status if r else None
+                      frame=None
+                      for _ in range(16):
+                          page.wait_for_timeout(500);guard()
+                          f=page.frame(name="searchIframe")
+                          if f and urlsplit(f.url).hostname=="pcmap.place.naver.com":
+                              try:
+                                  if f.locator("body").inner_text(timeout=400).strip():frame=f;break
+                              except Exception:pass
+                      if not frame:
+                          item["status"]="NO_FRAME";continue
+                      page.wait_for_timeout(1800);guard()
+                      item["path"]=urlsplit(frame.url).path
+                      # Inspect actual rendered structural tags, class names and link patterns.
+                      # Do not dump text, review contents, personal data, scripts, or hidden state.
+                      item["dom"]=frame.evaluate(r"""() => {
+                        const visible=e=>e.getClientRects().length>0&&getComputedStyle(e).visibility!=='hidden';
+                        const cls=e=>typeof e.className==='string'?e.className.trim().split(/\s+/).filter(x=>/^[a-zA-Z0-9_-]{1,60}$/.test(x)).slice(0,6):[];
+                        const info=e=>({tag:e.tagName.toLowerCase(),classes:cls(e),role:e.getAttribute('role'),href:e.tagName==='A'?(e.getAttribute('href')==='#'?'#':(e.getAttribute('href')||'').startsWith('/')?(e.getAttribute('href')||'').split(/[?#]/)[0].replace(/\/\d{4,}/g,'/{id}'):null):null,children:[...e.children].slice(0,5).map(c=>({tag:c.tagName.toLowerCase(),classes:cls(c)}))});
+                        const groups=(els)=>{const m=new Map();for(const e of els){const k=JSON.stringify(info(e));m.set(k,(m.get(k)||0)+1)}return [...m].map(([k,count])=>({...JSON.parse(k),count})).sort((a,b)=>b.count-a.count).slice(0,25)};
+                        const list=[...document.querySelectorAll('li,[role=listitem]')].filter(visible);
+                        const roots=[...document.querySelectorAll('ul,ol,[role=list]')].filter(visible);
+                        const controls=[...document.querySelectorAll('a,button,[role=button]')].filter(visible);
+                        const row= list.find(e=>e.querySelector('a,button,[role=button]'));
+                        const body=document.body.innerText||'';
+                        return {list_count:list.length,list_groups:groups(list),list_roots:groups(roots),control_groups:groups(controls),row_controls:row?groups([...row.querySelectorAll('a,button,[role=button]')].filter(visible)):[],empty_result:/검색 결과가 없습니다|검색결과가 없습니다|검색 결과가 없|검색결과가 없|주변에.*없습니다|결과를 찾을 수 없/.test(body),pagination:[...controls].map(e=>e.innerText.trim()).filter(x=>/^\d{1,2}$|^이전페이지$|^다음페이지$/.test(x)).slice(0,12)};
+                      }""")
+                      item["status"]="DOM_INSPECTED"
+                  except Exception as e:
+                      item["status"]="TECHNICAL_FAILURE";item["error"]=type(e).__name__
+                  finally:
+                      results.append(item);save();emit("DOM_RESULT",item)
+                  guard()
+          emit("DOM_FINISHED",{"tested":len(results),"inspected":sum(x.get("status")=="DOM_INSPECTED" for x in results)})
+          PY
