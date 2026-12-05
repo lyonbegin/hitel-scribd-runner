@@ -1,0 +1,147 @@
+name: Naver Land existing capture migration and public region probe
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-db-migrate-probe-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac
+  cancel-in-progress: false
+jobs:
+  migrate:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Migrate previously verified local captures into actual SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json, sqlite3, hashlib, os
+          from pathlib import Path
+          from collections import Counter
+          from datetime import datetime,timezone
+          root=Path.home()/'HITEL-NaverLand'
+          out=root/'database-v1';out.mkdir(mode=0o700,exist_ok=True)
+          schema=out/'schema-v1.sql'
+          ddl=schema.read_text()
+          audit=json.loads((root/'schema-audit-20261205.json').read_text())
+          def setup(c):
+              c.executescript(ddl)
+              c.executemany('INSERT INTO schema_field_catalog VALUES(?,?,?,?)',[(g,p,t,n) for g,paths in audit['groups'].items() for p,types in paths.items() for t,n in types.items()])
+          def J(v):return json.dumps(v,ensure_ascii=False,separators=(',',':'))
+          def read(p):return json.loads(p.read_text())
+          def add(c,table,fields):
+              cols=[r[1] for r in c.execute('PRAGMA table_info("'+table+'")')]
+              data={k:v for k,v in fields.items() if k in cols}
+              keys=list(data);return c.execute('INSERT INTO "'+table+'" ('+','.join('"'+k+'"' for k in keys)+') VALUES ('+','.join('?' for k in keys)+')',[data[k] for k in keys]).lastrowid
+          def source(c,p,kind,guest):
+              data=p.read_bytes()
+              return add(c,'source_file',{'relative_path':str(p.relative_to(root)),'sha256':hashlib.sha256(data).hexdigest(),'size_bytes':len(data),'source_kind':kind,'guest_status':guest})
+          def article(c,no,ts):
+              c.execute('INSERT OR IGNORE INTO article VALUES(?,?,?)',(no,ts,ts))
+              if ts:c.execute('UPDATE article SET first_seen_at=CASE WHEN first_seen_at IS NULL OR first_seen_at>? THEN ? ELSE first_seen_at END,last_seen_at=CASE WHEN last_seen_at IS NULL OR last_seen_at<? THEN ? ELSE last_seen_at END WHERE article_no=?',(ts,ts,ts,ts,no))
+          db=out/'naverland-research-v1.sqlite3'
+          c=sqlite3.connect(db);c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA busy_timeout=15000')
+          if c.execute('SELECT COUNT(*) FROM article').fetchone()[0] or c.execute('SELECT COUNT(*) FROM region').fetchone()[0]:raise RuntimeError('DB_NOT_EMPTY_PREVENT_DUPLICATES')
+          c.execute('BEGIN IMMEDIATE')
+          
+          p=root/'seoul-region-survey-20261204'/'seoul_regions.json';region=read(p)
+          add(c,'region',{'region_code':region['city_code'],'level':'city','name':region['city']})
+          for district in region['districts']:
+              dc=district['district_code'];add(c,'region',{'region_code':dc,'parent_code':region['city_code'],'level':'district','name':district['district']})
+              for dong in district['dongs']:add(c,'region',{'region_code':dong['code'],'parent_code':dc,'level':'dong','name':dong['name']})
+          for p in sorted((root/'seoul-region-survey-20261204').glob('[0-9]*.json')):
+              o=read(p);dc=o['region_options']['district_code'];sid=source(c,p,'region','verified');rid=add(c,'response',{'source_id':sid,'region_code':dc,'endpoint_path':'/childRegionList.naver'})
+              for r in o['response']['Region']:
+                  code=r['cortar_no'];c.execute('UPDATE region SET map_x_raw=?,map_y_raw=? WHERE region_code=?',(r.get('map_x_crdn'),r.get('map_y_crdn'),code))
+                  for k,v in r['articleCount'].items():add(c,'region_article_count',{'response_id':rid,'region_code':code,'source_count_key':k,'article_count':v})
+              for k,v in o['response'].get('dvsnAtclCnt',{}).items():add(c,'region_article_count',{'response_id':rid,'region_code':dc,'source_count_key':k,'article_count':v})
+          p=root/'public-capture-20261204'/'seoul-public-queue-checkpoint.json'
+          states={'pending':'PENDING','list_partial':'PARTIAL','list_terminal_observed':'PARTIAL'}
+          for t in read(p)['tasks']:
+              add(c,'capture_task',{'task_id':t['task_id'],'region_code':t['cortarNo'],'category':t['category'],'category_label':t['category_label'],'trade_filter':t['trade_selection'],'status':states.get(t.get('capture_status'),'PENDING'),'last_success_page':max(t.get('observed_pages',[]) or [0]),'terminal_observed':int(t.get('capture_status')=='list_terminal_observed')})
+          base=root/'public-capture-20261204'
+          for p in sorted(base.rglob('page-*.json')):
+              o=read(p);assert o['guest'] is True;pr=o['public_projection'];m=pr['metadata'];f=m['filters'];ts=o.get('timestamp')
+              sid=source(c,p,'listing-page','verified');rid=add(c,'response',{'source_id':sid,'region_code':f['cortarNo'],'category':o['category'],'endpoint_path':m.get('path'),'http_status':m.get('status'),'captured_at':ts,'page_no':int(f['page']),'real_estate_filter':f.get('realEstateType'),'trade_filter':f.get('tradeType'),'price_filter':f.get('priceType'),'is_more_data':int(m['isMoreData']),'row_count':len(pr['articleList']),'metadata_json':J(m)})
+              for i,row in enumerate(pr['articleList']):
+                  no=row['articleNo'];article(c,no,ts);oid=add(c,'listing_observation',{**row,'article_no':no,'response_id':rid,'row_no':i,'raw_row_json':J(row)})
+                  for j,tag in enumerate(row.get('tagList',[])):add(c,'listing_tag',{'observation_id':oid,'ordinal':j,'tag':tag})
+          for p in sorted(base.glob('detail-*.json')):
+              o=read(p)
+              if o.get('guest') is not True or not isinstance(o.get('public_projection'),list):continue
+              sid=source(c,p,'detail','verified');ts=o.get('timestamp')
+              for i,pr in enumerate(o['public_projection']):
+                  d=pr.get('articleDetail')
+                  if not isinstance(d,dict) or not d.get('articleNo'):continue
+                  no=d['articleNo'];article(c,no,ts);rid=add(c,'response',{'source_id':sid,'record_no':i,'http_status':pr.get('metadata',{}).get('status'),'captured_at':ts,'endpoint_path':pr.get('metadata',{}).get('path')})
+                  did=add(c,'detail_observation',{'response_id':rid,'article_no':no,'rendered_text':o.get('rendered_text')})
+                  add(c,'detail_section',{'detail_id':did,'section_name':'articleDetail','section_json':J(d)})
+                  add(c,'detail_detail',{'detail_id':did,**d})
+          tables=[r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+          counts={t:c.execute('SELECT count(*) FROM "'+t+'"').fetchone()[0] for t in tables}
+          assert counts['region']==493 and counts['capture_task']==1868 and counts['listing_observation']==3780 and counts['detail_observation']==3,counts
+          assert not c.execute('PRAGMA foreign_key_check').fetchall()
+          assert c.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+          c.commit()
+          print('VALIDATION '+J({'mode':'persistent SQLite; original captures unchanged','counts':counts,'unique_list_articles':c.execute('SELECT COUNT(DISTINCT article_no) FROM listing_observation').fetchone()[0],'task_status':dict(c.execute('SELECT status,count(*) FROM capture_task GROUP BY status')),'integrity':'ok','foreign_key_errors':0}))
+          c.close()
+          print('MIGRATION_COMMITTED',str(db))
+          PY
+      - name: Test normal public list navigation with known region map position
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import json,re
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          root=Path.home()/'HITEL-NaverLand'
+          o=json.loads((root/'seoul-region-survey-20261204'/'1150000000.json').read_text())
+          r=next(x for x in o['response']['Region'] if x['cortar_no']=='1150010100')
+          x,y=float(r['map_x_crdn']),float(r['map_y_crdn'])
+          lat,lon=(x,y) if 37<x<38 and 126<y<128 else (y,x)
+          assert 37<lat<38 and 126<lon<128,(x,y)
+          print('TARGET_COORDINATE',json.dumps({'code':r['cortar_no'],'lat':lat,'lon':lon}))
+          host='new.land.naver.com'
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000);cx=b.new_context()
+              try:
+                  assert not cx.cookies()
+                  pg=cx.new_page();denied=[];seen=[]
+                  def route(r):
+                      u=urlsplit(r.request.url)
+                      if r.request.is_navigation_request() and u.hostname!=host:r.abort()
+                      elif u.hostname in ('fin.land.naver.com','land.naver.com','m.land.naver.com'):r.abort()
+                      else:r.continue_()
+                  cx.route('**/*',route)
+                  def response(r):
+                      u=urlsplit(r.url)
+                      if u.hostname!=host:return
+                      if r.status in (401,403,429):denied.append(r.status)
+                  def done(req):
+                      u=urlsplit(req.url)
+                      if u.hostname!=host or req.resource_type not in ('xhr','fetch'):return
+                      try:
+                          r=req.response()
+                          if not r or r.status!=200:return
+                          o=r.json()
+                          if not isinstance(o,dict):return
+                          q=parse_qs(u.query)
+                          if isinstance(o.get('articleList'),list):
+                              m={'path':u.path,'filters':{k:v[0] for k,v in q.items() if k in ('cortarNo','realEstateType','tradeType','priceType','page')},'rows':len(o['articleList']),'more':o.get('isMoreData')}
+                              seen.append(m);print('PUBLIC_LIST',json.dumps(m,ensure_ascii=False),flush=True)
+                      except Exception:pass
+                  cx.on('response',response);cx.on('requestfinished',done)
+                  nav=pg.goto(f'https://new.land.naver.com/offices?ms={lat},{lon},17',wait_until='domcontentloaded',timeout=30000)
+                  for i in range(15):
+                      pg.wait_for_timeout(1000)
+                      if denied:raise RuntimeError('ACCESS_RESTRICTION_STOP')
+                      if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',pg.locator('body').inner_text(timeout=5000),re.I):raise RuntimeError('ACCESS_RESTRICTION_STOP')
+                      if any(m['filters'].get('cortarNo')==r['cortar_no'] for m in seen):break
+                  print('PROBE_RESULT',json.dumps({'http':nav.status if nav else None,'matches':sum(m['filters'].get('cortarNo')==r['cortar_no'] for m in seen),'list_count':len(seen),'controls':pg.locator('button:visible,a:visible,[role=button]:visible').evaluate_all("""es=>es.map(e=>({text:(e.innerText||e.getAttribute('aria-label')||'').trim().replace(/\s+/g,' ').slice(0,60),cls:typeof e.className==='string'?e.className.slice(0,80):''})).filter(x=>/지역|검색|아파트|빌라|원룸|상가|매매|전세|월세|거래방식|전체/.test(x.text)).slice(0,35)""")},ensure_ascii=False))
+              finally:cx.close()
+          PY
