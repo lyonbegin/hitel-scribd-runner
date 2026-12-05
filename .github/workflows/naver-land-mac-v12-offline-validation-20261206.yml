@@ -1,0 +1,117 @@
+name: Naver Land Mac V1.2 offline validation (continue on test errors)
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-v12-offline-validation-20261206.yml]
+permissions: {}
+jobs:
+  validate:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Replay saved SQLite evidence against local V1.2 without web access or writes
+        shell: bash
+        env:
+          EXPECTED_GITHUB_V12_BLOB: 1d534e1ab7d2db89c7012e347452b7263052b4e9
+        run: |
+          # No set -e: an individual failed fixture is recorded and the next is tested.
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import os,sys,sqlite3,json,hashlib,datetime,types,re
+          from pathlib import Path
+          D=Path.home()/'HITEL-NaverLand'/'database-v1'
+          SRC=D/'collector-v1.2-diagnostic-candidate.py'
+          DB=D/'naverland-research-v1.sqlite3'
+          STOP=D/'collector-stop.json'
+          def emit(event,**kw):print('V12_OFFLINE '+json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'event':event,**kw},ensure_ascii=False,default=str),flush=True)
+          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\\0'+b).hexdigest()
+          stop_before=STOP.read_bytes() if STOP.exists() else None
+          src_before=SRC.read_bytes() if SRC.exists() else None
+          stats={'fixture_cases':0,'passed':0,'failed':0,'unmatched_saved_rows':0,'exact_saved_rows':0,'wrong_region_rejected':0,'wrong_page_rejected':0,'wrong_filter_rejected':0}
+          try:
+            if not SRC.exists():raise FileNotFoundError(str(SRC))
+            module=types.ModuleType('naverland_v12_offline')
+            module.__file__=str(SRC)
+            exec(compile(src_before,str(SRC),'exec'),module.__dict__)
+            emit('source_loaded',bytes=len(src_before),git_blob=blob(src_before),github_blob=os.environ.get('EXPECTED_GITHUB_V12_BLOB'),same_as_github=blob(src_before)==os.environ.get('EXPECTED_GITHUB_V12_BLOB'))
+          except Exception as e:
+            emit('source_load_error',error_type=type(e).__name__,error=str(e)[:400])
+            module=None
+          def case(name,fn):
+            stats['fixture_cases']+=1
+            try:
+              result=fn()
+              if result is False:raise AssertionError('false result')
+              stats['passed']+=1
+              if stats['fixture_cases']<=12:emit('fixture_pass',name=name,result=result)
+            except Exception as e:
+              stats['failed']+=1
+              emit('fixture_error',name=name,error_type=type(e).__name__,error=str(e)[:300])
+          if module is not None:
+            m=module
+            class Fake:
+              def __init__(self,meta):
+                self.lists=[(meta,[])]
+                self.filter_signature=m.Guest.signature(self,meta)
+              def signature(self,meta):return m.Guest.signature(self,meta)
+            def diagnostic_cases():
+              code='1111013800';sig=('APT','A1','')
+              exact={'filters':{'cortarNo':code,'page':'1','realEstateType':'APT','tradeType':'A1','priceType':''}}
+              wrong_region={'filters':{'cortarNo':'1111013700','page':'1','realEstateType':'APT','tradeType':'A1','priceType':''}}
+              wrong_page={'filters':{'cortarNo':code,'page':'2','realEstateType':'APT','tradeType':'A1','priceType':''}}
+              wrong_filter={'filters':{'cortarNo':code,'page':'1','realEstateType':'OPST','tradeType':'A1','priceType':''}}
+              tests=[
+                ('no_list_event',m.list_wait_diagnostic([],code,1,sig)['cause']=='NO_LIST_EVENT'),
+                ('wrong_region',m.list_wait_diagnostic([(wrong_region,[])],code,1,sig)['cause']=='REGION_NOT_MATCHED'),
+                ('wrong_page',m.list_wait_diagnostic([(wrong_page,[])],code,1,sig)['cause']=='PAGE_NOT_MATCHED'),
+                ('wrong_filter',m.list_wait_diagnostic([(wrong_filter,[])],code,1,sig)['cause']=='FILTER_NOT_MATCHED'),
+                ('exact_match',m.list_wait_diagnostic([(exact,[])],code,1,sig)['cause']=='MATCH_PRESENT'),
+                ('marker_no_event',m.marker_wait_diagnostic([],code)['cause']=='NO_MARKER_EVENT'),
+                ('marker_wrong_region',m.marker_wait_diagnostic([({'cortarNo':['1111013700']},[])],code)['cause']=='REGION_NOT_MATCHED'),
+                ('marker_exact_empty',m.marker_wait_diagnostic([({'cortarNo':[code]},[])],code)['matching_empty']==1),
+                ('complex_inventory_partial',m.complex_status(False,True,0,0)=='PARTIAL'),
+                ('complex_empty_failed',m.complex_status(False,False,0,0)=='FAILED'),
+                ('complex_access_blocked',m.complex_status(True,True,1,1)=='BLOCKED'),
+              ]
+              return tests
+            for name,fn in [('diagnostic:'+x[0],lambda x=x:x[1]) for x in diagnostic_cases()]:
+              case(name,fn)
+            try:
+              c=sqlite3.connect(DB.as_uri()+'?mode=ro',uri=True,timeout=3);c.execute('PRAGMA query_only=ON');c.row_factory=sqlite3.Row
+              tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+              if 'capture_payload' not in tables or 'response' not in tables:raise RuntimeError('required tables missing')
+              rows=c.execute("SELECT r.region_code,r.category,r.page_no,r.metadata_json FROM response r JOIN capture_payload p USING(response_id) WHERE r.page_no IS NOT NULL ORDER BY r.response_id").fetchall()
+              for idx,row in enumerate(rows):
+                def replay(row=row,idx=idx):
+                  try:meta=json.loads(row['metadata_json'])
+                  except Exception:
+                    stats['unmatched_saved_rows']+=1
+                    return True
+                  f=meta.get('filters',{}) if isinstance(meta,dict) else {}
+                  code=f.get('cortarNo');seq=f.get('page')
+                  if str(code or '')!=str(row['region_code'] or '') or str(seq or '')!=str(row['page_no'] or ''):
+                    stats['unmatched_saved_rows']+=1
+                    return True
+                  g=Fake(meta)
+                  if m.Guest.find_list(g,0,str(code),int(seq)) is None:raise AssertionError('exact saved response rejected')
+                  stats['exact_saved_rows']+=1
+                  if m.Guest.find_list(g,0,'0000000000',int(seq)) is not None:raise AssertionError('wrong region accepted')
+                  stats['wrong_region_rejected']+=1
+                  if m.Guest.find_list(g,0,str(code),int(seq)+1) is not None:raise AssertionError('wrong page accepted')
+                  stats['wrong_page_rejected']+=1
+                  g.filter_signature=('__wrong_filter__',None,None)
+                  if m.Guest.find_list(g,0,str(code),int(seq)) is not None:raise AssertionError('wrong filter accepted')
+                  stats['wrong_filter_rejected']+=1
+                  return True
+                case('saved_response:'+str(idx+1),replay)
+              integrity=c.execute('PRAGMA quick_check').fetchone()[0]
+              c.close()
+              emit('database_replay_summary',saved_response_rows=len(rows),**stats,quick_check=integrity)
+            except Exception as e:
+              emit('database_replay_error',error_type=type(e).__name__,error=str(e)[:500],**stats)
+          else:
+            emit('offline_tests_skipped',reason='source import failed',**stats)
+          stop_after=STOP.read_bytes() if STOP.exists() else None
+          src_after=SRC.read_bytes() if SRC.exists() else None
+          emit('preservation_check',source_unchanged=src_before==src_after,stop_record_unchanged=stop_before==stop_after,db_mode='read-only',source_written=False,db_written=False,stop_written=False,**stats)
+          PY
