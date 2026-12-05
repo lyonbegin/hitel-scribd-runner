@@ -1,0 +1,73 @@
+name: Kyobo Mac reconcile merged SQL queue without provider requests
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-sql-queue-reconcile-v1.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  reconcile:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Validate and reconcile committed page tasks and next published page
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac/domestic-db"
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" - "$ROOT" <<'PY'
+          import sqlite3,json,fcntl,sys,datetime
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          assert (root/"merge-summary.json").is_file()
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          with (root/"collector.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              with sqlite3.connect(root/"kyobo.sqlite3",timeout=10) as db:
+                  db.execute("PRAGMA foreign_keys=ON")
+                  assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+                  assert not db.execute("PRAGMA foreign_key_check").fetchall()
+                  assert not db.execute("SELECT 1 FROM jobs WHERE status='running'").fetchone()
+                  before=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+                  backup=root/"backups"/("pre-queue-reconcile-"+datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")+".sqlite3")
+                  with sqlite3.connect(backup) as b:db.backup(b)
+                  db.execute("BEGIN IMMEDIATE")
+                  fixed=0;queued=0;unknown=0;terminal=0;inconsistent=[]
+                  for code,page,sort,size,n,total in db.execute("SELECT category_code,page,sort,page_size,row_count,display_total FROM catalog_pages"):
+                      count=db.execute("SELECT count(*) FROM rankings WHERE category_code=? AND page=? AND sort=?",(code,page,sort)).fetchone()[0]
+                      if count!=n:inconsistent.append([code,page,count,n]);continue
+                      jid=f"page:{code}:{page}"
+                      old=db.execute("SELECT status FROM jobs WHERE job_id=?",(jid,)).fetchone()
+                      if old is None or old[0]!="completed":
+                          db.execute("INSERT INTO jobs(job_id,kind,category_code,page,status,updated_at) VALUES(?,'catalog_page',?,?,'completed',?) ON CONFLICT(job_id) DO UPDATE SET status='completed',last_error=NULL,updated_at=excluded.updated_at",(jid,code,page,utc()))
+                          fixed+=1
+                  assert not inconsistent,inconsistent
+                  for code, in db.execute("SELECT DISTINCT category_code FROM catalog_pages"):
+                      rows=db.execute("SELECT page,page_size,row_count,display_total FROM catalog_pages WHERE category_code=? ORDER BY page",(code,)).fetchall()
+                      observed={r[0] for r in rows}
+                      latest=db.execute("SELECT page_size,display_total FROM catalog_pages WHERE category_code=? AND display_total IS NOT NULL ORDER BY observed_at DESC LIMIT 1",(code,)).fetchone()
+                      if latest is None:
+                          unknown+=1
+                          continue
+                      size,total=latest
+                      last=max(1,(total+size-1)//size)
+                      missing=next((p for p in range(1,last+1) if p not in observed),None)
+                      if missing is None:terminal+=1;continue
+                      jid=f"page:{code}:{missing}"
+                      c=db.execute("INSERT OR IGNORE INTO jobs(job_id,kind,category_code,page,status,updated_at) VALUES(?,'catalog_page',?,?,'pending',?)",(jid,code,missing,utc()))
+                      queued+=c.rowcount
+                  db.commit()
+                  assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
+                  assert not db.execute("PRAGMA foreign_key_check").fetchall()
+                  duplicate=db.execute("SELECT count(*) FROM jobs j JOIN catalog_pages p ON j.category_code=p.category_code AND j.page=p.page WHERE j.kind='catalog_page' AND j.status='pending'").fetchone()[0]
+                  assert duplicate==0
+                  after=dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+                  next_jobs=[dict(zip(("job_id","kind","category_code","page"),r)) for r in db.execute("SELECT job_id,kind,category_code,page FROM jobs WHERE status='pending' ORDER BY CASE kind WHEN 'catalog_page' THEN 0 ELSE 1 END,COALESCE(page,0),length(category_code),category_code LIMIT 12")]
+                  result={"before":before,"after":after,"completed_reconciled":fixed,"next_verified_pages_added":queued,"categories_without_verified_display_total":unknown,"verified_terminal_categories":terminal,"duplicate_pending_completed_pages":duplicate,"next_jobs":next_jobs,"provider_requests":0,"integrity":"ok","backup":str(backup)}
+                  p=root/"queue-reconcile-summary.json";tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(result,ensure_ascii=False));tmp.replace(p)
+                  print("QUEUE_RECONCILED",json.dumps(result,ensure_ascii=False))
+          PY
