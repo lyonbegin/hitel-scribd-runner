@@ -1,0 +1,33 @@
+name: HITEL Seoul Place snapshot collector start probe
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-seoul-collector-start-probe-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect real legal-dong source and current Place runner state
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import sqlite3,json,subprocess
+          from pathlib import Path
+          p=Path.home()/"HITEL-NaverLand"/"database-v1"/"naverland-research-v1.sqlite3"
+          c=sqlite3.connect(p)
+          cols=[r[1] for r in c.execute("PRAGMA table_info(region)")]
+          print(json.dumps({"event":"LAND_REGION_SCHEMA","columns":cols},ensure_ascii=False),flush=True)
+          sample=c.execute("SELECT * FROM region WHERE region_code LIKE '11%' LIMIT 5").fetchall()
+          print(json.dumps({"event":"LAND_REGION_SAMPLE","rows":[dict(zip(cols,x)) for x in sample]},ensure_ascii=False,default=str),flush=True)
+          d=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          x=sqlite3.connect(d/"place-research-v1.sqlite3")
+          print(json.dumps({"event":"PLACE_CURRENT_STATE","regions":x.execute("SELECT count(*) FROM seoul_research_region").fetchone()[0],"scope":x.execute("SELECT count(*) FROM seoul_research_scope").fetchone()[0],"routes":x.execute("SELECT keyword,list_path,title_selector FROM category_route ORDER BY keyword").fetchall(),"stop_file":(d/"site-probe-stop.json").exists(),"chrome_9555":subprocess.run(["/usr/sbin/lsof","-nP","-iTCP:9555","-sTCP:LISTEN"],capture_output=True,text=True).stdout.strip()[:1200]},ensure_ascii=False),flush=True)
+          PY
