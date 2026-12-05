@@ -30,7 +30,7 @@ def run_incident(p):
     if not iid or any(c not in '0123456789abcdef' for c in iid):raise ValueError('INVALID_INCIDENT_ID')
     state=DELIVERY/(iid+'.json');rid='naverland-incident-'+iid
     old=json.loads(state.read_text()) if state.exists() else {}
-    if old.get('status') in ('COMPLETED','FAILED','REVIEW_REQUIRED'):return
+    if old.get('status') in ('COMPLETED','FAILED') or (old.get('status')=='REVIEW_REQUIRED' and not old.get('job_id')):return
     body={'request_id':rid,'room_name':ROOM,'text':payload(item)}
     try:
         if old.get('job_id'):job=old['job_id']
@@ -39,8 +39,10 @@ def run_incident(p):
             status,o=call('/isolated/tasks/'+TASK+'/chat',body)
             if not o.get('accepted') or not o.get('job_id'):raise ValueError('SUBMISSION_NOT_CONFIRMED')
             job=o['job_id'];write(state,{'incident_id':iid,'request_id':rid,'job_id':job,'status':'SUBMITTED','time':utc()});log('INCIDENT_SUBMITTED',incident_id=iid,http=status,job_id=job)
-        for _ in range(40):
-            time.sleep(3);_,o=call('/jobs/'+job)
+        for attempt in range(120):
+            time.sleep(5);_,o=call('/jobs/'+job)
+            if attempt%12==0:
+                write(state,{'incident_id':iid,'request_id':rid,'job_id':job,'status':'WAITING_RESPONSE','remote_status':o.get('status'),'time':utc()});log('INCIDENT_WAITING_RESPONSE',incident_id=iid,remote_status=o.get('status'))
             status=o.get('status')
             if status=='completed':
                 result=o.get('result_text','')
