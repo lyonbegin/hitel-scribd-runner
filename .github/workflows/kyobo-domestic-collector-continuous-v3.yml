@@ -1,0 +1,315 @@
+name: Kyobo Mac continuous public metadata queue v3
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-domestic-collector-continuous-v3.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  start:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Install continuous original public metadata collector and verify real SQL progress
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          PY="$ROOT/.venv/bin/python"
+          DB="$ROOT/domestic-db"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          OLD=com.hitel.kyobo.catalog-collector-v1
+          CTL=com.hitel.kyobo.queue-controller-v2
+          LABEL=com.hitel.kyobo.catalog-collector-v3
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          test ! -e "$DB/access-stop.json"
+          test ! -e "$DB/technical-stop-v3.json"
+          for L in "$OLD" "$CTL" "$LABEL"; do
+            if launchctl print "$DOMAIN/$L" 2>/dev/null | grep -q 'state = running'; then echo ACTIVE_SERVICE_REVIEW "$L"; exit 1; fi
+          done
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo V3_ALREADY_INSTALLED; exit 1; fi
+          umask 077
+          cat > "$DB/catalog_collector_v3.py" <<'PY'
+          """Domestic public bibliographic metadata only. Local SQL queue; no login, content download or restriction bypass."""
+          import argparse,datetime,fcntl,itertools,json,os,re,sqlite3,subprocess,sys,threading,time,traceback
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs,urljoin,urlencode
+          from urllib.request import urlopen,Request
+          from urllib.robotparser import RobotFileParser
+          from playwright.sync_api import sync_playwright
+          import schema_v1 as schema
+          ROOT=Path.home()/"HITEL-Kyobo-mac"
+          DB=ROOT/"domestic-db"
+          ORIGIN="https://store.kyobobook.co.kr"
+          HOST=urlsplit(ORIGIN).hostname
+          UA="CatalogStructureResearch/1.0"
+          last_beat=time.monotonic()
+          def stop_requested():return (DB/"operator-stop.json").exists() or (DB/"access-stop.json").exists()
+          class AccessStop(Exception):pass
+          def atomic(path,obj):
+              temp=path.with_suffix(".tmp");temp.write_text(schema.js(obj),encoding="utf-8");temp.replace(path)
+          def status(state,**data):
+              global last_beat
+              atomic(DB/"collector-status.json",{"heartbeat_utc":schema.now(),"pid":os.getpid(),"version":3,"state":state,**data})
+              last_beat=time.monotonic()
+          def log(event,**data):
+              obj={"time":schema.now(),"event":event,**data}
+              with (DB/"collector-events.jsonl").open("a",encoding="utf-8") as f:f.write(schema.js(obj)+"\n")
+              print(schema.js(obj),flush=True)
+          def counts(db,sdb):
+              return {"books":db.execute("SELECT count(*) FROM books").fetchone()[0],"rankings":db.execute("SELECT count(*) FROM rankings").fetchone()[0],"pages":db.execute("SELECT count(*) FROM catalog_pages").fetchone()[0],"categories":db.execute("SELECT count(*) FROM categories").fetchone()[0],"edges":db.execute("SELECT count(*) FROM category_edges").fetchone()[0],"jobs":dict(db.execute("SELECT status,count(*) FROM jobs GROUP BY status")),"search_jobs":sdb.execute("SELECT count(*) FROM jobs").fetchone()[0]}
+          def enqueue(db,kind,code,n=None):
+              jid="inventory:"+code if kind=="inventory" else f"page:{code}:{n}"
+              db.execute("INSERT OR IGNORE INTO jobs(job_id,kind,category_code,page,status) VALUES(?,?,?,?,'pending')",(jid,kind,code,n))
+          def event(db,jid,name,data):
+              db.execute("INSERT INTO job_events(job_id,time_utc,event,detail_json) VALUES(?,?,?,?)",(jid,schema.now(),name,schema.js(data)))
+          def reconcile_search(db,sdb):
+              # Idempotent recovery for a crash between separate SQLite commits.
+              for ident,title in db.execute("SELECT identity_key,title FROM books"):
+                  q,t=schema.title_key(title)
+                  sdb.execute("INSERT OR IGNORE INTO jobs(query_key,query,status) VALUES(?,?,'pending')",(q,t))
+                  sdb.execute("INSERT OR IGNORE INTO book_links VALUES(?,?,?)",(ident,q,title))
+              sdb.commit()
+          def choose(db,preferred):
+              for kind in (preferred,"catalog_page" if preferred=="inventory" else "inventory"):
+                  # Page 1 across categories before page 2, etc. Inventory ties by depth.
+                  row=db.execute("SELECT job_id,kind,category_code,page FROM jobs WHERE status='pending' AND kind=? ORDER BY COALESCE(page,0),length(category_code),category_code LIMIT 1",(kind,)).fetchone()
+                  if row:return row
+              return None
+          def validate_profile():
+              pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
+              if not any("--user-data-dir="+str(ROOT/"chrome-9888") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids):raise RuntimeError("KYOBO_PORT_PROFILE_MISMATCH")
+          def main():
+              with (DB/"collector.lock").open("a") as lock:
+                  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  except BlockingIOError:return 2
+                  if (DB/"access-stop.json").exists():status("BLOCKED",reason="access-stop latch");return 0
+                  if (DB/"operator-stop.json").exists():status("OPERATOR_STOP");return 0
+                  if (DB/"technical-stop-v3.json").exists():status("TECHNICAL_REVIEW");return 0
+                  db,sdb=schema.init(DB)
+                  db.execute("UPDATE jobs SET status='partial',last_error='interrupted_previous_run',updated_at=? WHERE status='running'",(schema.now(),))
+                  db.execute("UPDATE jobs SET status='pending' WHERE status='partial' AND last_error='interrupted_previous_run' AND attempts<2")
+                  db.commit();reconcile_search(db,sdb)
+                  initial=counts(db,sdb);log("COLLECTOR_START",mode="continuous_domestic_queue",baseline=initial)
+                  status("STARTING",completed=0,counts=initial)
+                  policy=RobotFileParser();last_nav=0.0;done=0;failed=0;consecutive_failures=0;current=None
+                  try:
+                      try:
+                          with urlopen(Request(ORIGIN+"/robots.txt",headers={"User-Agent":UA}),timeout=15) as r:
+                              if r.status!=200:raise AccessStop("ROBOTS_UNAVAILABLE")
+                              policy.parse(r.read().decode("utf-8",errors="replace").splitlines())
+                      except Exception as e:raise AccessStop("ROBOTS_UNAVAILABLE") from e
+                      delay=max(6,policy.crawl_delay(UA) or 0)
+                      rate=policy.request_rate(UA)
+                      if rate and rate.requests:delay=max(delay,rate.seconds/rate.requests)
+                      def allowed(u):
+                          p=urlsplit(u)
+                          return p.scheme=="https" and p.hostname==HOST and policy.can_fetch(UA,u)
+                      validate_profile()
+                      with sync_playwright() as pw:
+                          browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
+                          ctx=browser.contexts[0]
+                          page=next((p for p in ctx.pages if urlsplit(p.url).hostname==HOST),None)
+                          if page is None:raise RuntimeError("DEDICATED_KYOBO_TAB_REQUIRED")
+                          page.bring_to_front()
+                          responses=[];restricted=[]
+                          def watch(r):
+                              p=urlsplit(r.url)
+                              if p.hostname!=HOST:return
+                              if r.status in (401,403,429) and (r.request.resource_type=="document" or p.path.startswith("/api/")):restricted.append(r.status)
+                              if p.path=="/api/gw/pdt/v2/category/all" and r.request.method=="GET":responses.append(r)
+                          page.on("response",watch)
+                          def check():
+                              if restricted:raise AccessStop("HTTP_RESTRICTED_"+str(restricted[0]))
+                              if re.search(r"captcha|client challenge|access denied|자동입력 방지|비정상적인 접근|접근이 제한",page.title(),re.I):raise AccessStop("CHALLENGE_STOP")
+                          def wait(ms):
+                              page.wait_for_timeout(ms);check()
+                          def navigate(url):
+                              nonlocal last_nav
+                              if not allowed(url):raise AccessStop("ROBOTS_POLICY_DENIED")
+                              if last_nav:
+                                  wait(max(0,int((delay-(time.monotonic()-last_nav))*1000)))
+                              responses.clear();last_nav=time.monotonic()
+                              r=page.goto(url,wait_until="domcontentloaded",timeout=25000);wait(2300)
+                              if not r or r.status!=200 or urlsplit(page.url).hostname!=HOST:raise RuntimeError("NAVIGATION_FAILED")
+                              if not allowed(page.url):raise AccessStop("REDIRECT_POLICY_DENIED")
+                          def visible_children(code):
+                              links=page.locator('a.group.table[href*="/category/domestic/"]').evaluate_all("""els=>els.filter(a=>a.getClientRects().length).map(a=>({url:a.href,label:(a.innerText||'').trim()}))""")
+                              children={}
+                              for a in links:
+                                  c=schema.code_from_url(a["url"])
+                                  if c and c.startswith(code) and len(c)==len(code)+2 and a["label"]:
+                                      children[c]=a["label"][:150]
+                              return children
+                          def inventory(code):
+                              navigate(ORIGIN+"/category/domestic/"+code+"/home")
+                              if schema.code_from_url(page.url)!=code:raise RuntimeError("CATEGORY_MISMATCH")
+                              # Ensure the actual list UI is present before interpreting no children.
+                              if not page.locator('a[href*="/category/domestic/'+code+'/all"]').count():raise RuntimeError("CATEGORY_LIST_LINK_MISSING")
+                              children=visible_children(code)
+                              if not children:
+                                  wait(1000);children=visible_children(code)
+                              for c,label in children.items():
+                                  schema.category(db,c,label)
+                                  db.execute("INSERT OR IGNORE INTO category_edges VALUES(?,?,?,?)",(code,c,"mac_visible_menu",schema.now()))
+                                  enqueue(db,"inventory",c);enqueue(db,"catalog_page",c,1)
+                              db.execute("UPDATE categories SET inventory_state=?,updated_at=? WHERE code=?",("observed" if children else "verified_leaf",schema.now(),code))
+                              return {"children":len(children)}
+                          def capture(code,n):
+                              url=ORIGIN+"/category/domestic/"+code+"/all?"+urlencode({"page":n,"sort":"sel"})
+                              navigate(url)
+                              if schema.code_from_url(page.url)!=code:raise RuntimeError("CATEGORY_MISMATCH")
+                              matched=None
+                              for _ in range(20):
+                                  check()
+                                  for r in responses:
+                                      q=parse_qs(urlsplit(r.url).query)
+                                      if q.get("saleCmdtDvsnCode")!=["KOR"] or q.get("saleCmdtClstCode")!=[code] or q.get("page")!=[str(n)] or q.get("sort")!=["sel"]:continue
+                                      if not allowed(r.url):raise AccessStop("RESPONSE_POLICY_DENIED")
+                                      if r.status!=200:continue
+                                      try:
+                                          d=r.json()["data"];rows=d["tabContents"];per=int(q["per"][0]);total=d["totalCount"]
+                                      except (KeyError,TypeError,ValueError):continue
+                                      if type(total) is int and total>=0 and per==20 and isinstance(rows,list) and len(rows)<=per:matched=(total,rows,per);break
+                                  if matched:break
+                                  wait(500)
+                              if matched is None:raise RuntimeError("MATCHING_CATALOG_JSON_MISSING")
+                              total,rows,per=matched
+                              expected=max(0,min(per,total-(n-1)*per))
+                              if len(rows)!=expected:raise RuntimeError("ROW_COUNT_MISMATCH")
+                              if total>0 and n>(total+per-1)//per:raise RuntimeError("PAGE_OUTSIDE_DISPLAY_TOTAL")
+                              records=[];stamp=schema.now()
+                              def v(x):return str(x).strip()[:500] if isinstance(x,(str,int)) and not isinstance(x,bool) else ""
+                              for i,item in enumerate(rows,1):
+                                  p=item.get("productInfo") or {};pid=v(p.get("saleCmdtid"));pc=v(p.get("cmdtcode"));title=v(p.get("cmdtName"))
+                                  if not title or not (pid or pc) or p.get("saleCmdtDvsnCode") not in (None,"KOR"):raise RuntimeError("INVALID_DOMESTIC_PRODUCT")
+                                  ident="product:"+pid if pid else "code:"+pc
+                                  records.append({"identity_key":ident,"category_url":ORIGIN+"/category/domestic/"+code+"/all","rank":(n-1)*per+i,"rank_verified":True,"api_page":n,"api_per":per,"api_sort":"sel","response_position":i,"title":title,"contributor_display":v(p.get("chrcName")),"publisher":v(p.get("pbcmName")),"isbn":v(p.get("isbn")),"sale_product_id":pid,"product_code":pc,"release_date":v(p.get("rlseDate")),"product_category_code":v(p.get("saleCmdtClstCode")),"observed_at":stamp})
+                              if len({r["identity_key"] for r in records})!=len(records):raise RuntimeError("DUPLICATE_PAGE_IDENTITIES")
+                              # Persist only the permitted catalog metadata projection, not unrelated account data.
+                              if records:schema.import_records(db,sdb,records,"mac_collector_v1")
+                              else:db.execute("INSERT OR IGNORE INTO catalog_pages VALUES(?,?,'sel',?,?,?,?,'mac_collector_v1')",(code,n,per,0,total,stamp))
+                              db.execute("UPDATE catalog_pages SET display_total=? WHERE category_code=? AND page=? AND sort='sel'",(total,code,n))
+                              db.execute("UPDATE categories SET display_total=?,updated_at=? WHERE code=?",(total,stamp,code))
+                              # Only enqueue pages inside the published display total; no cap bypass.
+                              if n*per<total:enqueue(db,"catalog_page",code,n+1)
+                              return {"rows":len(records),"display_total":total,"last_display_page":max(1,(total+per-1)//per)}
+                          for i in itertools.count():
+                              if stop_requested():break
+                              check()
+                              current=choose(db,"inventory" if i%2==0 else "catalog_page")
+                              if current is None:break
+                              jid,kind,code,n=current
+                              db.execute("UPDATE jobs SET status='running',attempts=attempts+1,updated_at=? WHERE job_id=?",(schema.now(),jid))
+                              event(db,jid,"START",{});db.commit()
+                              status("RUNNING",job=jid,completed=done,failed=failed,counts=counts(db,sdb))
+                              try:
+                                  result=inventory(code) if kind=="inventory" else capture(code,n)
+                                  db.execute("UPDATE jobs SET status='completed',last_error=NULL,updated_at=? WHERE job_id=?",(schema.now(),jid))
+                                  event(db,jid,"COMPLETED",result);db.commit();sdb.commit();done+=1;consecutive_failures=0
+                                  log("JOB_SAVED",job=jid,result=result,counts=counts(db,sdb))
+                              except AccessStop:raise
+                              except Exception as e:
+                                  db.rollback();sdb.rollback();failed+=1;consecutive_failures+=1
+                                  db.execute("UPDATE jobs SET status='failed',last_error=?,updated_at=? WHERE job_id=?",(str(e)[:120],schema.now(),jid))
+                                  event(db,jid,"FAILED",{"type":type(e).__name__,"reason":str(e)[:120]});db.commit()
+                                  log("JOB_FAILED",job=jid,reason=str(e)[:120])
+                                  # A series of failures is not proof of permission to continue.
+                                  if consecutive_failures>=3:
+                                      atomic(DB/"technical-stop-v3.json",{"time":schema.now(),"reason":"three_consecutive_job_failures"})
+                                      status("TECHNICAL_REVIEW",completed=done,failed=failed,counts=counts(db,sdb));return 0
+                              current=None
+                              status("RUNNING",completed=done,failed=failed,counts=counts(db,sdb))
+                          page.bring_to_front()
+                      terminal="BLOCKED" if (DB/"access-stop.json").exists() else ("OPERATOR_STOP" if (DB/"operator-stop.json").exists() else "QUEUE_FINISHED")
+                      status(terminal,completed=done,failed=failed,counts=counts(db,sdb))
+                      log(terminal,completed=done,failed=failed,counts=counts(db,sdb))
+                      return 0
+                  except AccessStop as e:
+                      db.rollback();sdb.rollback()
+                      if current:
+                          db.execute("UPDATE jobs SET status='blocked',last_error=?,updated_at=? WHERE job_id=?",(str(e),schema.now(),current[0]))
+                          event(db,current[0],"BLOCKED",{"reason":str(e)});db.commit()
+                      atomic(DB/"access-stop.json",{"time":schema.now(),"reason":str(e)})
+                      status("BLOCKED",reason=str(e),counts=counts(db,sdb));log("ACCESS_STOP",reason=str(e));return 0
+                  except Exception as e:
+                      status("ERROR_STOP",reason=type(e).__name__,counts=counts(db,sdb));log("COLLECTOR_ERROR",reason=str(e)[:120]);traceback.print_exc();return 1
+                  finally:db.close();sdb.close()
+          def watchdog():
+              while True:
+                  time.sleep(15)
+                  if not stop_requested() and time.monotonic()-last_beat>120:
+                      log("COLLECTOR_STALE_EXIT",age_seconds=time.monotonic()-last_beat)
+                      os._exit(70)
+          if __name__=="__main__":
+              # A persisted rolling crash budget prevents repeated startup failures.
+              if not stop_requested() and not (DB/"technical-stop-v3.json").exists():
+                  p=DB/"collector-starts-v3.json";t=time.time()
+                  starts=json.loads(p.read_text()).get("starts",[]) if p.exists() else []
+                  starts=[v for v in starts if t-v<900]
+                  if len(starts)>=3:
+                      atomic(DB/"technical-stop-v3.json",{"time":schema.now(),"reason":"three_starts_in_fifteen_minutes"})
+                      status("TECHNICAL_REVIEW",reason="crash_loop");sys.exit(0)
+                  atomic(p,{"starts":starts+[t]})
+              threading.Thread(target=watchdog,daemon=True).start()
+              sys.exit(main())
+          PY
+          "$PY" -m py_compile "$DB/catalog_collector_v3.py"
+          "$PY" - "$DB" "$PLIST" "$PY" "$LABEL" <<'PY'
+          import datetime,json,plistlib,sqlite3,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]);plist,py,label=sys.argv[2:]
+          # The user explicitly requested resumption after our own administrative pause.
+          # Never clear any provider restriction or unrelated stop.
+          p=root/"operator-stop.json"
+          if p.exists():
+              data=json.loads(p.read_text())
+              assert data.get("reason")=="provider_authorization_not_verified",data
+              assert data.get("scope")=="automated_provider_requests",data
+              archive=root/"backups"/("operator-stop-archived-"+datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")+".json")
+              p.rename(archive)
+              print("OWN_ADMIN_PAUSE_ARCHIVED",archive.name)
+          with sqlite3.connect(root/"kyobo.sqlite3") as db:
+              assert db.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+              assert not db.execute("PRAGMA foreign_key_check").fetchall()
+              base={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("books","rankings","catalog_pages","categories")}
+              base["completed"]=db.execute("SELECT count(*) FROM jobs WHERE status='completed'").fetchone()[0]
+              assert db.execute("SELECT count(*) FROM jobs WHERE status='pending'").fetchone()[0]>0
+          (root/"collector-v3-baseline.json").write_text(json.dumps(base))
+          print("V3_BASELINE",json.dumps(base))
+          with open(plist,"wb") as f:plistlib.dump({"Label":label,"ProgramArguments":[py,"-u",str(root/"catalog_collector_v3.py")],"RunAtLoad":True,"KeepAlive":{"SuccessfulExit":False},"ThrottleInterval":60,"StandardOutPath":str(root/"collector-v3.stdout.log"),"StandardErrorPath":str(root/"collector-v3.stderr.log")},f)
+          PY
+          # Retire only the obsolete, stopped Kyobo batch controller and its guardian.
+          # Keep the independent SQL watchdog and local maintenance program.
+          for L in com.hitel.kyobo.recovery-guardian-v1 "$CTL" "$OLD"; do
+            if launchctl print "$DOMAIN/$L" >/dev/null 2>&1; then launchctl bootout "$DOMAIN/$L"; fi
+            P="$HOME/Library/LaunchAgents/$L.plist"
+            if test -f "$P"; then mv "$P" "$DB/backups/$L.retired.plist"; fi
+          done
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          "$PY" - "$DB" <<'PY'
+          import json,sqlite3,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1]);b=json.loads((root/"collector-v3-baseline.json").read_text())
+          for _ in range(40):
+              time.sleep(3)
+              p=root/"collector-status.json"
+              if not p.exists():continue
+              s=json.loads(p.read_text())
+              if s.get("version")!=3:continue
+              with sqlite3.connect(root/"kyobo.sqlite3") as db:
+                  c={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("books","rankings","catalog_pages","categories")}
+                  c["completed"]=db.execute("SELECT count(*) FROM jobs WHERE status='completed'").fetchone()[0]
+              print("V3_LIVE",json.dumps({"worker":s,"sql":c},ensure_ascii=False),flush=True)
+              if s["state"]=="RUNNING" and c["catalog_pages"]>b["catalog_pages"] and c["completed"]>b["completed"]:
+                  print("V3_NEW_SQL_VERIFIED",json.dumps({"before":b,"after":c}),flush=True);break
+              if s["state"] in ("BLOCKED","OPERATOR_STOP","TECHNICAL_REVIEW","QUEUE_FINISHED"):
+                  raise SystemExit("Terminal state: "+s["state"])
+          else:raise SystemExit("No verified new catalog page")
+          PY
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code'
