@@ -24,7 +24,7 @@ jobs:
           DB=D/'naverland-research-v1.sqlite3'
           STOP=D/'collector-stop.json'
           def emit(event,**kw):print('V12_OFFLINE '+json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'event':event,**kw},ensure_ascii=False,default=str),flush=True)
-          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\\0'+b).hexdigest()
+          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
           stop_before=STOP.read_bytes() if STOP.exists() else None
           src_before=SRC.read_bytes() if SRC.exists() else None
           stats={'fixture_cases':0,'passed':0,'failed':0,'unmatched_saved_rows':0,'exact_saved_rows':0,'wrong_region_rejected':0,'wrong_page_rejected':0,'wrong_filter_rejected':0}
