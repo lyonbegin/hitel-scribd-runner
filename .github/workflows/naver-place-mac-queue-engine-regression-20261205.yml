@@ -1,0 +1,130 @@
+name: HITEL Place durable queue engine local regression
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-queue-engine-regression-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  regression:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Install and exercise durable queue against existing local category audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cat > "$DIR/queue-engine-v1.py" <<'PYCODE'
+          """Local regression of durable queue semantics. No external requests."""
+          import sqlite3,json,datetime,sys,os,time
+          from pathlib import Path
+          ROOT=Path(__file__).resolve().parent
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def emit(e,**k):print(json.dumps({"event":e,"time":now(),**k},ensure_ascii=False),flush=True)
+          class Engine:
+              def __init__(self,db):
+                  self.c=sqlite3.connect(db,timeout=30,isolation_level=None)
+                  self.c.execute("PRAGMA journal_mode=WAL");self.c.execute("PRAGMA foreign_keys=ON")
+                  self.c.execute("PRAGMA busy_timeout=30000")
+                  self.c.executescript("""
+                  CREATE TABLE IF NOT EXISTS task(id TEXT PRIMARY KEY,state TEXT NOT NULL DEFAULT 'PENDING',
+                    attempts INTEGER NOT NULL DEFAULT 0,max_attempts INTEGER NOT NULL DEFAULT 2,
+                    updated TEXT NOT NULL,error TEXT);
+                  CREATE TABLE IF NOT EXISTS attempt(id INTEGER PRIMARY KEY,task_id TEXT REFERENCES task(id),started TEXT NOT NULL,
+                    finished TEXT,result TEXT NOT NULL,error TEXT);
+                  CREATE TABLE IF NOT EXISTS result(task_id TEXT PRIMARY KEY REFERENCES task(id),evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)));
+                  """)
+              def tx(self,fn):
+                  self.c.execute("BEGIN IMMEDIATE")
+                  try:
+                      value=fn();self.c.commit();return value
+                  except BaseException:self.c.rollback();raise
+              def seed(self,ids):
+                  self.tx(lambda:self.c.executemany("INSERT OR IGNORE INTO task(id,updated) VALUES(?,?)",[(i,now()) for i in ids]))
+              def recover(self):
+                  def work():
+                      self.c.execute("UPDATE attempt SET result='INTERRUPTED',finished=?,error='PROCESS_INTERRUPTED' WHERE result='RUNNING'",(now(),))
+                      return self.c.execute("UPDATE task SET state=CASE WHEN attempts<max_attempts THEN 'PARTIAL' ELSE 'FAILED' END,error='PROCESS_INTERRUPTED',updated=? WHERE state='RUNNING'",(now(),)).rowcount
+                  return self.tx(work)
+              def claim(self):
+                  def work():
+                      r=self.c.execute("SELECT id,attempts FROM task WHERE state IN ('PENDING','PARTIAL') AND attempts<max_attempts ORDER BY attempts,id LIMIT 1").fetchone()
+                      if not r:return None
+                      key,n=r
+                      self.c.execute("UPDATE task SET state='RUNNING',attempts=attempts+1,updated=?,error=NULL WHERE id=?",(now(),key))
+                      aid=self.c.execute("INSERT INTO attempt(task_id,started,result) VALUES(?,?,'RUNNING')",(key,now())).lastrowid
+                      return key,n+1,aid
+                  return self.tx(work)
+              def finish(self,job,handler):
+                  key,n,aid=job
+                  try:payload=handler(key,n);error=None
+                  except Exception as e:payload=None;error=type(e).__name__
+                  def work():
+                      if error:
+                          limit=self.c.execute("SELECT max_attempts FROM task WHERE id=?",(key,)).fetchone()[0]
+                          state="PARTIAL" if n<limit else "FAILED"
+                      else:
+                          state="COMPLETED"
+                          self.c.execute("INSERT OR REPLACE INTO result VALUES(?,?)",(key,json.dumps(payload,ensure_ascii=False)))
+                      self.c.execute("UPDATE task SET state=?,updated=?,error=? WHERE id=?",(state,now(),error,key))
+                      self.c.execute("UPDATE attempt SET result=?,finished=?,error=? WHERE id=?",(state,now(),error,aid))
+                      return state
+                  state=self.tx(work);emit("TASK_END",task=key,attempt=n,state=state,error=error)
+              def run(self,handler):
+                  while True:
+                      j=self.claim()
+                      if j is None:return
+                      self.finish(j,handler)
+              def stats(self):
+                  return dict(self.c.execute("SELECT state,count(*) FROM task GROUP BY state"))
+          def main():
+              import tempfile
+              source=sqlite3.connect("file:"+str(ROOT/"place-research-v1.sqlite3")+"?mode=ro",uri=True)
+              routes=dict(source.execute("SELECT keyword,list_path FROM category_route"))
+              assert len(routes)==14
+              # Actual previously captured metadata; no additional external collection.
+              audit={}
+              for cat,path in routes.items():
+                  r=source.execute("SELECT count(*),sum(visible_name_match) FROM category_detail_audit WHERE category=?",(cat,)).fetchone()
+                  audit[cat]={"list_path":path,"audit_count":r[0],"visible_match_count":r[1]}
+              path=ROOT/"queue-engine-regression.sqlite3"
+              # Keep previous result database, use fresh isolated run for interruption exercise.
+              with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+                  q=Path(tmp)/"queue.sqlite3"
+                  e=Engine(q);e.seed(list(audit)+["!fixture-permanent-failure","!fixture-interruption","!fixture-transient"])
+                  j=e.claim();assert j[0]=="!fixture-interruption"
+                  e.c.close() # simulate interruption after committed claim
+                  e=Engine(q);assert e.recover()==1
+                  emit("RECOVERED",count=1)
+                  def handler(key,n):
+                      if key=="!fixture-permanent-failure":raise RuntimeError("fixture")
+                      if key=="!fixture-transient" and n==1:raise TimeoutError("fixture")
+                      if key.startswith("!fixture"):return {"fixture":True}
+                      row=audit[key]
+                      assert row["audit_count"]>=1 and row["list_path"].startswith("/")
+                      return row
+                  e.run(handler);s=e.stats()
+                  assert s=={"COMPLETED":16,"FAILED":1},s
+                  assert e.c.execute("SELECT attempts FROM task WHERE id='!fixture-transient'").fetchone()[0]==2
+                  assert e.c.execute("SELECT attempts FROM task WHERE id='!fixture-permanent-failure'").fetchone()[0]==2
+                  assert e.c.execute("SELECT attempts FROM task WHERE id='!fixture-interruption'").fetchone()[0]==2
+                  assert e.c.execute("SELECT count(*) FROM result WHERE task_id NOT LIKE '!fixture%'").fetchone()[0]==14
+                  before=e.c.execute("SELECT count(*) FROM attempt").fetchone()[0]
+                  e.seed(list(audit));e.run(handler)
+                  assert e.c.execute("SELECT count(*) FROM attempt").fetchone()[0]==before
+                  assert e.c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+                  assert not e.c.execute("PRAGMA foreign_key_check").fetchall()
+                  with sqlite3.connect(path) as dest:e.c.backup(dest)
+                  emit("QUEUE_REGRESSION_OK",actual_category_audits=14,fixture_tasks=3,states=s,attempts=before,repeat_run_added_attempts=0,network_requests=0)
+          if __name__=="__main__":main()
+          PYCODE
+          chmod 700 "$DIR/queue-engine-v1.py"
+          "$PY" -m py_compile "$DIR/queue-engine-v1.py"
+          "$PY" -u "$DIR/queue-engine-v1.py"
