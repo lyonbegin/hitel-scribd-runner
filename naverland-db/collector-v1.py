@@ -110,7 +110,7 @@ def detail_fail(c,no,reason):
     with c:c.execute("UPDATE detail_task SET status='FAILED',attempt_count=attempt_count+1,last_error=?,updated_at=? WHERE article_no=? AND status!='COMPLETED'",(reason,utc(),no))
 class Guest:
     def __init__(self,b):
-        self.cx=b.new_context();assert not self.cx.cookies();self.pg=self.cx.new_page();self.denied=[];self.lists=[];self.details=[]
+        self.cx=b.new_context();assert not self.cx.cookies();self.pg=self.cx.new_page();self.denied=[];self.lists=[];self.details=[];self.list_start=0;self.filter_signature=None
         self.cx.route('**/*',self.route);self.cx.on('response',self.on_response);self.cx.on('requestfinished',self.done)
     def route(self,r):
         u=urlsplit(r.request.url)
@@ -140,11 +140,17 @@ class Guest:
         if self.denied:raise Restricted('HTTP_ACCESS_RESTRICTION_'+str(self.denied[0]))
         if urlsplit(self.pg.url).hostname!=HOST:raise Restricted('NONPUBLIC_OR_REDIRECT_STOP')
         if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',self.pg.locator('body').inner_text(timeout=5000),re.I):raise Restricted('ACCESS_CHALLENGE_STOP')
+    def find_list(self,start,code,seq):
+        hit=[(m,r) for m,r in self.lists[start:] if m['filters'].get('cortarNo')==code and m['filters'].get('page')==str(seq) and (self.filter_signature is None or self.signature(m)==self.filter_signature)]
+        return hit[-1] if hit else None
+    def signature(self,m):
+        return tuple(m['filters'].get(k) for k in ('realEstateType','tradeType','priceType'))
     def wait_list(self,start,code,seq,seconds=15):
         for _ in range(seconds):
             self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',waiting_page=seq)
-            hit=[(m,r) for m,r in self.lists[start:] if m['filters'].get('cortarNo')==code and m['filters'].get('page')==str(seq)]
-            if hit:return hit[-1]
+            hit=self.find_list(start,code,seq)
+            if hit:return hit
+        emit('PAGE_WAIT_DIAGNOSTIC',target=seq,observed=sorted({m['filters'].get('page','') for m,r in self.lists[start:] if m['filters'].get('cortarNo')==code}))
         raise Incomplete('REGION_OR_PAGE_NOT_CONFIRMED')
     def dismiss_overlay(self):
         self.check()
@@ -166,20 +172,24 @@ class Guest:
         # Initial known public route matches region; other categories through visible menu only.
         first=self.wait_list(0,code,1)
         self.dismiss_overlay()
-        if cat=='offices':return first
+        if cat=='offices':
+            self.list_start=0;self.filter_signature=self.signature(first[0]);return first
         control=self.pg.locator('.lnb_item:visible').filter(has_text=re.compile('^'+LABELS[cat]+'$'))
         if control.count()!=1:raise Incomplete('CATEGORY_CONTROL_NOT_UNIQUE')
         before=len(self.lists);control.click(timeout=5000)
-        return self.wait_list(before,code,1)
+        first=self.wait_list(before,code,1);self.list_start=before;self.filter_signature=self.signature(first[0]);return first
     def next(self,code,seq):
         self.pg.wait_for_timeout(2500);self.check()
-        start=len(self.lists)
+        start=self.list_start
+        hit=self.find_list(start,code,seq)
+        if hit:
+            emit('PREFETCHED_PAGE_USED',page=seq);return hit
         n=self.pg.evaluate("""() => [...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link')).length""")
         if n!=1:raise Incomplete('SCROLL_CONTAINER_NOT_UNIQUE')
         self.pg.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
         return self.wait_list(start,code,seq)
     def detail(self,idx,expected):
-        self.dismiss_overlay();links=self.pg.locator('a.item_link:visible')
+        beat('RUNNING',phase='DETAIL_CLICK');self.dismiss_overlay();links=self.pg.locator('a.item_link:visible')
         if idx>=links.count():raise Incomplete('VISIBLE_ROW_NOT_FOUND')
         start=len(self.details);links.nth(idx).click(timeout=5000)
         for _ in range(10):
@@ -226,7 +236,7 @@ def run_task(c,b,t,smoke=False):
                 g.pg.wait_for_timeout(1500);g.check()
             offset+=len(saved)
             if m['more'] is False:done=True;break
-            if smoke:err='SMOKE_ONLY';break
+            if smoke and (not '--smoke-page2' in sys.argv or seq>=2):err='SMOKE_ONLY';break
             if m['more'] is not True or stagnant>=3:raise Incomplete('PAGINATION_NO_PROGRESS')
             m,rows=g.next(t['region_code'],seq+1)
     except Restricted as e:
@@ -251,7 +261,7 @@ def run_task(c,b,t,smoke=False):
     return status,err
 def main():
     if STOP.exists():beat('STOPPED');return
-    c=connect();smoke='--smoke' in sys.argv
+    c=connect();smoke=('--smoke' in sys.argv or '--smoke-page2' in sys.argv)
     # Interrupted work remains recoverable; no duplicate identity rows.
     with c:c.execute("UPDATE capture_task SET status='PARTIAL',last_error='INTERRUPTED',updated_at=? WHERE status='RUNNING'",(utc(),))
     beat('STARTING')
