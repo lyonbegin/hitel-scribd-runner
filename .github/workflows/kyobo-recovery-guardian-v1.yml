@@ -1,0 +1,202 @@
+name: Kyobo Mac independent recovery guardian and offline fault test
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-recovery-guardian-v1.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Install independent supervisor of Kyobo recovery controller and test local crash recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          DB="$ROOT/domestic-db"
+          PY="$ROOT/.venv/bin/python"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          LABEL=com.hitel.kyobo.recovery-guardian-v1
+          TARGET=com.hitel.kyobo.queue-controller-v2
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          test -f "$DB/queue_controller_v2.py"
+          test -f "$DB/controller-plan-v2.json"
+          launchctl print "$DOMAIN/$TARGET" >/dev/null
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo GUARDIAN_ALREADY_INSTALLED; exit 1; fi
+          umask 077
+          cat > "$DB/recovery_guardian_v1.py" <<'PY'
+          """Independent local guardian for the exact Kyobo controller. No site traffic.
+          Never increases commissioning budget, clears stop files or starts other services.
+          """
+          import datetime,fcntl,json,os,re,sqlite3,subprocess,sys,time,traceback
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-Kyobo-mac/domestic-db"
+          TARGET="com.hitel.kyobo.queue-controller-v2"
+          INTERVAL=15
+          STALE=120
+          COOLDOWN=60
+          MAX_ATTEMPTS=3
+          TERMINAL={"ACCESS_BLOCKED","OPERATOR_STOP","QUEUE_FINISHED","BUDGET_COMPLETE","REVIEW_REQUIRED","STALE_REVIEW_REQUIRED"}
+          def utc():return datetime.datetime.now(datetime.timezone.utc)
+          def read(p):return json.loads(p.read_text()) if p.exists() else {}
+          def save(p,obj):
+              tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(obj,ensure_ascii=False),encoding="utf-8");tmp.replace(p)
+          def age(o):
+              stamp=o.get("heartbeat_utc")
+              if not isinstance(stamp,str):return None
+              return max(0,(utc()-datetime.datetime.fromisoformat(stamp)).total_seconds())
+          def state(s,**kw):
+              save(ROOT/"guardian-status.json",{"heartbeat_utc":utc().isoformat(),"pid":os.getpid(),"state":s,"network_requests":0,**kw})
+          def event(e,**kw):
+              with (ROOT/"guardian-events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":utc().isoformat(),"event":e,**kw},ensure_ascii=False)+"\n")
+          def decision(live,controller_state,age_seconds,remaining,eligible,worker_live,stop,repeated_error):
+              if stop:return "STOP_LATCH"
+              if controller_state in TERMINAL:return "INTENTIONAL_IDLE"
+              if remaining<=0 and not worker_live:return "BUDGET_IDLE"
+              if not eligible and not worker_live:return "QUEUE_IDLE"
+              if not live:return "RESTART_CONTROLLER"
+              if age_seconds is None or age_seconds>STALE or repeated_error:return "RESTART_STALE_CONTROLLER"
+              return "HEALTHY"
+          def selftest():
+              cases=[
+                  ((False,"MONITORING",10,1,20,False,False,False),"RESTART_CONTROLLER"),
+                  ((True,"MONITORING",121,1,20,True,False,False),"RESTART_STALE_CONTROLLER"),
+                  ((True,"MONITORING",5,1,20,True,False,False),"HEALTHY"),
+                  ((True,"OBSERVATION_ERROR",5,1,20,True,False,True),"RESTART_STALE_CONTROLLER"),
+                  ((False,"BUDGET_COMPLETE",200,0,20,False,False,False),"INTENTIONAL_IDLE"),
+                  ((False,"MONITORING",200,0,20,False,False,False),"BUDGET_IDLE"),
+                  ((False,"MONITORING",200,1,20,False,True,False),"STOP_LATCH"),
+                  ((False,"REVIEW_REQUIRED",200,1,20,False,False,False),"INTENTIONAL_IDLE"),
+                  ((False,"MONITORING",200,1,0,False,False,False),"QUEUE_IDLE"),
+                  ((False,"MONITORING",200,0,0,True,False,False),"RESTART_CONTROLLER")]
+              for args,want in cases:assert decision(*args)==want,(args,want)
+              print("GUARDIAN_SELFTEST_OK",len(cases),flush=True)
+          def service(domain,label):
+              r=subprocess.run(["/bin/launchctl","print",domain+"/"+label],capture_output=True,text=True,timeout=5)
+              if r.returncode:raise RuntimeError("service_not_loaded:"+label)
+              m=re.search(r"(?m)^\s*pid = (\d+)\s*$",r.stdout)
+              return any(l.strip()=="state = running" for l in r.stdout.splitlines()),int(m.group(1)) if m else None
+          def stop_latch():
+              return any((ROOT/p).exists() for p in ("access-stop.json","operator-stop.json"))
+          def main(domain):
+              with (ROOT/"guardian.lock").open("a") as lock:
+                  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  except BlockingIOError:return
+                  planfile=ROOT/"guardian-recovery-state.json"
+                  plan=read(planfile) or {"attempts":[],"error_since":None,"missing_since":None}
+                  while True:
+                      try:
+                          stamp=time.time();ctl=read(ROOT/"controller-status.json");worker=read(ROOT/"collector-status.json")
+                          p=read(ROOT/"controller-plan-v2.json")
+                          remaining=p["max_starts"]-p["starts"]
+                          assert type(remaining) is int and 0<=remaining<=3
+                          with sqlite3.connect((ROOT/"kyobo.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as db:
+                              eligible=db.execute("SELECT count(*) FROM jobs WHERE status IN ('pending','running','partial')").fetchone()[0]
+                          live,pid=service(domain,TARGET)
+                          worker_live,_=service(domain,"com.hitel.kyobo.catalog-collector-v1")
+                          ca=age(ctl);cs=ctl.get("state","UNKNOWN")
+                          if cs=="OBSERVATION_ERROR":
+                              if plan["error_since"] is None:plan["error_since"]=stamp
+                          else:plan["error_since"]=None
+                          if ca is None or (live and ctl.get("pid")!=pid):
+                              if plan["missing_since"] is None:plan["missing_since"]=stamp
+                              # Allow a newly started controller time to write its first heartbeat.
+                              ca=stamp-plan["missing_since"]
+                          else:plan["missing_since"]=None
+                          repeated=plan["error_since"] is not None and stamp-plan["error_since"]>=STALE
+                          action=decision(live,cs,ca,remaining,eligible,worker_live,stop_latch() or worker.get("state")=="BLOCKED",repeated)
+                          plan["attempts"]=[x for x in plan["attempts"] if stamp-x<900]
+                          save(planfile,plan)
+                          extra={"controller_state":cs,"controller_pid":pid,"controller_live":live,"controller_heartbeat_age":ca,"worker_live":worker_live,"remaining_authorized_starts":remaining,"eligible_jobs":eligible,"recent_attempts":len(plan["attempts"])}
+                          state(action,**extra)
+                          if action in ("RESTART_CONTROLLER","RESTART_STALE_CONTROLLER"):
+                              if len(plan["attempts"])>=MAX_ATTEMPTS:
+                                  state("RECOVERY_REVIEW_REQUIRED",**extra)
+                              elif not plan["attempts"] or stamp-plan["attempts"][-1]>=COOLDOWN:
+                                  # Only the exact installed controller may be restarted.
+                                  if live:
+                                      cmd=subprocess.run(["/bin/ps","-p",str(pid),"-o","command="],capture_output=True,text=True,timeout=5)
+                                      if not pid or cmd.returncode or str(ROOT/"queue_controller_v2.py") not in cmd.stdout:
+                                          state("IDENTITY_REVIEW_REQUIRED",**extra);time.sleep(INTERVAL);continue
+                                  if stop_latch():time.sleep(INTERVAL);continue
+                                  plan["attempts"].append(stamp);plan["error_since"]=None;plan["missing_since"]=None;save(planfile,plan)
+                                  args=["/bin/launchctl","kickstart"]+(["-k"] if live else [])+[domain+"/"+TARGET]
+                                  result=subprocess.run(args,capture_output=True,text=True,timeout=10)
+                                  event("CONTROLLER_RECOVERY_ATTEMPT",action=action,returncode=result.returncode,old_pid=pid)
+                      except Exception as exc:
+                          state("GUARDIAN_OBSERVATION_ERROR",reason=type(exc).__name__)
+                          event("GUARDIAN_OBSERVATION_ERROR",reason=type(exc).__name__,detail=str(exc)[:180])
+                          traceback.print_exc()
+                      time.sleep(INTERVAL)
+          if __name__=="__main__":
+              if "--self-test" in sys.argv:selftest()
+              else:main(sys.argv[1])
+          PY
+          "$PY" -m py_compile "$DB/recovery_guardian_v1.py"
+          "$PY" "$DB/recovery_guardian_v1.py" --self-test
+          "$PY" - "$PLIST" "$PY" "$DB" "$LABEL" "$DOMAIN" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,db,label,domain=sys.argv[1:];root=Path(db)
+          obj={"Label":label,"ProgramArguments":[py,str(root/"recovery_guardian_v1.py"),domain],"RunAtLoad":True,"KeepAlive":True,"ThrottleInterval":30,"StandardOutPath":str(root/"guardian.stdout.log"),"StandardErrorPath":str(root/"guardian.stderr.log")}
+          with open(path,"wb") as f:plistlib.dump(obj,f)
+          PY
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          sleep 3
+          "$PY" - "$DB" <<'PY'
+          import datetime,json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]);s=json.loads((root/"guardian-status.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s["heartbeat_utc"])).total_seconds()
+          assert 0<=age<=30 and s["network_requests"]==0 and s["state"]!="GUARDIAN_OBSERVATION_ERROR",s
+          print("GUARDIAN_LIVE",json.dumps({"heartbeat_age_seconds":age,**s},ensure_ascii=False))
+          PY
+          # Offline fault injection: a disposable launch agent that crashes once.
+          # No production process is killed; no browser/site requests; no budget consumed.
+          TESTDIR=$(mktemp -d "$DB/recovery-test.XXXXXX")
+          TESTLABEL=com.hitel.kyobo.recovery-test-$(id -u)-$$
+          TESTPLIST="$TESTDIR/test.plist"
+          cleanup() { launchctl bootout "$DOMAIN/$TESTLABEL" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          cat > "$TESTDIR/crash_once.py" <<'PY'
+          import json,os,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1]);p=root/"attempts.json"
+          old=json.loads(p.read_text()) if p.exists() else []
+          old.append({"pid":os.getpid(),"timestamp":time.time()})
+          t=p.with_suffix(".tmp");t.write_text(json.dumps(old));t.replace(p)
+          if len(old)==1:sys.exit(70)
+          time.sleep(60)
+          PY
+          "$PY" - "$TESTPLIST" "$PY" "$TESTDIR" "$TESTLABEL" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:];p=Path(root)
+          with open(path,"wb") as f:plistlib.dump({"Label":label,"ProgramArguments":[py,str(p/"crash_once.py"),root],"RunAtLoad":True,"KeepAlive":{"SuccessfulExit":False},"ThrottleInterval":5,"StandardOutPath":str(p/"stdout.log"),"StandardErrorPath":str(p/"stderr.log")},f)
+          PY
+          launchctl bootstrap "$DOMAIN" "$TESTPLIST"
+          "$PY" - "$TESTDIR" <<'PY'
+          import json,sys,time
+          from pathlib import Path
+          p=Path(sys.argv[1])/"attempts.json"
+          for _ in range(30):
+              if p.exists():
+                  a=json.loads(p.read_text())
+                  if len(a)>=2:
+                      dt=a[1]["timestamp"]-a[0]["timestamp"]
+                      assert a[0]["pid"]!=a[1]["pid"] and 0<dt<300
+                      print("OFFLINE_CRASH_RESTART_VERIFIED",json.dumps({"first_pid":a[0]["pid"],"second_pid":a[1]["pid"],"elapsed_seconds":dt,"production_process_killed":False,"site_requests":0}),flush=True)
+                      break
+              time.sleep(2)
+          else:raise SystemExit("offline fault test did not restart")
+          PY
+          cleanup
+          trap - EXIT
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code'
