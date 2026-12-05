@@ -1,0 +1,100 @@
+name: Kyobo Mac read-only progress watchdog install
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-progress-watchdog-install.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install independent read-only progress monitor and verify live heartbeat
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          PY="$ROOT/.venv/bin/python"
+          mkdir -p "$ROOT/progress" "$HOME/Library/LaunchAgents"
+          umask 077
+          cat > "$ROOT/progress/progress_watchdog.py" <<'PY'
+          import datetime,json,os,sqlite3,sys,time
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-Kyobo-mac"
+          OUT=ROOT/"progress"
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def read(path):
+              if not path.exists():return {}
+              return json.loads(path.read_text(encoding="utf-8"))
+          def atomic(path,obj):
+              tmp=path.with_suffix(".tmp")
+              tmp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding="utf-8")
+              tmp.replace(path)
+          def scan():
+              top=read(ROOT/"structure-probe/domestic-top-inventory.json")
+              middle={k for v in top.get("visited",{}).values() for k in v.get("children",{})}
+              sub=read(ROOT/"structure-probe/domestic-middle-inventory.json")
+              leaf={k for v in sub.get("visited",{}).values() for k in v.get("children",{})}
+              data={"top_total":len(top.get("top",{})),"top_done":len(top.get("visited",{})),"middle_total":len(middle),"middle_done":len(sub.get("visited",{})),"leaf_discovered":len(leaf),"inventory_errors":len(top.get("errors",{}))+len(sub.get("errors",{}))}
+              for name in ("kyobo","scribd"):
+                  p=ROOT/"domestic-db"/(name+".sqlite3")
+                  x={"database_present":p.is_file(),"job_states":None,"saved_rows":None}
+                  if p.is_file():
+                      with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=2) as db:
+                          tables={v[0] for v in db.execute("select name from sqlite_master where type='table'")}
+                          if "jobs" in tables:x["job_states"]=dict(db.execute("select status,count(*) from jobs group by status"))
+                          target="books" if name=="kyobo" else "candidates"
+                          if target in tables:x["saved_rows"]=db.execute("select count(*) from "+target).fetchone()[0]
+                  data[name]=x
+              return data
+          def main():
+              last=None
+              while True:
+                  try:
+                      summary=scan()
+                      obj={"heartbeat_utc":now(),"pid":os.getpid(),"network_requests":0,"progress":summary}
+                      atomic(OUT/"status.json",obj)
+                      if summary!=last:
+                          with (OUT/"events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":now(),"event":"PROGRESS_CHANGED","progress":summary},ensure_ascii=False)+"\n")
+                          last=summary
+                      if "--once" in sys.argv:print("PROGRESS_ONCE "+json.dumps(obj,ensure_ascii=False));return
+                  except Exception as e:
+                      atomic(OUT/"status.json",{"heartbeat_utc":now(),"pid":os.getpid(),"network_requests":0,"error":type(e).__name__})
+                      if "--once" in sys.argv:raise
+                  time.sleep(15)
+          if __name__=="__main__":main()
+          PY
+          chmod 700 "$ROOT/progress/progress_watchdog.py"
+          "$PY" "$ROOT/progress/progress_watchdog.py" --once
+          LABEL=com.hitel.kyobo.progress-watchdog
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          "$PY" - "$PLIST" "$PY" "$ROOT" "$LABEL" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:]
+          base=Path(root)/"progress"
+          obj={"Label":label,"ProgramArguments":[py,str(base/"progress_watchdog.py")],"RunAtLoad":True,"KeepAlive":True,"ThrottleInterval":15,"StandardOutPath":str(base/"watchdog.stdout.log"),"StandardErrorPath":str(base/"watchdog.stderr.log")}
+          with open(path,"wb") as f:plistlib.dump(obj,f)
+          PY
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+            launchctl kickstart -k "$DOMAIN/$LABEL"
+          else
+            launchctl bootstrap "$DOMAIN" "$PLIST"
+          fi
+          sleep 17
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code' || true
+          "$PY" - "$ROOT/progress/status.json" <<'PY'
+          import json,datetime,sys
+          from pathlib import Path
+          o=json.loads(Path(sys.argv[1]).read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(o["heartbeat_utc"])).total_seconds()
+          assert "progress" in o and 0<=age<=30 and o["network_requests"]==0
+          print("KYOBO_WATCHDOG_LIVE "+json.dumps({"age_seconds":age,**o},ensure_ascii=False))
+          PY
