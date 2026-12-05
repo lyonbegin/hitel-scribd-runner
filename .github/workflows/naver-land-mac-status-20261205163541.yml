@@ -1,0 +1,43 @@
+name: Naver Land Mac read-only status 20261205163541
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-status-20261205163541.yml]
+permissions: {}
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read status without altering data or stop record
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$D" <<'PY'
+          import sys,json,sqlite3,datetime,urllib.request
+          from pathlib import Path
+          d=Path(sys.argv[1])
+          def read(p):return json.loads(p.read_text()) if p.exists() else None
+          def db(p):return sqlite3.connect(p.as_uri()+'?mode=ro',uri=True)
+          c=db(d/'naverland-research-v1.sqlite3')
+          out={'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'worker':read(d/'collector-heartbeat.json'),'watchdog':read(d/'sqlite-progress-watchdog.json'),'stop':read(d/'collector-stop.json'),'counts':{t:c.execute('select count(*) from '+t).fetchone()[0] for t in ['article','listing_observation','detail_observation','detail_section','capture_payload']},'tasks':dict(c.execute('select status,count(*) from capture_task group by status')),'integrity':c.execute('pragma quick_check').fetchone()[0]}
+          p=d/'research-profile-20261206.sqlite3'
+          if p.exists():
+              a=db(p);out['profile']={'fields':a.execute('select count(*) from field_coverage').fetchone()[0],'tables':a.execute('select count(*) from source_table_counts').fetchone()[0],'integrity':a.execute('pragma quick_check').fetchone()[0]}
+          out['incidents']=[]
+          for p in sorted((d/'incident-delivery').glob('*.json')):
+              if p.name.endswith('.response.json'):continue
+              o=read(p);v={k:o.get(k) for k in ('job_id','status','time','remote_status','verified_live')}
+              if o.get('job_id'):
+                  try:
+                      with urllib.request.urlopen('https://ai-unni-participant.fly.dev/integrations/v1/public/jobs/'+o['job_id'],timeout=8) as f:q=json.load(f)
+                      v['remote']={k:q.get(k) for k in ('status','result_ready','verified_live','chatgpt_send_confirmed','assistant_reply_observed','error')}
+                  except Exception as e:v['remote_error']=type(e).__name__
+              out['incidents'].append(v)
+          print('LIVE_STATUS '+json.dumps(out,ensure_ascii=False))
+          PY
+          for L in com.hitel.naverland.incident-relay com.hitel.naverland.incident-outbox com.hitel.naverland.sqlite-progress-watchdog; do
+          echo "$L"; launchctl print "gui/$(id -u)/$L" 2>/dev/null | grep -E 'state =|pid =|last exit code' || true
+          done
