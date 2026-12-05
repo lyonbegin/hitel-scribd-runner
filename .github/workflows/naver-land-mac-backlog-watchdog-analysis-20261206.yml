@@ -1,0 +1,111 @@
+name: Naver Land Mac backlog and watchdog analysis (read-only, continue on errors)
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-backlog-watchdog-analysis-20261206.yml]
+permissions: {}
+jobs:
+  analyze:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Analyze existing local backlog and watchdog without writes
+        shell: bash
+        run: |
+          # Every diagnostic is isolated; errors do not cancel subsequent checks.
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import os,sys,sqlite3,json,datetime,subprocess,re,urllib.request,hashlib
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          D=Path.home()/'HITEL-NaverLand'/'database-v1'
+          DB=D/'naverland-research-v1.sqlite3'
+          STOP=D/'collector-stop.json'
+          def emit(name,status='ok',**kw):
+            print('NAVERLAND_LOCAL_ANALYSIS '+json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'check':name,'status':status,**kw},ensure_ascii=False,default=str),flush=True)
+          def safe(name,fn):
+            try:emit(name,'ok',data=fn())
+            except Exception as e:emit(name,'error',error_type=type(e).__name__,error=str(e)[:500])
+          def watchdog():
+            p=D/'sqlite-progress-watchdog.json'
+            out={'exists':p.exists()}
+            if p.exists():
+              try:out['state']=json.loads(p.read_text())
+              except Exception as e:out['parse_error']=type(e).__name__
+            ev=D/'sqlite-progress-watchdog-events.jsonl'
+            out['events_exists']=ev.exists()
+            if ev.exists():
+              lines=ev.read_text(errors='replace').splitlines()[-30:]
+              parsed=[]
+              for line in lines:
+                try:
+                  x=json.loads(line)
+                  parsed.append({k:x.get(k) for k in ('time','event','state','pid','phase','task','age','reason','error','db_mtime','last_progress_at') if k in x})
+                except Exception:parsed.append({'raw_tail':line[-300:]})
+              out['recent_events']=parsed
+            if STOP.exists():
+              try:out['stop_record']=json.loads(STOP.read_text())
+              except Exception as e:out['stop_parse_error']=type(e).__name__
+            return out
+          def database():
+            c=sqlite3.connect(DB.as_uri()+'?mode=ro',uri=True,timeout=3);c.execute('PRAGMA query_only=ON');c.row_factory=sqlite3.Row
+            tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            out={'quick_check':c.execute('PRAGMA quick_check').fetchone()[0]}
+            out['task_status']=dict(c.execute('SELECT status,COUNT(*) FROM capture_task GROUP BY status'))
+            out['detail_status']=dict(c.execute('SELECT status,COUNT(*) FROM detail_task GROUP BY status'))
+            out['incomplete_by_cause']=[dict(r) for r in c.execute("SELECT category,status,COALESCE(last_error,'<none>') error,COUNT(*) count,MIN(attempt_count) min_attempt,MAX(attempt_count) max_attempt FROM capture_task WHERE status IN ('FAILED','PARTIAL','BLOCKED') GROUP BY category,status,last_error ORDER BY count DESC,category,status")]
+            out['incomplete_by_region']=[dict(r) for r in c.execute("SELECT region_code,COUNT(*) total,SUM(status='FAILED') failed,SUM(status='PARTIAL') partial,SUM(status='BLOCKED') blocked FROM capture_task WHERE status IN ('FAILED','PARTIAL','BLOCKED') GROUP BY region_code ORDER BY total DESC,region_code LIMIT 25")]
+            reasons=Counter();by_category=Counter();samples=[]
+            q="SELECT r.response_id,r.region_code,r.category,r.page_no,r.endpoint_path,r.row_count,r.metadata_json FROM response r JOIN capture_payload p USING(response_id) WHERE r.page_no IS NOT NULL ORDER BY r.response_id"
+            for row in c.execute(q):
+              try:meta=json.loads(row['metadata_json'])
+              except Exception:
+                reason='metadata_invalid';meta={}
+              else:
+                f=meta.get('filters',{}) if isinstance(meta,dict) else {}
+                code=f.get('cortarNo');page=f.get('page')
+                if not isinstance(f,dict) or not f:reason='filters_missing'
+                elif code is None:reason='region_missing'
+                elif str(code)!=str(row['region_code']):reason='region_mismatch'
+                elif page is None:reason='page_missing'
+                elif str(page)!=str(row['page_no']):reason='page_mismatch'
+                else:reason='exact_region_page'
+              reasons[reason]+=1;by_category[(row['category'],reason)]+=1
+              if reason!='exact_region_page' and len(samples)<80:
+                f=meta.get('filters',{}) if isinstance(meta,dict) else {}
+                samples.append({'response_id':row['response_id'],'region':row['region_code'],'category':row['category'],'db_page':row['page_no'],'path':row['endpoint_path'],'filter_region':f.get('cortarNo'),'filter_page':f.get('page'),'realEstateType':f.get('realEstateType'),'tradeType':f.get('tradeType'),'priceType':f.get('priceType'),'rows':row['row_count'],'reason':reason})
+            out['saved_response_provenance']={'total':sum(reasons.values()),'by_reason':dict(reasons),'by_category_reason':[{'category':k[0],'reason':k[1],'count':v} for k,v in sorted(by_category.items())],'unmatched_samples':samples[:40]}
+            out['recent_attempts']=[dict(r) for r in c.execute("SELECT task_id,page_no,result,error_code,started_at,finished_at FROM capture_attempt WHERE result!='COMPLETED' OR error_code IS NOT NULL ORDER BY attempt_id DESC LIMIT 20")]
+            c.close()
+            return out
+          def launchd():
+            out={}
+            for label in ('com.hitel.naverland.sqlite-collector','com.hitel.naverland.sqlite-progress-watchdog','com.hitel.naverland.progress-watchdog','com.hitel.naverland.incident-outbox','com.hitel.naverland.incident-relay'):
+              try:
+                p=subprocess.run(['/bin/launchctl','print','gui/'+str(os.getuid())+'/'+label],capture_output=True,text=True,timeout=4)
+                lines=[x.strip() for x in (p.stdout+'\\n'+p.stderr).splitlines() if re.search(r'state =|pid =|last exit code|program =|path =|runs =|reason =',x)]
+                out[label]={'returncode':p.returncode,'lines':lines[:25]}
+              except Exception as e:out[label]={'error':type(e).__name__}
+            return out
+          def cdp():
+            out={}
+            for endpoint in ('version','list'):
+              try:
+                with urllib.request.urlopen('http://127.0.0.1:9777/json/'+endpoint,timeout=3) as r:
+                  data=json.load(r)
+                  if endpoint=='version':out['version']={k:data.get(k) for k in ('Browser','Protocol-Version','webSocketDebuggerUrl')}
+                  else:
+                    out['targets']={'count':len(data),'types':dict(Counter(x.get('type') for x in data)),'hosts':dict(Counter(re.sub(r'^https?://([^/]+).*',r'\\1',x.get('url','')) for x in data if x.get('url')))}
+              except Exception as e:out[endpoint+'_error']={'type':type(e).__name__,'message':str(e)[:200]}
+            return out
+          def processes():
+            p=subprocess.run(['/bin/ps','-axo','pid=,etime=,stat=,command='],capture_output=True,text=True,timeout=5)
+            rows=[x.strip() for x in p.stdout.splitlines() if re.search(r'collector-v1|sqlite-progress-watchdog|com.hitel.naverland.sqlite-collector',x,re.I)]
+            return {'returncode':p.returncode,'matching_processes':rows[:30]}
+          safe('watchdog_and_stop',watchdog)
+          safe('database_backlog_and_provenance',database)
+          safe('launchd_state',launchd)
+          safe('local_cdp_9777',cdp)
+          safe('collector_processes',processes)
+          emit('inspection_complete','ok',source_modified=False,db_modified=False,stop_record_modified=False,collector_started=False)
+          PY
