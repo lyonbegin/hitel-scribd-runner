@@ -1,0 +1,105 @@
+name: HITEL Naver Place restaurant initial-page response inventory
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-restaurant-firstpage-json-inventory-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Observe JSON response inventory of one normal search page
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess,datetime
+          from pathlib import Path
+          from urllib.parse import urlsplit,quote
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          assert not (base/"database-v1"/"site-probe-stop.json").exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          hosts={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          query="서울 강서구 등촌동 음식점"
+          rows=[];denied=[];errors=[]
+          def safe_name(v):return v if isinstance(v,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,100}",v) else None
+          def safe_keys(v):return [k for k in v if safe_name(k)][:60] if isinstance(v,dict) else []
+          def summary(v):
+              return {"type":type(v).__name__,"keys":safe_keys(v),"length":len(v) if isinstance(v,list) else None}
+          def list_groups(v,path="$",depth=0):
+              if depth>5:return
+              if isinstance(v,dict):
+                  for k in ("businesses","restaurants","items","places","list","results"):
+                      if k in v:yield from list_groups(v[k],path+"."+k,depth+1)
+              elif isinstance(v,list):
+                  ids=[x for x in v if isinstance(x,dict) and re.fullmatch(r"[0-9]{4,20}",str(x.get("id") or x.get("placeId"))) and isinstance(x.get("name") or x.get("placeName"),str)]
+                  if ids:
+                      yield {"path":path,"rows":len(v),"valid_business_records":len(ids),"record_keys":safe_keys(ids[0]),"sample":[{"id":str(x.get("id") or x.get("placeId")),"name":(x.get("name") or x.get("placeName"))[:120]} for x in ids[:3]]}
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              def guard():
+                  if denied or any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):
+                      raise SystemExit("ACCESS_RESTRICTION_STOP")
+                  f=page.frame(name="searchIframe")
+                  if f:
+                      try:t=f.locator("body").inner_text(timeout=500)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):raise SystemExit("VISIBLE_RESTRICTION")
+              def on_response(r):
+                  if urlsplit(r.url).hostname in hosts and r.status in (401,403,429):denied.append(r.status)
+              def done(req):
+                  u=urlsplit(req.url)
+                  if denied or u.hostname not in hosts or req.resource_type not in ("xhr","fetch"):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      body=r.json()
+                      batches=body if isinstance(body,list) else [body]
+                      ops=[]
+                      if u.path=="/graphql" and req.method=="POST":
+                          raw=req.post_data_json
+                          ops=raw if isinstance(raw,list) else [raw]
+                      item={"host":u.hostname,"path":re.sub(r"/[0-9]{4,}(?=/|$)","/{id}",u.path),"method":req.method,"status":r.status,"operations":[],"batches":[]}
+                      for op in ops:
+                          if isinstance(op,dict) and safe_name(op.get("operationName")):item["operations"].append(op["operationName"])
+                      for data in batches:
+                          if not isinstance(data,dict):continue
+                          roots=data.get("data")
+                          batch={"top_level":safe_keys(data),"roots":{}}
+                          if isinstance(roots,dict):
+                              for k,v in roots.items():
+                                  if not safe_name(k):continue
+                                  info=summary(v)
+                                  if k in ("placeList","restaurants","openingRestaurants"):
+                                      info["list_candidates"]=list(list_groups(v))
+                                  batch["roots"][k]=info
+                          else:
+                              batch["rest_shape"]=summary(data)
+                          item["batches"].append(batch)
+                      rows.append(item)
+                  except Exception as e:errors.append(type(e).__name__)
+              guard()
+              page.context.on("response",on_response);page.context.on("requestfinished",done)
+              r=page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=35000)
+              for _ in range(18):
+                  page.wait_for_timeout(750);guard()
+              f=page.frame(name="searchIframe")
+              report={"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"query":query,"main_status":r.status if r else None,"frame_path":urlsplit(f.url).path if f else None,"json_count":len(rows),"responses":rows,"parse_errors":errors,"scope":"initial page only; no pagination or DB mutation; metadata and up to three business samples per list"}
+              out=base/"place-survey-20261204"/"restaurant-initial-json-inventory-20261205.json"
+              out.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+              print("INVENTORY "+json.dumps(report,ensure_ascii=False),flush=True)
+              assert rows,"NO_JSON_OBSERVED"
+          PY
