@@ -1,0 +1,154 @@
+name: HITEL Naver Place restaurant schema integration smoke
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-live-schema-smoke-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  smoke:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Verify a single ordinary restaurant search and one observed page action
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,json,re,sqlite3,subprocess,time,hashlib,os
+          from pathlib import Path
+          from urllib.parse import urlsplit,quote
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac";dbdir=base/"database-v1"
+          stop=dbdir/"site-probe-stop.json";assert not stop.exists(),"SITE_REVIEW_REQUIRED"
+          assert not (dbdir/"worker-stop.json").exists(),"WORKER_STOPPED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          hosts={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com"}
+          denied=[];observed=[];shapes=[];seen=set()
+          query="서울 강서구 등촌동 음식점"
+          def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          def blocked(reason):
+              stop.write_text(json.dumps({"time":now(),"reason":reason},ensure_ascii=False))
+              raise SystemExit("ACCESS_RESTRICTION_STOP")
+          def check(page,frame=None):
+              if denied:blocked(str(denied[0]))
+              if any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):blocked("challenge")
+              if frame:
+                  text=frame.locator("body").inner_text(timeout=2000)
+                  if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",text):blocked("visible_restriction")
+          def safe_record(x):
+              if not isinstance(x,dict):return None
+              i=x.get("id") or x.get("placeId");name=x.get("name") or x.get("placeName")
+              if not re.fullmatch(r"[0-9]{4,20}",str(i)) or not isinstance(name,str):return None
+              # Store only basic public business data and explicit numeric category paths.
+              o={"id":str(i),"name":name[:160]}
+              for k in ("roadAddress","commonAddress","businessType"):
+                  if isinstance(x.get(k),str):o[k]=x[k][:160]
+              for k in ("hasBooking","visitorReviewCount","visitorReviewScore","blogCafeReviewCount"):
+                  if type(x.get(k)) in (bool,int,float):o[k]=x[k]
+              d=x.get("detailCid")
+              if isinstance(d,dict):
+                  o["detailCid"]={k:v for k,v in d.items() if k in ("c0","c1","c2","c3") and isinstance(v,str) and re.fullmatch(r"\d+(?:/\d+)*",v)}
+              return o
+          def groups(v,path="$",depth=0):
+              if depth>4:return
+              if isinstance(v,dict):
+                  for k in ("businesses","restaurants","items","places","list","results"):
+                      x=v.get(k)
+                      if isinstance(x,list):
+                          rows=[safe_record(y) for y in x];rows=[y for y in rows if y]
+                          if rows:yield path+"."+k,rows,v.get("total") if type(v.get("total")) is int else None
+                      elif isinstance(x,dict):yield from groups(x,path+"."+k,depth+1)
+              elif isinstance(v,list):
+                  rows=[safe_record(x) for x in v];rows=[x for x in rows if x]
+                  if rows:yield path,rows,None
+          with sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in browser.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              check(page,page.frame(name="searchIframe"))
+              def on_response(r):
+                  if urlsplit(r.url).hostname in hosts and r.request.resource_type in ("document","xhr","fetch") and r.status in (401,403,429):denied.append(r.status)
+              def done(req):
+                  if denied or urlsplit(req.url).hostname!="pcmap-api.place.naver.com" or urlsplit(req.url).path!="/graphql" or req.method!="POST":return
+                  try:
+                      res=req.response()
+                      if not res or res.status!=200 or "json" not in res.headers.get("content-type","").lower():return
+                      if int(res.headers.get("content-length","0") or "0")>2000000:return
+                      ops=req.post_data_json;data=res.json();ops=ops if isinstance(ops,list) else [ops];data=data if isinstance(data,list) else [data]
+                      if len(ops)!=len(data):return
+                      for op,d in zip(ops,data):
+                          if not isinstance(op,dict) or not isinstance(d,dict):continue
+                          name=op.get("operationName")
+                          if name not in ("getRestaurantsPcmap","getOpeningRestaurants","getPlaceList"):continue
+                          v=op.get("variables",{}).get("input",{})
+                          for root,val in d.get("data",{}).items():
+                              if root not in ("restaurants","openingRestaurants","placeList"):continue
+                              matches=list(groups(val))
+                              shapes.append({"operation":name,"root":root,"keys":list(val)[:30] if isinstance(val,dict) else [],"candidate_paths":[x[0] for x in matches]})
+                              if len(matches)!=1:continue
+                              path,rows,total=matches[0]
+                              key=(name,root,v.get("start"),tuple(x["id"] for x in rows))
+                              if key in seen:continue
+                              seen.add(key)
+                              # Explicit normalized projection, never the original response.
+                              observed.append({"event":"AJAX_BODY","status":200,"timestamp":now(),"capture_meta":{"operation":name,"root":root,"observed_list_path":path,"query":v.get("query") if isinstance(v.get("query"),str) else None,"start":v.get("start") if type(v.get("start")) is int else None,"display":v.get("display") if type(v.get("display")) is int else None,"projection":True},"body":{"data":{root:{"businesses":{"items":rows,"total":total}}}}})
+                  except Exception:pass
+              page.context.on("response",on_response);page.context.on("requestfinished",done)
+              r=page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=35000)
+              frame=None
+              for _ in range(20):
+                  page.wait_for_timeout(500);check(page)
+                  f=page.frame(name="searchIframe")
+                  if f and urlsplit(f.url).hostname=="pcmap.place.naver.com":
+                      try:
+                          check(page,f)
+                          if len(f.locator("body").inner_text(timeout=1000))>150:frame=f;break
+                      except Exception:continue
+              if not frame:raise SystemExit("SEARCH_FRAME_NOT_OBSERVED")
+              emit("FRAME",{"main_status":r.status if r else None,"path":urlsplit(frame.url).path})
+              # At most one additional UI action, on the actual observed page control.
+              candidates=[x for x in frame.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
+              if len(candidates)==1:
+                  check(page,frame);candidates[0].click(timeout=6000);emit("PAGE2_CLICK",True)
+                  for _ in range(20):
+                      page.wait_for_timeout(500);check(page,page.frame(name="searchIframe"))
+                      if observed:break
+              else:emit("PAGE2_CONTROL_NOT_UNIQUE",len(candidates))
+              check(page,page.frame(name="searchIframe"))
+          emit("OBSERVED_SCHEMA",shapes)
+          if not observed:raise SystemExit("NO_ACTUAL_LIST_PROJECTION")
+          p=dbdir/"authorized-inbox"/"restaurant-smoke-20261205.jsonl";assert not p.exists()
+          temp=p.with_suffix(".tmp");temp.write_text("".join(json.dumps(x,ensure_ascii=False)+"\n" for x in observed),encoding="utf-8");temp.replace(p)
+          sha=hashlib.sha256(p.read_bytes()).hexdigest()
+          count=sum(len(next(iter(x["body"]["data"].values()))["businesses"]["items"]) for x in observed)
+          emit("PROJECTION_SAVED",{"file":p.name,"responses":len(observed),"rows":count,"sha256":sha})
+          # The running local worker owns ingestion. Only after it commits, attach
+          # the exact observed request metadata to its response rows.
+          for _ in range(30):
+              with sqlite3.connect(dbdir/"place-research-v1.sqlite3",timeout=5) as c:
+                  q=c.execute("SELECT state FROM collection_task WHERE task_id=?",("import:"+sha,)).fetchone()
+                  if q and q[0]=="COMPLETED":
+                      with c:
+                          for i,x in enumerate(observed,1):
+                              meta=x["capture_meta"]
+                              rid=c.execute("SELECT response_id FROM capture_response JOIN capture_source USING(source_id) WHERE sha256=? AND source_line=?",(sha,i)).fetchone()
+                              assert rid
+                              c.execute("UPDATE capture_response SET operation=?,endpoint_path='/graphql' WHERE response_id=?",(meta["operation"],rid[0]))
+                              c.execute("UPDATE search_page SET query_text=?,start_offset=?,display_count=? WHERE response_id=?",(meta["query"],meta["start"],meta["display"],rid[0]))
+                          rows=c.execute("SELECT count(*) FROM search_page_member m JOIN search_page p USING(page_id) JOIN capture_response r USING(response_id) JOIN capture_source s USING(source_id) WHERE s.sha256=?",(sha,)).fetchone()[0]
+                          assert rows==count and c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+                          c.execute("UPDATE milestones SET state='PARTIAL',evidence=?,updated_at=? WHERE id='P05'",("additional industry actual list stored; remaining industries unverified",now()))
+                      emit("LIVE_SQL_VERIFIED",{"response_rows":rows,"new_source":True,"unique_places":c.execute("SELECT count(*) FROM place_identity").fetchone()[0],"queue":dict(c.execute("SELECT state,count(*) FROM collection_task GROUP BY state"))});break
+                  if q and q[0]=="FAILED":raise SystemExit("LOCAL_IMPORT_FAILED")
+              time.sleep(1)
+          else:raise SystemExit("LOCAL_IMPORT_NOT_CONFIRMED")
+          PY
