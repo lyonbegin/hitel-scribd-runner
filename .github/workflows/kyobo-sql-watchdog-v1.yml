@@ -1,0 +1,90 @@
+name: Kyobo Mac SQL progress watchdog upgrade
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-sql-watchdog-v1.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Upgrade only Kyobo monitor to read live SQLite and worker heartbeat
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          PY="$ROOT/.venv/bin/python"
+          OUT="$ROOT/progress"
+          LABEL=com.hitel.kyobo.progress-watchdog
+          umask 077
+          test -f "$OUT/progress_watchdog.py"
+          cp "$OUT/progress_watchdog.py" "$OUT/progress_watchdog.previous.py"
+          cat > "$OUT/progress_watchdog.next.py" <<'PY'
+          import datetime,json,os,sqlite3,sys,time
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-Kyobo-mac"
+          OUT=ROOT/"progress";DB=ROOT/"domestic-db"
+          def now():return datetime.datetime.now(datetime.timezone.utc)
+          def read(p):
+              if not p.exists():return {}
+              return json.loads(p.read_text(encoding="utf-8"))
+          def atomic(path,obj):
+              p=path.with_suffix(".tmp");p.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding="utf-8");p.replace(path)
+          def stats(name,tables):
+              p=DB/(name+".sqlite3")
+              if not p.exists():return {"database_present":False}
+              with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=3) as c:
+                  result={"database_present":True}
+                  for table in tables:result[table]=c.execute("SELECT count(*) FROM "+table).fetchone()[0]
+                  result["job_states"]=dict(c.execute("SELECT status,count(*) FROM jobs GROUP BY status"))
+                  result["last_job_update"]=c.execute("SELECT max(updated_at) FROM jobs").fetchone()[0]
+                  if name=="kyobo":
+                      result["inventory_by_depth"]=[{"depth":a,"state":b,"count":n} for a,b,n in c.execute("SELECT depth,inventory_state,count(*) FROM categories GROUP BY depth,inventory_state ORDER BY depth,inventory_state")]
+                      result["active_jobs"]=[{"job":a,"kind":b,"code":d,"page":e} for a,b,d,e in c.execute("SELECT job_id,kind,category_code,page FROM jobs WHERE status='running'")]
+                      result["last_page_saved"]=c.execute("SELECT max(observed_at) FROM catalog_pages").fetchone()[0]
+                  return result
+          def scan():
+              worker=read(DB/"collector-status.json")
+              age=None
+              if worker.get("heartbeat_utc"):age=(now()-datetime.datetime.fromisoformat(worker["heartbeat_utc"])).total_seconds()
+              worker_state=worker.get("state","NOT_STARTED")
+              return {"kyobo":stats("kyobo",("categories","category_edges","books","catalog_pages","rankings")),"scribd":stats("scribd",("jobs","book_links","candidates")),"collector":{**worker,"heartbeat_age_seconds":age,"stale_running":bool(worker_state=="RUNNING" and age is not None and age>60)},"access_stop":read(DB/"access-stop.json"),"network_requests":0}
+          def main():
+              last=None
+              while True:
+                  try:
+                      p=scan()
+                      obj={"heartbeat_utc":now().isoformat(),"pid":os.getpid(),"network_requests":0,"progress":p}
+                      atomic(OUT/"status.json",obj)
+                      signature=json.dumps({k:v for k,v in p.items() if k!="collector"},sort_keys=True)+str(p["collector"].get("state"))
+                      if signature!=last:
+                          with (OUT/"events.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":now().isoformat(),"event":"SQL_PROGRESS_CHANGED","progress":p},ensure_ascii=False)+"\n")
+                          last=signature
+                      if "--once" in sys.argv:print("SQL_PROGRESS_ONCE "+json.dumps(obj,ensure_ascii=False));return
+                  except Exception as e:
+                      atomic(OUT/"status.json",{"heartbeat_utc":now().isoformat(),"pid":os.getpid(),"error":type(e).__name__,"network_requests":0})
+                      if "--once" in sys.argv:raise
+                  time.sleep(15)
+          if __name__=="__main__":main()
+          PY
+          "$PY" -m py_compile "$OUT/progress_watchdog.next.py"
+          mv "$OUT/progress_watchdog.next.py" "$OUT/progress_watchdog.py"
+          "$PY" "$OUT/progress_watchdog.py" --once
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl kickstart -k "$DOMAIN/$LABEL"
+          sleep 17
+          "$PY" - "$OUT/status.json" <<'PY'
+          import json,datetime,sys
+          from pathlib import Path
+          s=json.loads(Path(sys.argv[1]).read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s["heartbeat_utc"])).total_seconds()
+          assert 0<=age<=30 and "progress" in s and s["network_requests"]==0
+          print("SQL_WATCHDOG_LIVE "+json.dumps({"age_seconds":age,**s},ensure_ascii=False))
+          PY
