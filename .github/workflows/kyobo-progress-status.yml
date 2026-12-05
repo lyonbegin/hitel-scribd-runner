@@ -16,7 +16,7 @@ jobs:
       - name: Read current V3 collector and SQL maintenance without site requests
         shell: bash
         run: |
-          # Combined Kyobo and DuckDuckGo live status check
+          # Inspect Kyobo technical stop and most recent errors
           set -euo pipefail
           test "$RUNNER_NAME" = HITEL-Kyobo-Mac
           ROOT="$HOME/HITEL-Kyobo-mac"
@@ -54,5 +54,5 @@ jobs:
               p=dbroot/name
               if p.exists():
                   print("EVENTS",name)
-                  for line in p.read_text().splitlines()[-5:]:print(line)
+                  for line in p.read_text().splitlines()[-18:]:print(line)
           PY
