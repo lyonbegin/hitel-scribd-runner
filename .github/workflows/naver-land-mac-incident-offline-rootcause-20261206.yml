@@ -1,0 +1,28 @@
+name: Naver Land offline incident root cause verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-incident-offline-rootcause-20261206.yml]
+permissions: {}
+jobs:
+  analyze:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Diagnose failed tasks and region metadata locally without site requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$DIR" <<'PY'
+          import sqlite3,json,sys
+          from pathlib import Path
+          d=Path(sys.argv[1]);c=sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row
+          print('FAILURE_COUNTS',json.dumps([dict(x) for x in c.execute("select status,last_error,count(*) n from capture_task where status in ('FAILED','PARTIAL') group by status,last_error order by n desc")],ensure_ascii=False))
+          for r in c.execute("select region_code,name,map_x_raw,map_y_raw from region where region_code in ('1111013600','1111013700','1111013800','1111013900')"):
+              code=r['region_code'];counts=[dict(x) for x in c.execute("select source_count_key,article_count from region_article_count where region_code=? order by source_count_key",(code,))]
+              tasks=[dict(x) for x in c.execute("select category,status,last_error,last_success_page from capture_task where region_code=?",(code,))]
+              print('REGION_DIAG',json.dumps({'region':dict(r),'prior_count':counts,'tasks':tasks},ensure_ascii=False))
+          print('STOP_RECORD',(d/'collector-stop.json').read_text())
+          PY
