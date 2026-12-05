@@ -430,6 +430,7 @@ jobs:
               emit("V10_RESULT",before=before,after=after,delta={k:after[k]-before[k] for k in before},queue=q.metrics(c),error=failure,integrity="ok",scope="one category sample")
               assert list_saved,"LIST_STAGE_NOT_CONFIRMED"
           def continuous_main():
+              global CURRENT_TASK
               def progress_guard():
                   global CURRENT_TASK
                   while not STOP.exists():
