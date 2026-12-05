@@ -1,0 +1,201 @@
+name: Kyobo Mac queue recovery v2
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-queue-recovery-v2.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  repair:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Recover own controller only, preserve existing collection budget and SQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          DB="$ROOT/domestic-db"
+          PY="$ROOT/.venv/bin/python"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          OLD=com.hitel.kyobo.queue-controller-v1
+          WORKER=com.hitel.kyobo.catalog-collector-v1
+          LABEL=com.hitel.kyobo.queue-controller-v2
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          test -f "$DB/controller-plan.json"
+          test -f "$DB/catalog_collector_v1.py"
+          test ! -f "$DB/access-stop.json"
+          test ! -f "$DB/operator-stop.json"
+          echo V1_ERROR_TRACE
+          if test -f "$DB/controller.stderr.log"; then tail -n 30 "$DB/controller.stderr.log"; fi
+          if launchctl print "$DOMAIN/$OLD" 2>/dev/null | grep -q 'state = running'; then echo OLD_CONTROLLER_ACTIVE_REVIEW; exit 1; fi
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then echo V2_ALREADY_INSTALLED; exit 1; fi
+          launchctl print "$DOMAIN/$WORKER" >/dev/null
+          umask 077
+          cat > "$DB/queue_controller_v2.py" <<'PY'
+          """Bounded local process recovery. No network requests or access-stop bypass."""
+          import datetime,fcntl,json,os,re,sqlite3,subprocess,sys,time,traceback
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-Kyobo-mac"
+          DB=ROOT/"domestic-db"
+          DOMAIN=sys.argv[1] if len(sys.argv)>1 else ""
+          WORKER="com.hitel.kyobo.catalog-collector-v1"
+          PLAN=DB/"controller-plan-v2.json"
+          INTERVAL=15
+          STALE_SECONDS=120
+          START_TIMEOUT=60
+          COOLDOWN=60
+          def now():return datetime.datetime.now(datetime.timezone.utc)
+          def read(p):return json.loads(p.read_text()) if p.exists() else {}
+          def save(p,obj):
+              tmp=p.with_suffix(".tmp");tmp.write_text(json.dumps(obj,ensure_ascii=False),encoding="utf-8");tmp.replace(p)
+          def status(s,**extra):
+              save(DB/"controller-status.json",{"heartbeat_utc":now().isoformat(),"pid":os.getpid(),"version":2,"state":s,**extra})
+          def event(name,**kw):
+              with (DB/"controller-events-v2.jsonl").open("a",encoding="utf-8") as f:f.write(json.dumps({"time":now().isoformat(),"event":name,**kw},ensure_ascii=False)+"\n")
+          def age(w):
+              stamp=w.get("heartbeat_utc")
+              if not isinstance(stamp,str):return None
+              try:return max(0,(now()-datetime.datetime.fromisoformat(stamp)).total_seconds())
+              except (TypeError,ValueError):return None
+          def service():
+              r=subprocess.run(["/bin/launchctl","print",DOMAIN+"/"+WORKER],capture_output=True,text=True,timeout=5)
+              if r.returncode:raise RuntimeError("worker_service_missing")
+              active=any(l.strip()=="state = running" for l in r.stdout.splitlines())
+              pid=re.search(r"(?m)^\s*pid = (\d+)\s*$",r.stdout)
+              return active,int(pid.group(1)) if pid else None
+          def queue():
+              with sqlite3.connect((DB/"kyobo.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=3) as c:
+                  return {k:v for k,v in c.execute("SELECT status,count(*) FROM jobs GROUP BY status")}
+          def blocked(w):
+              return (DB/"access-stop.json").exists() or w.get("state")=="BLOCKED"
+          def stopped():
+              return (DB/"operator-stop.json").exists()
+          def classify(live,w,pending,remaining,awaiting,elapsed,heartbeat_age):
+              if w.get("state")=="BLOCKED":return "ACCESS_BLOCKED"
+              if awaiting and elapsed<START_TIMEOUT:return "WAIT_START"
+              if awaiting:return "START_TIMEOUT"
+              if live:
+                  if heartbeat_age is not None and heartbeat_age>STALE_SECONDS:return "STALE_WORKER"
+                  return "MONITORING"
+              if not pending:return "QUEUE_FINISHED"
+              if remaining<=0:return "BUDGET_COMPLETE"
+              if w.get("state")=="BATCH_COMPLETE":return "START_NORMAL"
+              if w.get("state") in ("RUNNING","STARTING"):return "RECOVER_INTERRUPTED"
+              return "REVIEW_REQUIRED"
+          def selftest():
+              cases=[
+                  ((False,{"state":"BATCH_COMPLETE"},10,2,False,0,300),"START_NORMAL"),
+                  ((False,{"state":"RUNNING"},10,2,False,0,300),"RECOVER_INTERRUPTED"),
+                  ((True,{"state":"RUNNING"},10,2,False,0,121),"STALE_WORKER"),
+                  ((True,{"state":"RUNNING"},10,2,False,0,5),"MONITORING"),
+                  ((False,{"state":"BLOCKED"},10,2,False,0,300),"ACCESS_BLOCKED"),
+                  ((False,{"state":"BATCH_COMPLETE"},10,0,False,0,300),"BUDGET_COMPLETE"),
+                  ((False,{"state":"BATCH_COMPLETE"},0,2,False,0,300),"QUEUE_FINISHED"),
+                  ((False,{"state":"BATCH_COMPLETE"},10,2,True,30,300),"WAIT_START"),
+                  ((False,{"state":"BATCH_COMPLETE"},10,2,True,61,300),"START_TIMEOUT"),
+                  ((False,{"state":"ERROR_STOP"},10,2,False,0,300),"REVIEW_REQUIRED")]
+              for args,expected in cases:assert classify(*args)==expected,(args,expected)
+              print("RECOVERY_SELFTEST_OK",len(cases),flush=True)
+          def init_plan():
+              if PLAN.exists():return read(PLAN)
+              old=read(DB/"controller-plan.json")
+              cap=old.get("max_additional_batches");used=old.get("launched")
+              if type(cap) is not int or type(used) is not int or not 0<=used<=cap<=3:raise RuntimeError("invalid_previous_budget")
+              cfg={"max_starts":cap-used,"starts":0,"awaiting_since":None,"previous_heartbeat":None,"last_attempt":0}
+              save(PLAN,cfg);return cfg
+          def start(cfg,w,reason):
+              # Consume a start before the action. Never silently reset this budget.
+              cfg["starts"]+=1;cfg["awaiting_since"]=time.time()
+              cfg["previous_heartbeat"]=w.get("heartbeat_utc");cfg["last_attempt"]=time.time();save(PLAN,cfg)
+              event("START_ATTEMPT",reason=reason,starts=cfg["starts"],max_starts=cfg["max_starts"])
+              if blocked(w) or stopped():return
+              r=subprocess.run(["/bin/launchctl","kickstart",DOMAIN+"/"+WORKER],capture_output=True,text=True,timeout=10)
+              event("START_RESULT",returncode=r.returncode)
+          def stop_stale(pid,w):
+              # Only the exact collector LaunchAgent, never Chrome or a runner.
+              if not pid or w.get("pid")!=pid:return False
+              cmd=subprocess.run(["/bin/ps","-p",str(pid),"-o","command="],capture_output=True,text=True,timeout=5)
+              if cmd.returncode or str(DB/"catalog_collector_v1.py") not in cmd.stdout:return False
+              if blocked(w) or stopped():return False
+              r=subprocess.run(["/bin/launchctl","kill","SIGTERM",DOMAIN+"/"+WORKER],capture_output=True,text=True,timeout=10)
+              event("STALE_COLLECTOR_TERMINATE",pid=pid,returncode=r.returncode)
+              return r.returncode==0
+          def main():
+              with (DB/"controller-v2.lock").open("a") as lock:
+                  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  except BlockingIOError:return 0
+                  cfg=init_plan()
+                  while True:
+                      try:
+                          w=read(DB/"collector-status.json");states=queue();live,pid=service()
+                          remaining=cfg["max_starts"]-cfg["starts"]
+                          pending=states.get("pending",0)+states.get("running",0)+states.get("partial",0)
+                          if blocked(w):status("ACCESS_BLOCKED",remaining=remaining,job_states=states);return 0
+                          if stopped():status("OPERATOR_STOP",remaining=remaining);return 0
+                          waiting=cfg["awaiting_since"] is not None
+                          if waiting and isinstance(w.get("heartbeat_utc"),str) and w["heartbeat_utc"]!=cfg["previous_heartbeat"]:
+                              cfg["awaiting_since"]=None;save(PLAN,cfg);waiting=False;event("START_VERIFIED",pid=w.get("pid"))
+                          elapsed=time.time()-float(cfg["awaiting_since"]) if waiting else 0
+                          wa=age(w)
+                          decision=classify(live,w,pending,remaining,waiting,elapsed,wa)
+                          status(decision,remaining=remaining,job_states=states,worker_pid=pid,worker_state=w.get("state"),worker_heartbeat_age_seconds=wa)
+                          if decision in ("ACCESS_BLOCKED","QUEUE_FINISHED","BUDGET_COMPLETE","REVIEW_REQUIRED"):return 0
+                          if decision=="START_TIMEOUT":
+                              cfg["awaiting_since"]=None;save(PLAN,cfg);event("START_TIMEOUT")
+                              if live:return 0
+                          elif decision in ("START_NORMAL","RECOVER_INTERRUPTED"):
+                              if time.time()-cfg["last_attempt"]>=COOLDOWN:start(cfg,w,decision)
+                          elif decision=="STALE_WORKER":
+                              if remaining<=0 or not stop_stale(pid,w):
+                                  status("STALE_REVIEW_REQUIRED",remaining=remaining,worker_pid=pid);return 0
+                              cfg["last_attempt"]=time.time();save(PLAN,cfg)
+                          time.sleep(INTERVAL)
+                      except (OSError,ValueError,TypeError,sqlite3.Error,subprocess.SubprocessError,RuntimeError) as e:
+                          # A transient observation error cannot permanently kill the manager.
+                          status("OBSERVATION_ERROR",reason=type(e).__name__)
+                          event("OBSERVATION_ERROR",reason=type(e).__name__,detail=str(e)[:180])
+                          traceback.print_exc();time.sleep(INTERVAL)
+          if __name__=="__main__":
+              if "--self-test" in sys.argv:selftest()
+              else:
+                  try:sys.exit(main())
+                  except Exception:
+                      traceback.print_exc();sys.exit(1)
+          PY
+          "$PY" -m py_compile "$DB/queue_controller_v2.py"
+          "$PY" "$DB/queue_controller_v2.py" --self-test
+          "$PY" - "$PLIST" "$PY" "$DB" "$LABEL" "$DOMAIN" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,db,label,domain=sys.argv[1:]
+          root=Path(db)
+          o={"Label":label,"ProgramArguments":[py,str(root/"queue_controller_v2.py"),domain],"RunAtLoad":True,"KeepAlive":{"SuccessfulExit":False},"ThrottleInterval":60,"StandardOutPath":str(root/"controller-v2.stdout.log"),"StandardErrorPath":str(root/"controller-v2.stderr.log")}
+          with open(path,"wb") as f:plistlib.dump(o,f)
+          PY
+          # Retire the stopped old controller only. Preserve its files and state.
+          if launchctl print "$DOMAIN/$OLD" >/dev/null 2>&1; then launchctl bootout "$DOMAIN/$OLD"; fi
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          "$PY" - "$DB" <<'PY'
+          import datetime,json,sqlite3,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          def counts():
+              with sqlite3.connect(root/"kyobo.sqlite3") as db:return {t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("books","rankings","catalog_pages")}
+          base=counts();print("RECOVERY_BASELINE",json.dumps(base),flush=True)
+          for _ in range(35):
+              time.sleep(3)
+              p=root/"controller-status.json";w=root/"collector-status.json"
+              if not p.exists() or not w.exists():continue
+              s=json.loads(p.read_text());c=json.loads(w.read_text());n=counts()
+              print("RECOVERY_LIVE",json.dumps({"controller":s,"collector":c,"sql":n},ensure_ascii=False),flush=True)
+              if s.get("version")==2 and c.get("state")=="RUNNING" and n["catalog_pages"]>base["catalog_pages"]:break
+              if s.get("version")==2 and s.get("state") in ("ACCESS_BLOCKED","REVIEW_REQUIRED","BUDGET_COMPLETE","OPERATOR_STOP","QUEUE_FINISHED","STALE_REVIEW_REQUIRED"):raise SystemExit("Terminal state before new verified page")
+          else:raise SystemExit("No verified SQL increase during validation")
+          PY
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code' || true
