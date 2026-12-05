@@ -146,6 +146,145 @@ class Guest:
             hit=[(m,r) for m,r in self.lists[start:] if m['filters'].get('cortarNo')==code and m['filters'].get('page')==str(seq)]
             if hit:return hit[-1]
         raise Incomplete('REGION_OR_PAGE_NOT_CONFIRMED')
+    def dismiss_overlay(self):
+        self.check()
+        overlay=self.pg.locator('.dimmed[aria-hidden="false"]:visible')
+        if overlay.count():
+            close=self.pg.locator('button:visible,a:visible,[role=button]:visible').filter(has_text=re.compile(r'^\s*(닫기|나중에 보기|건너뛰기)\s*
+        lat,lon=(x,y) if 37<x<38 and 126<y<128 else (y,x)
+        if not(37<lat<38 and 126<lon<128):raise Incomplete('INVALID_REGION_COORDINATE')
+        nav=self.pg.goto(f'https://{HOST}/offices?ms={lat},{lon},17',wait_until='domcontentloaded',timeout=30000)
+        self.check()
+        if nav and nav.status>=400:raise Incomplete('PUBLIC_NAVIGATION_FAILED')
+        # Initial known public route matches region; other categories through visible menu only.
+        first=self.wait_list(0,code,1)
+        self.dismiss_overlay()
+        if cat=='offices':return first
+        control=self.pg.locator('.lnb_item:visible').filter(has_text=re.compile('^'+LABELS[cat]+'$'))
+        if control.count()!=1:raise Incomplete('CATEGORY_CONTROL_NOT_UNIQUE')
+        before=len(self.lists);control.click(timeout=5000)
+        return self.wait_list(before,code,1)
+    def next(self,code,seq):
+        self.pg.wait_for_timeout(2500);self.check()
+        start=len(self.lists)
+        n=self.pg.evaluate("""() => [...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link')).length""")
+        if n!=1:raise Incomplete('SCROLL_CONTAINER_NOT_UNIQUE')
+        self.pg.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
+        return self.wait_list(start,code,seq)
+    def detail(self,idx,expected):
+        self.dismiss_overlay();links=self.pg.locator('a.item_link:visible')
+        if idx>=links.count():raise Incomplete('VISIBLE_ROW_NOT_FOUND')
+        start=len(self.details);links.nth(idx).click(timeout=5000)
+        for _ in range(10):
+            self.pg.wait_for_timeout(800);self.check()
+            if len(self.details)>start:
+                hit=[(m,o) for m,o in self.details[start:] if str(o['articleDetail'].get('articleNo',''))==expected]
+                if not hit:raise Incomplete('DETAIL_ARTICLE_MISMATCH')
+                self.pg.wait_for_timeout(1000);self.check()
+                return (hit[-1][0],hit[-1][1],self.pg.locator('body').inner_text(timeout=5000))
+        raise Incomplete('DETAIL_RESPONSE_NOT_OBSERVED')
+    def close(self):self.cx.close()
+def run_task(c,b,t,smoke=False):
+    global active_task
+    task=t['task_id'];active_task=task;sid=uuid.uuid4().hex;ts=utc()
+    with c:
+        c.execute("UPDATE capture_task SET status='RUNNING',attempt_count=attempt_count+1,updated_at=?,last_error=NULL WHERE task_id=?",(ts,task))
+        ai=add(c,'capture_attempt',{'task_id':task,'started_at':ts,'result':'RUNNING'})
+        add(c,'collection_snapshot',{'snapshot_id':sid,'task_id':task,'started_at':ts})
+    beat('RUNNING',phase='NAVIGATE');emit('TASK_START',task=task,snapshot=sid)
+    g=None;done=False;err=None;blocked=False;count=0;scope=False;seq=0
+    try:
+        g=Guest(b)
+        m,rows=g.open(t['region_code'],t['category'],float(t['map_x_raw']),float(t['map_y_raw']))
+        # No trade filter on the request means default all; explicit filters are not accepted as full coverage.
+        scope=not bool(m['filters'].get('tradeType'))
+        offset=0;seen=set();stagnant=0
+        while True:
+            seq=int(m['filters']['page'])
+            if m['filters'].get('cortarNo')!=t['region_code']:raise Incomplete('REGION_MISMATCH')
+            saved=store_list(c,sid,t,m,rows);count+=len(saved)
+            new={r['articleNo'] for r in saved}-seen;seen.update(r['articleNo'] for r in saved)
+            stagnant=0 if new or not m['more'] else stagnant+1
+            # Detail clicks verify response ID; no guessed or replayed API URLs.
+            for i,r in enumerate(saved):
+                no=r['articleNo'];d=c.execute('SELECT status,attempt_count FROM detail_task WHERE article_no=?',(no,)).fetchone()
+                if d['status']=='COMPLETED' or d['attempt_count']>=2:continue
+                if smoke and i>0:break
+                try:
+                    dm,obj,visible=g.detail(offset+i,no);store_detail(c,sid,t,dm,obj,no,visible)
+                except Restricted:raise
+                except Exception as e:
+                    reason=str(e).split('\n')[0][:120] if isinstance(e,Incomplete) else type(e).__name__
+                    detail_fail(c,no,reason);emit('DETAIL_FAILED',task=task,reason=reason)
+                g.pg.wait_for_timeout(1500);g.check()
+            offset+=len(saved)
+            if m['more'] is False:done=True;break
+            if smoke:err='SMOKE_ONLY';break
+            if m['more'] is not True or stagnant>=3:raise Incomplete('PAGINATION_NO_PROGRESS')
+            m,rows=g.next(t['region_code'],seq+1)
+    except Restricted as e:
+        blocked=True;err=str(e);atomic(STOP,{'time':utc(),'reason':err,'task':task})
+    except Exception as e:
+        err=str(e).split('\n')[0][:120] if isinstance(e,Incomplete) else type(e).__name__
+    finally:
+        if g:
+            try:g.close()
+            except Exception:pass
+    # List terminal alone is not overall completeness; incomplete coverage remains PARTIAL.
+    pending=c.execute("""SELECT COUNT(DISTINCT o.article_no) FROM listing_observation o JOIN response r USING(response_id) JOIN detail_task d ON d.article_no=o.article_no WHERE r.region_code=? AND r.category=? AND d.status!='COMPLETED'""",(t['region_code'],t['category'])).fetchone()[0]
+    status='BLOCKED' if blocked else ('COMPLETED' if done and scope and pending==0 and t['category']!='complexes' else ('PARTIAL' if count or t['last_success_page'] else 'FAILED'))
+    with c:
+        c.execute('UPDATE collection_snapshot SET finished_at=?,list_terminal=?,scope_verified=?,error=? WHERE snapshot_id=?',(utc(),int(done),int(scope),err,sid))
+        c.execute('UPDATE capture_task SET status=?,terminal_observed=?,last_error=?,updated_at=? WHERE task_id=?',(status,int(done),err,utc(),task))
+        c.execute('UPDATE capture_attempt SET finished_at=?,page_no=?,result=?,error_code=? WHERE attempt_id=?',(utc(),seq,status,err,ai))
+    emit('TASK_END',task=task,status=status,list_terminal=done,scope_verified=scope,rows=count,detail_pending=pending,error=err)
+    beat('BLOCKED' if blocked else 'IDLE')
+    active_task=None
+    if blocked:raise Restricted(err)
+    return status,err
+def main():
+    if STOP.exists():beat('STOPPED');return
+    c=connect();smoke='--smoke' in sys.argv
+    # Interrupted work remains recoverable; no duplicate identity rows.
+    with c:c.execute("UPDATE capture_task SET status='PARTIAL',last_error='INTERRUPTED',updated_at=? WHERE status='RUNNING'",(utc(),))
+    beat('STARTING')
+    query="""SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.status IN ('PENDING','PARTIAL','FAILED') AND t.attempt_count<3 ORDER BY CASE WHEN t.task_id='1150010100:offices' THEN 0 WHEN t.category='complexes' THEN 2 ELSE 1 END,t.region_code,t.category"""
+    with sync_playwright() as p:
+        b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+        for round_no in range(1 if smoke else 3):
+            if STOP.exists():break
+            tasks=c.execute("SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:offices'" if smoke else query).fetchall()
+            emit('QUEUE_READY',tasks=len(tasks),smoke=smoke,round=round_no+1)
+            if not tasks:break
+            fails=0
+            for task in tasks:
+                if STOP.exists():break
+                try:status,err=run_task(c,b,task,smoke)
+                except Restricted:break
+                fails=fails+1 if status=='FAILED' else 0
+                if fails>=5:
+                    atomic(STOP,{'time':utc(),'reason':'REPEATED_TECHNICAL_FAILURE_REVIEW_REQUIRED'});break
+                beat('BETWEEN_TASKS');time.sleep(3)
+            if not smoke and not STOP.exists():beat('BETWEEN_PASSES');time.sleep(30)
+    beat('STOPPED' if STOP.exists() else ('SMOKE_FINISHED' if smoke else 'QUEUE_PASS_FINISHED'))
+    emit('WORKER_FINISHED',stop=STOP.exists(),smoke=smoke)
+if __name__=='__main__':
+    os.umask(0o077)
+    # A hung controller exits nonzero so launchd can restart; never restart a recorded access stop.
+    def watchdog():
+        while True:
+            time.sleep(15)
+            if not STOP.exists() and time.monotonic()-last_beat>120:
+                emit('WATCHDOG_STALE_EXIT',age=round(time.monotonic()-last_beat));os._exit(70)
+    threading.Thread(target=watchdog,daemon=True).start()
+    main()
+))
+            aria=self.pg.locator('button[aria-label="닫기"]:visible,button[title="닫기"]:visible')
+            if close.count()==1:close.click(timeout=5000)
+            elif aria.count()==1:aria.click(timeout=5000)
+            else:raise Incomplete('OPTIONAL_OVERLAY_CLOSE_NOT_IDENTIFIED')
+            self.pg.wait_for_timeout(1000);self.check()
+            emit('PUBLIC_OVERLAY_DISMISSED')
     def open(self,code,cat,x,y):
         lat,lon=(x,y) if 37<x<38 and 126<y<128 else (y,x)
         if not(37<lat<38 and 126<lon<128):raise Incomplete('INVALID_REGION_COORDINATE')
