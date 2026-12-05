@@ -55,8 +55,7 @@ jobs:
           # One diagnostic sample per new route family; the existing restaurant/hair results
           # are retained. Never treat this test as a full crawl or enable unattended site access.
           # One explicitly bounded regression of the combined modules.
-          CAT="N주문"
-          OFFSET=1
+          # Category and offset are claimed from the durable SQL queue at runtime.
           SCOPE="서울 강서구 등촌동"
           RUN=uuid.uuid4().hex
           def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -249,26 +248,33 @@ jobs:
               backup=ROOT/"place-research-before-integrated-v10.sqlite3"
               if not backup.exists():
                   with sqlite3.connect(backup) as dest:c.backup(dest)
-              q.schema(c);v7.schema(c);q.reconcile(c);before=counts(c)
+              q.schema(c);v7.schema(c);q.recover(c);q.reconcile(c);before=counts(c)
               # Check the known null response is not eligible for review retry, using real DB evidence.
               old=c.execute("SELECT state FROM v7_detail_component_state WHERE place_id='2066967049' AND root='visitorReviewStats'").fetchone()
               assert old and old[0]=="NULL_CONFIRMED"
               assert c.execute("SELECT state FROM collection_task WHERE task_id='list-v6:병원:71'").fetchone()[0]=="COMPLETED"
               emit("PRESERVED_CHECKPOINTS",hospital_list="COMPLETED",hospital_review=old[0])
               q.test(c);v7.test()
-              key=q.task_id(CAT,OFFSET);query=SCOPE+" "+CAT
-              with c:q.seed_page(c,CAT,OFFSET)
-              row=c.execute("SELECT state,attempt_count FROM collection_task WHERE task_id=?",(key,)).fetchone()
-              if row[0]=="COMPLETED":
-                  emit("V10_SKIPPED_COMPLETED",task=key);return
-              if row[0] not in ("PENDING","PARTIAL") or row[1]>=2:
-                  emit("V10_SKIPPED_TERMINAL",task=key,state=row[0]);return
               pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
               assert any("--user-data-dir="+str(ROOT.parent/"chrome-profile") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"WRONG_PROFILE"
+              job=q.claim(c)
+              if not job:
+                  emit("V10_QUEUE_EMPTY",queue=q.metrics(c));return
+              key,attempt_number,aid=job
+              task_row=c.execute("SELECT scope_json FROM collection_task WHERE task_id=?",(key,)).fetchone()
+              if not task_row:
+                  q.finish_failure(c,job,"TASK_SCOPE_MISSING")
+                  emit("V10_TASK_SCOPE_MISSING",task=key);return
+              task_scope=json.loads(task_row[0])
+              CAT=task_scope.get("category")
+              OFFSET=task_scope.get("start_offset")
+              query=task_scope.get("query")
+              if CAT not in CONTRACT or type(OFFSET) is not int or OFFSET<1 or query!=SCOPE+" "+CAT:
+                  q.finish_failure(c,job,"TASK_SCOPE_INVALID")
+                  emit("V10_TASK_SCOPE_INVALID",task=key);return
+              emit("V10_TASK_CLAIMED",task=key,category=CAT,offset=OFFSET,attempt=attempt_number)
               with c:
                   w.ins(c,"capture_source",sha256=hashlib.sha256(("bounded-ui:"+RUN).encode()).hexdigest(),filename="bounded-ui-diagnostic:"+RUN,mode="authorized_input",imported_at=utc())
-                  c.execute("UPDATE collection_task SET state='RUNNING',attempt_count=attempt_count+1,updated_at=? WHERE task_id=?",(utc(),key))
-                  aid=c.execute("INSERT INTO collection_attempt(task_id,started_at,result) VALUES(?,?,'RUNNING')",(key,utc())).lastrowid
               sid=c.execute("SELECT source_id FROM capture_source WHERE filename=?",("bounded-ui-diagnostic:"+RUN,)).fetchone()[0]
               seq=0;list_saved=False;detail_result=None;failure=None;rid=None
               with sync_playwright() as pw:
@@ -366,7 +372,7 @@ jobs:
                               c.execute("UPDATE collection_attempt SET result='BLOCKED',error_code=?,finished_at=? WHERE attempt_id=?",(failure,utc(),aid))
                   except Exception as e:
                       failure=str(e) if type(e) is RuntimeError else type(e).__name__
-                      if not list_saved:q.finish_failure(c,(key,row[1]+1,aid),failure)
+                      if not list_saved:q.finish_failure(c,job,failure)
                   finally:
                       emit("V10_STAGE_END",list_saved=list_saved,detail_result=detail_result,error=failure,response_errors=g.errors)
               q.verify(c);after=counts(c)
