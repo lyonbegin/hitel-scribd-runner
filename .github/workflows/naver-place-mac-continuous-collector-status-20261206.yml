@@ -25,6 +25,12 @@ jobs:
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
           echo "LOCK_OWNER_DIAGNOSTIC"
           /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
+          echo "OPS_LOCK_OWNER_DIAGNOSTIC"
+          /usr/sbin/lsof -nP "$DIR/ops.lock" || true
+          echo "OPS_PROCESSES"
+          pgrep -fl "[o]ps-v1.py" || true
+          echo "WATCHDOG_PROCESSES"
+          pgrep -fl "[p]rogress_watchdog.py" || true
           echo "COLLECTOR_PROCESSES"
           pgrep -fl "[c]ollector-v1.py" || true
           echo "LAUNCHD_COLLECTOR"
