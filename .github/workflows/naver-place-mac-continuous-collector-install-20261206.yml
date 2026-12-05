@@ -457,7 +457,8 @@ jobs:
           PYCODE
           chmod 700 "$DIR/collector-v1.py"
           "$PY" -m py_compile "$DIR/collector-v1.py"
-          "$PY" -u "$DIR/collector-v1.py" --once
+          # Do not start a competing one-shot writer: the existing launchd collector owns the lock.
+          # The controlled kickstart below replaces that exact service and releases its lock cleanly.
 
           # Install the dedicated continuous collector, reusing the existing Chrome 9555 session.
           LABEL=com.hitel.naverplace.live-collector
