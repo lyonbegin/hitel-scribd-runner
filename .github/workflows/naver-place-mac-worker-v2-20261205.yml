@@ -1,0 +1,264 @@
+name: HITEL Naver Place schema-v2 persistent local ingestion worker
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-worker-v2-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  worker:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Install offline evidence queue, migrate actual existing files, verify SQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -s "$DIR/schema-v2.sql"
+          test ! -e "$DIR/worker-v2.py"
+          test ! -e "$DIR/worker-stop.json"
+          cat > "$DIR/worker-v2.py" <<'PYTHON_SOURCE'
+          """Local evidence ingestion worker, schema v2. No network or browser access."""
+          import datetime,hashlib,json,os,re,sqlite3,sys,time,fcntl
+          from pathlib import Path
+          ROOT=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          DB=ROOT/"place-research-v1.sqlite3"
+          SURVEY=ROOT.parent/"place-survey-20261204"
+          INBOX=ROOT/"authorized-inbox"
+          HEART=ROOT/"worker-heartbeat.json"
+          STOP=ROOT/"worker-stop.json"
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def J(o):return json.dumps(o,ensure_ascii=False,separators=(",",":"))
+          def emit(e,**k):print(J({"time":utc(),"event":e,**k}),flush=True)
+          def atomic(p,o):
+              t=p.with_suffix(".tmp");t.write_text(J(o),encoding="utf-8");os.chmod(t,0o600);t.replace(p)
+          def beat(state,**kw):atomic(HEART,{"time":utc(),"pid":os.getpid(),"state":state,"network_requests":0,**kw})
+          def obj(v):return v if isinstance(v,dict) else {}
+          def arr(v):return v if isinstance(v,list) else []
+          def ident(v):return str(v) if type(v) in (str,int) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}",str(v)) else None
+          def pid(v):return str(v) if type(v) in (str,int) and re.fullmatch(r"[0-9]{4,20}",str(v)) else None
+          def s(v):return v[:300] if isinstance(v,str) else None
+          def n(v):return v if type(v) in (int,float) else None
+          def b(v):return int(v) if isinstance(v,bool) else None
+          def ins(c,t,**d):
+              keys=list(d);return c.execute("INSERT OR IGNORE INTO "+t+"("+",".join(keys)+") VALUES("+",".join("?" for _ in keys)+")",list(d.values()))
+          def connect():
+              c=sqlite3.connect(DB,timeout=20);c.row_factory=sqlite3.Row
+              c.execute("PRAGMA foreign_keys=ON");c.execute("PRAGMA busy_timeout=20000");return c
+          def identity(c,p,ts):
+              ins(c,"place_identity",place_id=p,first_observed=ts,last_observed=ts)
+              if ts:c.execute("UPDATE place_identity SET last_observed=CASE WHEN last_observed IS NULL OR last_observed<? THEN ? ELSE last_observed END WHERE place_id=?",(ts,ts,p))
+          def source(c,p,digest):
+              ins(c,"capture_source",sha256=digest,filename=p.name,mode="authorized_input",imported_at=utc())
+              return c.execute("SELECT source_id FROM capture_source WHERE sha256=?",(digest,)).fetchone()[0]
+          def response(c,src,line,idx,root,operation=None,ts=None,state="observed",payload=None):
+              ins(c,"capture_response",source_id=src,source_line=line,batch_index=idx,root=root,operation=operation,http_status=200,observed_at=ts,value_state=state,public_payload_json=J(payload) if payload is not None else None)
+              return c.execute("SELECT response_id FROM capture_response WHERE source_id=? AND source_line=? AND batch_index=? AND root=?",(src,line,idx,root)).fetchone()[0]
+          def fields(c,r,v,path="$",depth=0):
+              if depth>12:return
+              typ=type(v).__name__
+              ins(c,"field_inventory",response_id=r,json_path=path,value_type=typ)
+              if isinstance(v,dict):
+                  for k,x in v.items():
+                      if isinstance(k,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}",k):fields(c,r,x,path+"."+k,depth+1)
+              elif isinstance(v,list):
+                  for x in v[:1000]:fields(c,r,x,path+"[]",depth+1)
+          def place_row(c,r,i,x,ts,kind="list"):
+              p=pid(x.get("id") or x.get("placeId"))
+              if not p:return None
+              identity(c,p,ts);price=obj(x.get("representativePrice") or x.get("reprPrice"));ad=obj(x.get("address"))
+              ins(c,"place_observation",place_id=p,response_id=r,kind=kind,row_no=i,observed_at=ts,name=s(x.get("name")),business_type=s(x.get("businessType")),road_address=s(x.get("roadAddress") or ad.get("roadAddress")),address=s(x.get("address") if isinstance(x.get("address"),str) else ad.get("address")),common_address=s(x.get("commonAddress")),has_booking=b(x.get("hasBooking")),representative_price=n(price.get("price")),price_name=s(price.get("priceName")),visitor_review_count=n(x.get("visitorReviewCount")),visitor_review_score=n(x.get("visitorReviewScore")),blog_cafe_review_count=n(x.get("blogCafeReviewCount")))
+              for slot,path in obj(x.get("detailCid")).items():
+                  if slot not in ("c0","c1","c2","c3") or not isinstance(path,str) or not re.fullmatch(r"\d+(?:/\d+)*",path):continue
+                  codes=path.split("/")
+                  for j,code in enumerate(codes,1):
+                      ins(c,"category_node",namespace="naver.detailCid",path="/".join(codes[:j]),code=code,parent_path="/".join(codes[:j-1]) or None,response_id=r)
+                  ins(c,"place_category_path",place_id=p,response_id=r,namespace="naver.detailCid",slot=slot,path=path)
+              for j,o in enumerate(arr(x.get("gasOilInfo"))):
+                  o=obj(o)
+                  ins(c,"fuel_price",response_id=r,place_id=p,ordinal=j,name=s(o.get("name")),display_name=s(o.get("displayName")),short_display_name=s(o.get("shortDisplayName")),price=n(o.get("price")),is_min_price=b(o.get("isMinPrice")))
+              return p
+          def list_root(c,r,v,ts,meta):
+              v=obj(v);group=obj(v.get("businesses")) or v;rows=arr(group.get("items"))
+              if not rows:rows=arr(v.get("restaurants"))
+              if not rows:return
+              ins(c,"search_page",response_id=r,query_text=s(meta.get("query")),start_offset=n(meta.get("start")),display_count=n(meta.get("display")),reported_total=n(group.get("total")),actual_rows=len(rows))
+              page=c.execute("SELECT page_id FROM search_page WHERE response_id=?",(r,)).fetchone()[0]
+              for i,x in enumerate(rows):
+                  p=place_row(c,r,i,obj(x),ts)
+                  if p:ins(c,"search_page_member",page_id=page,row_no=i,place_id=p)
+              for f in arr(obj(v.get("filtersInfo")).get("filters")):
+                  f=obj(f);key=ident(f.get("key"))
+                  if not key:continue
+                  ins(c,"search_filter",response_id=r,filter_key=key,label=s(f.get("displayName")))
+                  fid=c.execute("SELECT filter_id FROM search_filter WHERE response_id=? AND filter_key=?",(r,key)).fetchone()[0]
+                  def walk(items,parent=None):
+                      for i,x in enumerate(arr(items)):
+                          x=obj(x);path=(parent+"/" if parent else "")+str(i)
+                          val=x.get("value")
+                          ins(c,"filter_option",filter_id=fid,option_path=path,parent_path=parent,provider_option_id=ident(x.get("id")),label=s(x.get("name") or x.get("label")),value=str(val)[:200] if type(val) in (str,int,float,bool) else None,disabled=b(x.get("disabled")))
+                          if len(path)<80:walk(x.get("items") or x.get("children"),path)
+                  walk(f.get("items"))
+          def ingest_root(c,r,root,v,ts,meta):
+              fields(c,r,v)
+              if root in ("placeList","restaurants","openingRestaurants"):list_root(c,r,v,ts,meta)
+              elif root=="placeDetail":
+                  d=obj(v);place_row(c,r,0,d,ts,"detail")
+              elif root=="bookingItems":
+                  for x in arr(obj(v).get("items")):
+                      x=obj(x);bid=ident(x.get("businessId"));iid=ident(x.get("id"))
+                      if not bid or not iid:continue
+                      ins(c,"booking_business",business_id=bid);ins(c,"booking_item",business_id=bid,item_id=iid)
+                      ins(c,"booking_item_observation",response_id=r,business_id=bid,item_id=iid,name=s(x.get("name")),item_type=s(x.get("type")),time_unit=n(x.get("bookingTimeUnit")),is_npay_used=b(x.get("isNPayUsed")),post_paid=b(x.get("postPaid")))
+              elif root=="menu":
+                  for i,x in enumerate(arr(obj(v).get("menus"))):
+                      x=obj(x);ins(c,"menu_observation",response_id=r,row_no=i,provider_menu_id=ident(x.get("id")),option_id=ident(x.get("optionId")),name=s(x.get("name")),normal_price=n(x.get("normalPrice")),price=n(x.get("price")),sum_price=n(x.get("sumPrice")),discount_rate=n(x.get("discountRate")),remain_stock=n(x.get("stock")),has_sub_option=b(x.get("hasSubOption")))
+                      for j,cat in enumerate(arr(x.get("categoryIds"))):
+                          ins(c,"menu_category_mapping",response_id=r,menu_row_no=i,ordinal=j,category_id=ident(cat))
+              elif root=="bookableSchedules":
+                  for i,x in enumerate(arr(v)):
+                      x=obj(x);ins(c,"schedule_observation",response_id=r,row_no=i,start_time=s(x.get("unitStartTime")),is_bookable=b(x.get("isBookable")),is_scheduled=b(x.get("isScheduled")))
+              elif root=="styleImagesAndReviews":
+                  for i,x in enumerate(arr(obj(v).get("clousStyles"))):
+                      x=obj(x);ins(c,"beauty_style",response_id=r,row_no=i,provider_style_id=ident(x.get("id")),sid=ident(x.get("sid")),style_num=ident(x.get("styleNum")),title=s(x.get("title")),gender=s(x.get("gender")),is_popular=b(x.get("isPopular")))
+              elif root=="visitorReviewStats":
+                  d=obj(v);ins(c,"review_summary",response_id=r,row_no=0,provider_id=ident(d.get("id")),visitor_reviews_total=n(d.get("visitorReviewsTotal")),rating_reviews_total=n(d.get("ratingReviewsTotal")),average_rating=n(d.get("averageRating")),image_review_count=n(d.get("imageReviewCount")))
+              elif root in ("hotelRoomPackages","hotelPriceComparisonSummary","accommodationBookingDetails"):
+                  d=obj(v);rows=arr(d.get("rooms")) or arr(d.get("packages"))
+                  for i,x in enumerate(rows):
+                      x=obj(x);ins(c,"hotel_observation",response_id=r,row_no=i,room_id=ident(x.get("id")),room_name=s(x.get("roomName") or x.get("name")),price=n(x.get("price")))
+          ROOTS={"placeList","restaurants","openingRestaurants","placeDetail","bookingItems","menu","bookableSchedules","styleImagesAndReviews","visitorReviewStats","hotelRoomPackages","hotelPriceComparisonSummary","accommodationBookingDetails"}
+          def ingest(c,p,digest):
+              src=source(c,p,digest)
+              if p.name=="m16-two-page-public-sample.json":
+                  d=json.loads(p.read_text());assert d["unique_ids"]==140 and d["overlap"]==0
+                  for i,pg in enumerate(d["pages"],1):
+                      v={"businesses":{"items":pg["records"],"total":pg["total"]}}
+                      r=response(c,src,i,0,"placeList",pg["operation"],pg["observedAt"],payload=v)
+                      ingest_root(c,r,"placeList",v,pg["observedAt"],{"query":"서울 강서구 등촌동 미용실","start":pg["start"],"display":pg["display"]})
+                  return
+              if p.name=="m20-detail-match.json":
+                  d=json.loads(p.read_text());assert d["path_id_match"] and d["visible_name_match"];p_id=pid(d["list_record"]["id"]);assert p_id
+                  r=response(c,src,1,0,"visibleDetailEvidence",state="observed",payload={"place_id":p_id,"entry_path":d["entry_path"],"json_id_match":bool(d["json_id_matches"])})
+                  ins(c,"relation_evidence",from_namespace="place",from_id=p_id,to_namespace="visible_detail",to_id=p_id,relation_type="detail_page_identity",response_id=r,verification_state="verified",evidence_note="Observed visible page path and name only; not detail JSON ID")
+                  return
+              # Only explicit local input files. Do not store original raw bodies or personal/auth data.
+              assert p.suffix==".jsonl" and p.stat().st_size<=30*1024*1024
+              for line,t in enumerate(p.open(encoding="utf-8-sig"),1):
+                  if not t.strip():continue
+                  row=json.loads(t)
+                  if row.get("event")!="AJAX_BODY" or row.get("status")!=200:continue
+                  body=row.get("body");ts=s(row.get("time") or row.get("timestamp"))
+                  for i,e in enumerate(body if isinstance(body,list) else [body]):
+                      e=obj(e)
+                      if e.get("errors"):continue
+                      for root,v in obj(e.get("data")).items():
+                          if root not in ROOTS or v is None:continue
+                          r=response(c,src,line,i,root,ts=ts)
+                          ingest_root(c,r,root,v,ts,{})
+                      for root,shape in obj(e.get("other_root_shapes")).items():
+                          if root in ROOTS and root not in obj(e.get("data")):
+                              r=response(c,src,line,i,root,ts=ts,state="shape_only")
+                              fields(c,r,shape)
+          def discover(c):
+              paths=[SURVEY/"m16-two-page-public-sample.json",SURVEY/"m20-detail-match.json"]
+              paths.extend(sorted(INBOX.glob("*.jsonl")))
+              for p in paths:
+                  if not p.is_file() or p.is_symlink() or p.stat().st_size>30*1024*1024:continue
+                  digest=hashlib.sha256(p.read_bytes()).hexdigest()
+                  ins(c,"collection_task",task_id="import:"+digest,kind="offline_import",scope_json=J({"file":p.name,"directory":"survey" if p.parent==SURVEY else "inbox","sha256":digest}),state="PENDING",updated_at=utc())
+          def metrics(c):
+              counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page","search_page_member","place_observation","category_node","filter_option","menu_observation","booking_item","schedule_observation","beauty_style","fuel_price","relation_evidence")}
+              counts["queue"]=dict(c.execute("SELECT state,count(*) FROM collection_task GROUP BY state"))
+              return counts
+          def cycle(c):
+              with c:discover(c)
+              tasks=c.execute("SELECT * FROM collection_task WHERE kind='offline_import' AND state IN ('PENDING','PARTIAL') AND attempt_count<3 ORDER BY task_id").fetchall()
+              for t in tasks:
+                  if STOP.exists():break
+                  tid=t["task_id"];scope=json.loads(t["scope_json"]);name=scope["file"];assert Path(name).name==name
+                  p=(SURVEY if scope["directory"]=="survey" else INBOX)/name
+                  with c:
+                      c.execute("UPDATE collection_task SET state='RUNNING',attempt_count=attempt_count+1,updated_at=? WHERE task_id=?",(utc(),tid))
+                      aid=c.execute("INSERT INTO collection_attempt(task_id,started_at,result) VALUES(?,?,'RUNNING')",(tid,utc())).lastrowid
+                  beat("RUNNING",task=tid);emit("TASK_START",task=tid)
+                  try:
+                      assert p.is_file() and not p.is_symlink() and hashlib.sha256(p.read_bytes()).hexdigest()==scope["sha256"]
+                      with c:
+                          ingest(c,p,scope["sha256"])
+                          assert not c.execute("PRAGMA foreign_key_check").fetchall()
+                          c.execute("UPDATE collection_task SET state='COMPLETED',last_error=NULL,updated_at=? WHERE task_id=?",(utc(),tid))
+                          c.execute("UPDATE collection_attempt SET finished_at=?,result='COMPLETED' WHERE attempt_id=?",(utc(),aid))
+                      emit("TASK_END",task=tid,result="COMPLETED",counts=metrics(c))
+                  except Exception as e:
+                      with c:
+                          c.execute("UPDATE collection_task SET state='FAILED',last_error=?,updated_at=? WHERE task_id=?",(type(e).__name__,utc(),tid))
+                          c.execute("UPDATE collection_attempt SET finished_at=?,result='FAILED',error_code=? WHERE attempt_id=?",(utc(),type(e).__name__,aid))
+                      emit("TASK_END",task=tid,result="FAILED",error=type(e).__name__)
+              assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+              m=metrics(c);atomic(ROOT/"worker-progress.json",m);beat("STOPPED" if STOP.exists() else "WAITING_LOCAL_INPUT",counts=m)
+              return m
+          def main():
+              os.umask(0o077);INBOX.mkdir(mode=0o700,exist_ok=True)
+              with (ROOT/"worker.lock").open("a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  with connect() as c:
+                      with c:
+                          c.execute("UPDATE collection_task SET state='PARTIAL',last_error='INTERRUPTED',updated_at=? WHERE kind='offline_import' AND state='RUNNING'",(utc(),))
+                          c.execute("UPDATE collection_attempt SET result='INTERRUPTED',finished_at=? WHERE result='RUNNING' AND task_id IN (SELECT task_id FROM collection_task WHERE kind='offline_import')",(utc(),))
+                      while not STOP.exists():
+                          m=cycle(c)
+                          if "--once" in sys.argv:emit("SMOKE",counts=m);return
+                          time.sleep(15)
+                      beat("STOPPED")
+          if __name__=="__main__":main()
+          PYTHON_SOURCE
+          chmod 700 "$DIR/worker-v2.py"
+          "$PY" -m py_compile "$DIR/worker-v2.py"
+          "$PY" "$DIR/worker-v2.py" --once
+          "$PY" "$DIR/worker-v2.py" --once
+          "$PY" - "$DIR" <<'VERIFY'
+          import json,sqlite3,sys
+          from pathlib import Path
+          d=Path(sys.argv[1]);c=sqlite3.connect(d/'place-research-v1.sqlite3')
+          m=json.loads((d/'worker-progress.json').read_text())
+          assert m['place_identity']==140 and m['search_page']==2 and m['search_page_member']==140 and m['relation_evidence']==1 and m['queue']=={'COMPLETED':2},m
+          assert c.execute('pragma quick_check').fetchone()[0]=='ok' and not c.execute('pragma foreign_key_check').fetchall()
+          print('V2_IMPORT_VERIFIED',json.dumps(m,ensure_ascii=False))
+          VERIFY
+      - name: Start persistent local input worker after verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          LABEL=com.hitel.naverplace.local-ingestion-v2
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          test ! -e "$PLIST"
+          "$PY" - "$PLIST" "$PY" "$DIR" "$LABEL" <<'PLIST_SOURCE'
+          import plistlib,sys
+          from pathlib import Path
+          path,py,root,label=sys.argv[1:];p=Path(root)
+          with open(path,'wb') as f:plistlib.dump({'Label':label,'ProgramArguments':[py,'-u',str(p/'worker-v2.py')],'RunAtLoad':True,'KeepAlive':{'SuccessfulExit':False},'ThrottleInterval':30,'WorkingDirectory':root,'StandardOutPath':str(p/'worker.stdout.log'),'StandardErrorPath':str(p/'worker.stderr.log')},f)
+          PLIST_SOURCE
+          chmod 600 "$PLIST"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          sleep 17
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code' || true
+          "$PY" - "$DIR" <<'CHECK'
+          import datetime,json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1]);h=json.loads((p/'worker-heartbeat.json').read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(h['time'])).total_seconds()
+          assert 0<=age<=30 and h['state']=='WAITING_LOCAL_INPUT'
+          print('WORKER_LIVE',json.dumps({'age_seconds':age,**h},ensure_ascii=False))
+          CHECK
