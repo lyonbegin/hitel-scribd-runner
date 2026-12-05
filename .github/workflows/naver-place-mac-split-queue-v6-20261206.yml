@@ -156,7 +156,7 @@ jobs:
               verify(q);q.close()
               emit("V6_RETRY_REGRESSION",new_before_retry=True,interrupted_recovered=True,retry_limit=MAX_ATTEMPTS,failed_skipped=True,completed_skipped=True,fixture_only=True)
           def main():
-              lock=(ROOT/"direct-sql-v5.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              lock=(ROOT/"place-db-writer.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
               c=db(ROOT/"place-research-v1.sqlite3")
               backup=ROOT/"place-research-before-split-v6.sqlite3"
               if not backup.exists():
