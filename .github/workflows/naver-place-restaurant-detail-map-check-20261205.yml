@@ -1,0 +1,127 @@
+name: HITEL restaurant detail via normal map UI
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-restaurant-detail-map-check-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Verify one normal restaurant title click in the parent map
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,re,subprocess
+          from pathlib import Path
+          from urllib.parse import urlsplit,quote,parse_qs
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/"HITEL-NaverPlace-mac"
+          assert not (base/"database-v1"/"site-probe-stop.json").exists(),"SITE_REVIEW_REQUIRED"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(base/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          query="서울 강서구 등촌동 음식점"
+          allowed={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          def emit(k,v):print(k+" "+json.dumps(v,ensure_ascii=False),flush=True)
+          def keys(v):return [k for k in v if isinstance(k,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}",k)][:60] if isinstance(v,dict) else []
+          def shape(v):
+              return {"type":type(v).__name__,"keys":keys(v),"count":len(v) if isinstance(v,list) else None}
+          def place_id(v):
+              return str(v) if re.fullmatch(r"[0-9]{4,20}",str(v)) else None
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              denied=[];responses=[];documents=[];errors=[]
+              def guard():
+                  if denied or any(re.search(r"captcha|challenge",f.url,re.I) for f in page.frames):raise SystemExit("ACCESS_RESTRICTION_STOP")
+                  for f in page.frames:
+                      if urlsplit(f.url).hostname not in allowed:continue
+                      try:t=f.locator("body").inner_text(timeout=500)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):raise SystemExit("VISIBLE_RESTRICTION")
+              def on_response(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in allowed:return
+                  if r.status in (401,403,429):denied.append(r.status)
+                  if r.request.resource_type=="document":
+                      documents.append({"host":u.hostname,"path":u.path,"status":r.status})
+              def finished(req):
+                  if denied or req.resource_type not in ("xhr","fetch"):return
+                  u=urlsplit(req.url)
+                  if u.hostname not in allowed:return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:return
+                      body=r.json();ops=[]
+                      if u.path=="/graphql" and req.method=="POST":
+                          raw=req.post_data_json
+                          ops=[o.get("operationName") for o in (raw if isinstance(raw,list) else [raw]) if isinstance(o,dict) and isinstance(o.get("operationName"),str)]
+                      roots={}
+                      for x in body if isinstance(body,list) else [body]:
+                          if not isinstance(x,dict) or not isinstance(x.get("data"),dict):continue
+                          for k,v in x["data"].items():
+                              if k not in keys(x["data"]):continue
+                              info=shape(v)
+                              if k in ("placeDetail","business","restaurant") and isinstance(v,dict):
+                                  info["sections"]={a:shape(v[a]) for a in keys(v) if isinstance(v[a],(dict,list))}
+                                  ids=[]
+                                  for section,part in [("$",v)]+[("$."+a,v[a]) for a in ("base","basicInfo","business","place","summary","restaurant") if isinstance(v.get(a),dict)]:
+                                      for field in ("id","placeId","businessId"):
+                                          pid=place_id(part.get(field))
+                                          if pid:ids.append({"path":section+"."+field,"id":pid})
+                                  info["identity_fields"]=ids
+                              roots[k]=info
+                      responses.append({"host":u.hostname,"path":re.sub(r"/\d{4,}(?=/|$)","/{id}",u.path),"method":req.method,"status":r.status,"operations":ops,"roots":roots})
+                  except Exception as e:errors.append(type(e).__name__)
+              guard()
+              page.on("response",on_response);page.on("requestfinished",finished)
+              frame=page.frame(name="searchIframe")
+              if not frame or urlsplit(frame.url).path!="/restaurant/list" or parse_qs(urlsplit(frame.url).query).get("query")!=[query]:
+                  page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=30000)
+                  for _ in range(20):
+                      page.wait_for_timeout(500);guard()
+                      frame=page.frame(name="searchIframe")
+                      if frame and urlsplit(frame.url).path=="/restaurant/list" and frame.locator("li a.YTJkH").count():break
+              guard()
+              assert frame and urlsplit(frame.url).path=="/restaurant/list","RESTAURANT_FRAME_NOT_FOUND"
+              page.bring_to_front()
+              links=frame.locator("li a.YTJkH")
+              visible=[x for x in links.all() if x.is_visible()]
+              assert visible,"NO_VISIBLE_RESTAURANT_TITLE"
+              target=visible[0]
+              title=target.inner_text(timeout=2000).splitlines()[0][:120]
+              emit("TITLE_SELECTED",{"name":title,"frame_path":urlsplit(frame.url).path,"visible_title_count":len(visible)})
+              before=page.url;di=len(documents);ri=len(responses)
+              guard();target.click(timeout=10000)
+              for _ in range(24):
+                  page.wait_for_timeout(500);guard()
+                  f=page.frame(name="entryIframe")
+                  if f and re.search(r"/(?:restaurant|place)/\d+",urlsplit(f.url).path):
+                      if len(responses)>ri:break
+              page.wait_for_timeout(1500);guard()
+              frames=[{"name":f.name,"host":urlsplit(f.url).hostname,"path":urlsplit(f.url).path} for f in page.frames if urlsplit(f.url).hostname in allowed]
+              entry=page.frame(name="entryIframe")
+              entry_path=urlsplit(entry.url).path if entry else None
+              m=re.search(r"/(?:restaurant|place)/(\d+)",entry_path or "")
+              entry_id=m.group(1) if m else None
+              entry_text=entry.locator("body").inner_text(timeout=2500) if entry else ""
+              # Report only business-title match and response field shapes, no user-review contents.
+              observed_name=title in entry_text or (len(title)>5 and title[:len(title)//2] in entry_text)
+              detail=responses[ri:]
+              matches=[{"root":k,"path":x["path"]} for r in detail for k,v in r["roots"].items() for x in v.get("identity_fields",[]) if entry_id and x["id"]==entry_id]
+              report={"selected_title":title,"url_changed":before!=page.url,"entry_path":entry_path,"entry_place_id":entry_id,"visible_title_match":observed_name,"frames":frames,"detail_documents":documents[di:],"detail_responses":detail,"matching_identity_fields":matches,"parse_errors":errors}
+              (base/"place-survey-20261204"/"restaurant-map-detail-check.json").write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf-8")
+              emit("MAP_DETAIL_RESULT",report)
+              assert entry_id,"DETAIL_IFRAME_NOT_CONFIRMED"
+          PY
