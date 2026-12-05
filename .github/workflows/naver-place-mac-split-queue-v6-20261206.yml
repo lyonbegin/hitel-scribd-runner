@@ -39,6 +39,13 @@ jobs:
           def seed_page(c,cat,offset):
               c.execute("""INSERT OR IGNORE INTO collection_task(task_id,kind,scope_json,state,attempt_count,updated_at)
                   VALUES(?,?,?,'PENDING',0,?)""",(task_id(cat,offset),KIND,json.dumps({"query":SCOPE+" "+cat,"category":cat,"start_offset":offset,"scope":"observed page evidence"},ensure_ascii=False),utc()))
+          def next_page_offset(offset,actual,display,total):
+              if not isinstance(offset,int) or not isinstance(actual,int) or actual<=0:return None
+              step=display if isinstance(display,int) and display>0 else actual
+              last=offset+actual-1
+              if isinstance(total,int) and total>=0:
+                  return offset+step if last<total and offset+step<=total else None
+              return offset+step if isinstance(display,int) and display>0 and actual>=display else None
           def verify(c):
               assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
               assert not c.execute("PRAGMA foreign_key_check").fetchall()
@@ -47,15 +54,22 @@ jobs:
               assert len(cats)==14
               with c:
                   for cat in cats:seed_page(c,cat,1)
-                  # Only an explicit query+offset with exact membership count qualifies.
+                  # Only exact query+offset pages with complete provider-ID membership qualify.
+                  # A verified page expands its own category queue using the observed total/display.
                   for cat in cats:
-                      for page_id,rid,offset,actual,n in c.execute("""SELECT p.page_id,p.response_id,p.start_offset,p.actual_rows,COUNT(m.row_no)
+                      pages=c.execute("""SELECT p.page_id,p.response_id,p.start_offset,p.actual_rows,COUNT(m.row_no),
+                          p.display_count,p.reported_total
                           FROM search_page p LEFT JOIN search_page_member m ON m.page_id=p.page_id
                           WHERE p.query_text=? AND p.start_offset IS NOT NULL GROUP BY p.page_id
-                          HAVING p.actual_rows>0 AND p.actual_rows=COUNT(m.row_no)""",(SCOPE+" "+cat,)).fetchall():
+                          HAVING p.actual_rows>0 AND p.actual_rows=COUNT(m.row_no)""",(SCOPE+" "+cat,)).fetchall()
+                      for page_id,rid,offset,actual,n,display,total in pages:
                           seed_page(c,cat,offset)
                           c.execute("""INSERT OR IGNORE INTO v6_list_page_evidence VALUES(?,?,?,?,?,?,?)""",(task_id(cat,offset),rid,page_id,cat,offset,n,utc()))
                           c.execute("""UPDATE collection_task SET state='COMPLETED',last_success_offset=?,last_error=NULL,updated_at=? WHERE task_id=?""",(offset,utc(),task_id(cat,offset)))
+                          next_offset=next_page_offset(offset,actual,display,total)
+                          state="more" if next_offset is not None else "terminal"
+                          c.execute("UPDATE search_page SET termination_state=? WHERE page_id=?",(state,page_id))
+                          if next_offset is not None:seed_page(c,cat,next_offset)
                   c.execute("INSERT OR IGNORE INTO place_detail_task(place_id,updated_at) SELECT place_id,? FROM place_identity",(utc(),))
                   c.execute("""UPDATE place_detail_task SET state='PARTIAL',last_error='DETAIL_COMPONENT_COVERAGE_NOT_CONFIRMED',updated_at=?
                       WHERE state='PENDING' AND place_id IN (SELECT place_id FROM v_place_detail_evidence WHERE verified_json_identity=1)""",(utc(),))
@@ -120,6 +134,16 @@ jobs:
               with q:
                   for key,state,attempts in [("!retry","PARTIAL",1),("!new","PENDING",0),("!failed","FAILED",2),("!done","COMPLETED",1)]:
                       q.execute("INSERT INTO collection_task(task_id,kind,scope_json,state,attempt_count,updated_at) VALUES(?,?,'{}',?,?,?)",(key,kind,state,attempts,utc()))
+              assert next_page_offset(1,70,70,443)==71
+              assert next_page_offset(351,70,70,443)==421
+              assert next_page_offset(421,23,70,443) is None
+              assert next_page_offset(1,70,70,None)==71
+              assert next_page_offset(1,69,70,None) is None
+              q2=sqlite3.connect(":memory:")
+              q2.execute("CREATE TABLE collection_task(task_id TEXT PRIMARY KEY,kind TEXT,scope_json TEXT,state TEXT,attempt_count INTEGER,updated_at TEXT)")
+              seed_page(q2,"N주문",next_page_offset(1,70,70,443))
+              assert q2.execute("SELECT task_id FROM collection_task").fetchone()[0]=="list-v6:N주문:71"
+              q2.close()
               j=claim(q,kind);assert j[0]=="!new"
               assert finish_failure(q,j,"TEST_TRANSIENT")=="PARTIAL"
               j=claim(q,kind);assert j[0]=="!new" and j[1]==2
@@ -148,7 +172,8 @@ jobs:
               reconcile(c);assert metrics(c)==m
               test(c);verify(c)
               assert source_before=={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in source_before}
-              emit("V6_APPLIED",metrics=m,hospital_pages=hospital,hospital_v5_history=history,recovered=recovered,idempotent=True,source_rows_unchanged=True,integrity="ok",network_requests=0)
+              norder_next=c.execute("SELECT state,attempt_count FROM collection_task WHERE task_id='list-v6:N주문:71'").fetchone()
+              emit("V6_APPLIED",metrics=m,hospital_pages=hospital,hospital_v5_history=history,norder_next_page=norder_next,recovered=recovered,idempotent=True,source_rows_unchanged=True,integrity="ok",network_requests=0)
           if __name__=="__main__":main()
           PYCODE
           chmod 700 "$DIR/split-queue-v6.py"
