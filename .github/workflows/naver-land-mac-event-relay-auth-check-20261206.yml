@@ -1,0 +1,26 @@
+name: Naver Land existing git event relay authorization check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-event-relay-auth-check-20261206.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Test existing noninteractive git write authentication via dry run only
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GIT_TERMINAL_PROMPT=0
+          TEMP="$(mktemp -d)"
+          trap 'rm -rf "$TEMP"' EXIT
+          git -C "$TEMP" init -q
+          git -C "$TEMP" -c user.name=HITEL -c user.email=watchdog@example.invalid commit --allow-empty -qm "Dry-run authorization probe"
+          if git -C "$TEMP" -c credential.interactive=never push --dry-run --porcelain https://github.com/lyonbegin/hitel-scribd-runner.git HEAD:refs/heads/watchdog-auth-dry-run >/dev/null 2>&1; then
+            echo EXISTING_GIT_PUSH_AUTH=true
+          else
+            echo EXISTING_GIT_PUSH_AUTH=false
+          fi
