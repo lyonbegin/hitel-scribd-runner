@@ -27,7 +27,9 @@ jobs:
           root=Path("source-sql")
           for p in (root/"kyobo.sqlite3",root/"scribd.sqlite3"):
               assert p.is_file()
-              with sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True) as db:
+              with sqlite3.connect(p) as db:
+                  assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]==0
+                  assert db.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower()=="delete"
                   assert db.execute("PRAGMA integrity_check").fetchone()[0]=="ok"
                   assert not db.execute("PRAGMA foreign_key_check").fetchall()
           with sqlite3.connect(root/"kyobo.sqlite3") as db:
@@ -73,7 +75,9 @@ jobs:
           sys.path.insert(0,str(root))
           import schema_v1 as schema
           def counts(db,tables):return {t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}
-          def readonly(p):return sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=5)
+          def readonly(p):
+              assert p.is_file(),str(p)
+              return sqlite3.connect(p.as_uri()+"?mode=ro&immutable=1",uri=True,timeout=5)
           def insert(db,table,row):
               cols=list(row.keys())
               db.execute("INSERT OR IGNORE INTO "+table+"("+",".join(cols)+") VALUES("+",".join("?" for _ in cols)+")",tuple(row))
