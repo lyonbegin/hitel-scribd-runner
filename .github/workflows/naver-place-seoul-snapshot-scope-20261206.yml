@@ -1,0 +1,57 @@
+name: HITEL Seoul one-time research scope inventory
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-seoul-snapshot-scope-20261206.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  inventory:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Verify saved Seoul region inventory and separate pilot evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,sqlite3,fcntl,json,re
+          from pathlib import Path
+          root=Path.home()/"HITEL-NaverPlace-mac"/"database-v1"
+          land=Path.home()/"HITEL-NaverLand"/"database-v1"/"naverland-research-v1.sqlite3"
+          assert land.is_file()
+          a=sqlite3.connect(land.as_uri()+"?mode=ro",uri=True,timeout=20)
+          regions=sorted({str(x[0]) for x in a.execute("SELECT region_code FROM region") if re.fullmatch(r"11\d{8}",str(x[0])) and str(x[0])[5:]!="00000"})
+          a.close()
+          districts=sorted({x[:5] for x in regions})
+          print(json.dumps({"event":"SOURCE_REGION_VERIFIED","regions":len(regions),"districts":len(districts)},ensure_ascii=False),flush=True)
+          assert len(regions)==467 and len(districts)==25,(len(regions),len(districts))
+          lock=(root/"direct-sql-v5.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          c=sqlite3.connect(root/"place-research-v1.sqlite3",timeout=30)
+          c.execute("PRAGMA foreign_keys=ON");c.execute("PRAGMA busy_timeout=30000")
+          cats=[x[0] for x in c.execute("SELECT keyword FROM category_route ORDER BY keyword")]
+          assert len(cats)==14
+          backup=root/"place-research-before-seoul-scope.sqlite3"
+          if not backup.exists():
+              with sqlite3.connect(backup) as b:c.backup(b)
+          c.executescript("""
+          CREATE TABLE IF NOT EXISTS seoul_research_region(
+            region_code TEXT PRIMARY KEY,district_code TEXT NOT NULL,source TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS seoul_research_scope(
+            region_code TEXT NOT NULL REFERENCES seoul_research_region,
+            category TEXT NOT NULL REFERENCES category_route(keyword),
+            PRIMARY KEY(region_code,category));
+          """)
+          with c:
+              c.executemany("INSERT OR IGNORE INTO seoul_research_region VALUES(?,?,?)",[(x,x[:5],"existing region inventory; read-only reference") for x in regions])
+              c.executemany("INSERT OR IGNORE INTO seoul_research_scope VALUES(?,?)",[(x,k) for x in regions for k in cats])
+          assert c.execute("SELECT count(*) FROM seoul_research_scope").fetchone()[0]==len(regions)*len(cats)
+          assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+          assert not c.execute("PRAGMA foreign_key_check").fetchall()
+          print(json.dumps({"event":"SEOUL_SCOPE_VERIFIED","regions":len(regions),"districts":len(districts),"categories":cats,"scope_combinations":len(regions)*len(cats),"pilot_places":c.execute("SELECT count(*) FROM place_identity").fetchone()[0],"pilot_rows":c.execute("SELECT count(*) FROM search_page_member").fetchone()[0],"new_external_records":0,"network_requests":0,"integrity":"ok"},ensure_ascii=False),flush=True)
+          PY
