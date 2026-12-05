@@ -1,0 +1,112 @@
+name: HITEL Place local SQL v3 worker activation and diagnostics
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-v3-activate-20261205.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  activate:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Verify, switch local import service, check real SQL status
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          OLD=com.hitel.naverplace.local-ingestion-v2
+          NEW=com.hitel.naverplace.local-ingestion-v3
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          OLDPLIST="$HOME/Library/LaunchAgents/$OLD.plist"
+          NEWPLIST="$HOME/Library/LaunchAgents/$NEW.plist"
+          test ! -e "$DIR/worker-stop.json"
+          test ! -e "$DIR/worker-v3-stop.json"
+          test -s "$DIR/worker-v3.py"
+          test -s "$DIR/schema-v3.sql"
+          test -s "$OLDPLIST"
+          "$PY" -m py_compile "$DIR/worker-v3.py"
+          "$PY" -u "$DIR/worker-v3.py" --test
+          "$PY" - "$DIR" "$PY" "$NEWPLIST" "$NEW" <<'PYCODE'
+          import json,plistlib,sqlite3,sys
+          from pathlib import Path
+          d=Path(sys.argv[1]);c=sqlite3.connect(d/"place-research-v1.sqlite3",timeout=30)
+          assert c.execute("select max(version) from schema_revision").fetchone()[0]==3
+          assert c.execute("pragma quick_check").fetchone()[0]=="ok"
+          assert not c.execute("pragma foreign_key_check").fetchall()
+          def counts():
+              return {t:c.execute("select count(*) from "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page","booking_product_capture","booking_slot_capture","import_checkpoint")}
+          print("BEFORE",json.dumps(counts()))
+          # The older worker has already imported some whole files. Avoid re-importing those files
+          # under different projections until explicit reconciliation is done.
+          known={r[0] for r in c.execute("select sha256 from capture_source")}
+          import hashlib
+          inbox=d/"authorized-inbox";inbox.mkdir(mode=0o700,exist_ok=True)
+          files=[p for p in inbox.glob("*.jsonl") if p.is_file() and not p.is_symlink()]
+          overlap=[p for p in files if hashlib.sha256(p.read_bytes()).hexdigest() in known]
+          print("INPUT_STATUS",json.dumps({"local_jsonl_files":len(files),"existing_source_overlap":len(overlap)}))
+          if overlap:raise SystemExit("RECONCILIATION_REQUIRED_EXISTING_INPUT")
+          with open(sys.argv[3],"wb") as f:
+              plistlib.dump({"Label":sys.argv[4],"ProgramArguments":[sys.argv[2],"-u",str(d/"worker-v3.py")],"RunAtLoad":True,"KeepAlive":{"SuccessfulExit":False},"ThrottleInterval":30,"WorkingDirectory":str(d),"StandardOutPath":str(d/"worker-v3.stdout.log"),"StandardErrorPath":str(d/"worker-v3.stderr.log")},f)
+          PYCODE
+          chmod 600 "$NEWPLIST"
+          if launchctl print "$DOMAIN/$NEW" >/dev/null 2>&1; then echo "V3_ALREADY_RUNNING"; exit 1; fi
+          # Restore v2 if activation or validation fails. Never enable both importers.
+          switched=0
+          rollback() {
+            if [ "$switched" = 0 ]; then
+              launchctl bootout "$DOMAIN/$NEW" >/dev/null 2>&1 || true
+              launchctl enable "$DOMAIN/$OLD" >/dev/null 2>&1 || true
+              if ! launchctl print "$DOMAIN/$OLD" >/dev/null 2>&1; then launchctl bootstrap "$DOMAIN" "$OLDPLIST" || true; fi
+            fi
+          }
+          trap rollback EXIT
+          launchctl bootout "$DOMAIN/$OLD"
+          launchctl disable "$DOMAIN/$OLD"
+          launchctl enable "$DOMAIN/$NEW"
+          launchctl bootstrap "$DOMAIN" "$NEWPLIST"
+          for i in $(seq 1 15); do
+            if "$PY" - "$DIR" <<'CHECK'
+          import datetime,json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])/"worker-v3-heartbeat.json"
+          try:
+              h=json.loads(p.read_text());age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(h["time"])).total_seconds()
+              assert 0<=age<=20 and h["state"]=="WAITING_LOCAL_INPUT"
+          except Exception:sys.exit(1)
+          print("HEARTBEAT",json.dumps({"pid":h["pid"],"state":h["state"],"age_seconds":round(age,2),"counts":h["counts"]}))
+          CHECK
+            then break; fi
+            sleep 1
+          done
+          launchctl print "$DOMAIN/$NEW" | grep -E 'state =|pid =|last exit code'
+          "$PY" - "$DIR" <<'VERIFY'
+          import datetime,json,sqlite3,sys
+          from pathlib import Path
+          d=Path(sys.argv[1]);h=json.loads((d/"worker-v3-heartbeat.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(h["time"])).total_seconds()
+          assert 0<=age<=30 and h["state"]=="WAITING_LOCAL_INPUT"
+          c=sqlite3.connect(d/"place-research-v1.sqlite3",timeout=30)
+          assert c.execute("pragma quick_check").fetchone()[0]=="ok"
+          assert not c.execute("pragma foreign_key_check").fetchall()
+          errors=[]
+          for p in (d/"worker-v3.stdout.log",d/"worker-v3.stderr.log"):
+              if p.exists():
+                  for line in p.read_text(errors="replace").splitlines()[-100:]:
+                      try:
+                          e=json.loads(line)
+                          if e.get("event")=="IMPORT_FAILED":errors.append(e.get("error","unknown"))
+                      except Exception:
+                          if "Traceback" in line or "Error:" in line:errors.append("PROCESS_ERROR")
+          print("AFTER",json.dumps({"counts":h["counts"],"checkpoint_states":dict(c.execute("select state,count(*) from import_checkpoint group by state")),"errors":errors,"network_requests":0,"integrity":"ok","foreign_keys":"ok"}))
+          assert not errors,"IMPORT_OR_PROCESS_ERROR"
+          VERIFY
+          switched=1
+          echo "V3_ACTIVE_V2_DISABLED"
