@@ -1,0 +1,26 @@
+name: Naver Land public robots policy check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-robots-policy-check-20261206.yml]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 1
+    steps:
+      - name: Read public robots text once
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - <<'PY'
+          import urllib.request,urllib.error,json,datetime
+          u='https://new.land.naver.com/robots.txt'
+          try:
+              with urllib.request.urlopen(u,timeout=15) as r:
+                  b=r.read(65537)
+                  print('ROBOTS_POLICY',json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'url':r.geturl(),'status':r.status,'content_type':r.headers.get('Content-Type'),'rules':b.decode('utf-8','replace') if len(b)<=65536 and 'text/plain' in r.headers.get('Content-Type','') else None},ensure_ascii=False))
+          except Exception as e:
+              print('ROBOTS_POLICY_ERROR',json.dumps({'type':type(e).__name__,'status':getattr(e,'code',None)}))
+          PY
