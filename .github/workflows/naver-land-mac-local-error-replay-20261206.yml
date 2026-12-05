@@ -1,0 +1,65 @@
+name: Naver Land actual local record error replay
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-mac-local-error-replay-20261206.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Test corrected local candidate against previously stored records
+        shell: bash
+        run: |
+          set -euo pipefail
+          D="$HOME/HITEL-NaverLand/database-v1"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$D" <<'PY'
+          import sys,sqlite3,json,datetime,hashlib,importlib.util,os
+          from pathlib import Path
+          from collections import Counter
+          d=Path(sys.argv[1]);os.umask(0o077)
+          stop=d/'collector-stop.json';original=stop.read_bytes()
+          p=d/'collector-v1.1-candidate.py'
+          s=importlib.util.spec_from_file_location('candidate',p);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)
+          c=sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True);c.row_factory=sqlite3.Row
+          class Fake:
+              def __init__(self,meta):
+                  self.lists=[(meta,[])];self.filter_signature=m.Guest.signature(self,meta)
+              def signature(self,meta):return m.Guest.signature(self,meta)
+          checks=Counter()
+          for row in c.execute("select r.region_code,r.category,r.page_no,r.metadata_json from response r join capture_payload p using(response_id) where r.page_no is not null"):
+              try:meta=json.loads(row['metadata_json'])
+              except (ValueError,TypeError):checks['metadata_unparseable']+=1;continue
+              f=meta.get('filters',{});code=f.get('cortarNo');seq=f.get('page')
+              if code!=row['region_code'] or str(row['page_no'])!=str(seq):
+                  checks['unmatched_or_complex_prerequisite']+=1;continue
+              g=Fake(meta)
+              assert m.Guest.find_list(g,0,code,int(seq)) is not None
+              checks['exact_saved_response_accepted']+=1
+              assert m.Guest.find_list(g,0,'0000000000',int(seq)) is None
+              checks['wrong_region_rejected']+=1
+              assert m.Guest.find_list(g,0,code,int(seq)+1) is None
+              checks['wrong_page_rejected']+=1
+              g.filter_signature=('__mismatch__',None,None)
+              assert m.Guest.find_list(g,0,code,int(seq)) is None
+              checks['wrong_filter_rejected']+=1
+          review=[]
+          for row in c.execute("select t.task_id,t.region_code,t.category,t.status,t.last_error,t.last_success_page,count(distinct r.response_id) saved_responses from capture_task t left join response r on r.region_code=t.region_code and r.category=t.category where t.status in ('FAILED','PARTIAL') group by t.task_id"):
+              e=row['last_error'];cat=row['category']
+              if e=='REGION_OR_PAGE_NOT_CONFIRMED' and cat in ('houses','rooms'):kind='CATEGORY_DEPENDENCY_FIXED_OFFLINE_LIVE_UNVERIFIED'
+              elif e=='NO_COMPLEX_MARKERS_IN_VIEWPORT':kind='EMPTY_VIEWPORT_CLASSIFICATION_FIXED_OFFLINE'
+              elif e in ('REGION_OR_PAGE_NOT_CONFIRMED','COMPLEX_REGION_INVENTORY_NOT_CONFIRMED','MAP_VIEWPORT_COVERAGE_UNVERIFIED'):kind='SOURCE_SCOPE_UNVERIFIED'
+              elif e=='SCROLL_CONTAINER_NOT_UNIQUE':kind='AMBIGUOUS_UI_CONTROL'
+              elif e=='TimeoutError':kind='TIMEOUT_CAUSE_UNCONFIRMED'
+              else:kind='OTHER_INCOMPLETE'
+              review.append({**dict(row),'diagnosis':kind})
+          assert checks['exact_saved_response_accepted']>0
+          assert c.execute('pragma quick_check').fetchone()[0]=='ok'
+          assert stop.read_bytes()==original
+          out={'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'candidate_sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'checks':dict(checks),'failure_groups':dict(Counter(x['diagnosis'] for x in review)),'review_count':len(review),'original_stop_preserved':True,'source_db_read_only':True,'rows':review}
+          dst=d/'local-error-replay-20261206.json';tmp=dst.with_suffix('.tmp');tmp.write_text(json.dumps(out,ensure_ascii=False,indent=2));tmp.replace(dst)
+          print('ACTUAL_RECORD_REPLAY',json.dumps({k:v for k,v in out.items() if k!='rows'},ensure_ascii=False))
+          print('LOCAL_REVIEW_PATH',dst)
+          PY
