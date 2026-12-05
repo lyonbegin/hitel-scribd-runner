@@ -26,7 +26,7 @@ jobs:
             ('collector-v1.2-diagnostic-candidate.py','naverland-db/collector-v1.2-diagnostic-candidate.py'),
             ('incident-relay-v1.py','naverland-db/incident-relay-v1.py'),
           ]
-          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\\0'+b).hexdigest()
+          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
           def emit(status,**data):print('LOCAL_SOURCE_DIFF '+json.dumps({'time':datetime.datetime.now(datetime.timezone.utc).isoformat(),'status':status,**data},ensure_ascii=False),flush=True)
           for local_name,remote_path in files:
             try:
