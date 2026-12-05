@@ -58,3 +58,22 @@ jobs:
           PY
           echo KYOBO_CDP_TABS
           curl -fsS --max-time 5 http://127.0.0.1:9888/json/list | "$ROOT/.venv/bin/python" -c 'import sys,json;from urllib.parse import urlsplit;print(json.dumps([{"type":x.get("type"),"host":urlsplit(x.get("url","")).hostname,"path":urlsplit(x.get("url","")).path,"title":x.get("title")} for x in json.load(sys.stdin) if x.get("type")=="page"],ensure_ascii=False))'
+
+          echo DDG_CONFIRMED_QUERY_LIST
+          "$ROOT/.venv/bin/python" - "$ROOT/domestic-db/scribd.sqlite3" <<'PY'
+          import json,sqlite3,sys
+          path=sys.argv[1]
+          with sqlite3.connect("file:"+path+"?mode=ro",uri=True,timeout=5) as db:
+              rows=db.execute("""
+                  SELECT j.query,COUNT(c.document_id) AS saved,
+                         GROUP_CONCAT(c.title,' || ') AS result_titles
+                  FROM jobs j
+                  JOIN candidates c ON c.query_key=j.query_key
+                  WHERE j.status='candidates_ready'
+                  GROUP BY j.query_key,j.query
+                  ORDER BY j.rowid
+              """).fetchall()
+          print("DDG_CONFIRMED_QUERY_COUNT",len(rows),flush=True)
+          for i,(query,saved,titles) in enumerate(rows,1):
+              print("DDG_CONFIRMED_QUERY",json.dumps({"no":i,"query":query,"saved":saved,"result_titles":(titles or "").split(" || ")},ensure_ascii=False),flush=True)
+          PY
