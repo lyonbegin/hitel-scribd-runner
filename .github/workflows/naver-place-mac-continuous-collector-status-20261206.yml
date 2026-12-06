@@ -29,7 +29,7 @@ jobs:
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
-          echo "STATUS_REVISION_20261206I_FRESH_LIVE_STATE"
+          echo "STATUS_REVISION_20261206J_LOCK_OWNER_ALL"
           echo "LOCK_OWNER_DIAGNOSTIC"
           /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
           echo "OPS_LOCK_OWNER_DIAGNOSTIC"
@@ -42,10 +42,15 @@ jobs:
           launchctl print "$DOMAIN/com.hitel.naverplace.local-operations" 2>&1 | head -n 35 || true
           echo "WATCHDOG_PROCESSES"
           pgrep -fl "[p]rogress_watchdog.py" || true
-          LOCK_PID="$(/usr/sbin/lsof -t "$DIR/place-db-writer.lock" 2>/dev/null | head -n 1 || true)"
-          if [ -n "$LOCK_PID" ]; then
-            echo "PLACE_DB_LOCK_PROCESS"
-            ps -p "$LOCK_PID" -o pid=,ppid=,stat=,lstart=,command= || true
+          echo "PLACE_DB_LOCK_PROCESSES"
+          LOCK_PIDS="$(/usr/sbin/lsof -t "$DIR/place-db-writer.lock" 2>/dev/null | sort -u || true)"
+          if [ -n "$LOCK_PIDS" ]; then
+            while IFS= read -r LOCK_PID; do
+              [ -n "$LOCK_PID" ] || continue
+              ps -p "$LOCK_PID" -o pid=,ppid=,stat=,lstart=,command= || true
+              PARENT="$(ps -p "$LOCK_PID" -o ppid= | tr -d ' ' || true)"
+              [ -n "$PARENT" ] && ps -p "$PARENT" -o pid=,ppid=,stat=,lstart=,command= || true
+            done <<< "$LOCK_PIDS"
           fi
           echo "LAUNCHD_COLLECTOR_DETAIL"
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" 2>&1 | head -n 45 || true
