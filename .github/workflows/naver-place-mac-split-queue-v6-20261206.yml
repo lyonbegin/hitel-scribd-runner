@@ -145,16 +145,21 @@ jobs:
               with q:
                   for key,state,attempts in [("!retry","PARTIAL",1),("!new","PENDING",0),("!failed","FAILED",2),("!done","COMPLETED",1)]:
                       q.execute("INSERT INTO collection_task(task_id,kind,scope_json,state,attempt_count,updated_at) VALUES(?,?,'{}',?,?,?)",(key,kind,state,attempts,utc()))
-              assert next_page_offset(1,70,70,443)==71
-              assert next_page_offset(351,70,70,443)==421
-              assert next_page_offset(421,23,70,443) is None
-              assert next_page_offset(1,70,70,None)==71
-              assert next_page_offset(1,69,70,None) is None
               q2=sqlite3.connect(":memory:")
-              q2.execute("CREATE TABLE collection_task(task_id TEXT PRIMARY KEY,kind TEXT,scope_json TEXT,state TEXT,attempt_count INTEGER,updated_at TEXT)")
-              seed_page(q2,"N주문",next_page_offset(1,70,70,443))
-              assert q2.execute("SELECT task_id FROM collection_task").fetchone()[0]=="list-v6:N주문:71"
+              q2.execute("CREATE TABLE search_page(query_text TEXT,start_offset INTEGER,actual_rows INTEGER)")
+              q2.executemany("INSERT INTO search_page VALUES('q',?,70)",[(1,),(71,),(141,),(211,)])
+              assert next_page_offset(q2,"q",1,70,70,443)==71
+              assert next_page_offset(q2,"q",281,20,20,443)==351
+              assert next_page_offset(q2,"q",351,70,70,443)==421
+              assert next_page_offset(q2,"q",421,23,23,443) is None
+              assert next_page_offset(q2,"new",1,70,70,None)==71
+              assert next_page_offset(q2,"new",1,69,69,None) is None
               q2.close()
+              q3=sqlite3.connect(":memory:")
+              q3.execute("CREATE TABLE collection_task(task_id TEXT PRIMARY KEY,kind TEXT,scope_json TEXT,state TEXT,attempt_count INTEGER,updated_at TEXT)")
+              seed_page(q3,"N주문",71)
+              assert q3.execute("SELECT task_id FROM collection_task").fetchone()[0]=="list-v6:N주문:71"
+              q3.close()
               j=claim(q,kind);assert j[0]=="!new"
               assert finish_failure(q,j,"TEST_TRANSIENT")=="PARTIAL"
               j=claim(q,kind);assert j[0]=="!new" and j[1]==2
