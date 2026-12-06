@@ -2,6 +2,7 @@
 import base64, hashlib, json, os, re, sqlite3, time, uuid
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Literal, Annotated
 from threading import Condition
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
@@ -63,6 +64,8 @@ def create_app(db_path=None, allow_fixture=False):
             room_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL,
             state TEXT NOT NULL, conversation_id TEXT UNIQUE,
             message_id TEXT, updated REAL NOT NULL);""")
+        if "request_context" not in {r[1] for r in c.execute("PRAGMA table_info(room_bootstrap)")}:
+            c.execute("ALTER TABLE room_bootstrap ADD COLUMN request_context TEXT")
         # History-only rooms remain closed until explicitly used. Preserve every
         # accepted pending job during migration and never pre-open old test tabs.
         c.execute("""INSERT OR IGNORE INTO rooms(room_id,task_id,room_name,lifecycle,runtime_state,updated)
@@ -110,9 +113,13 @@ def create_app(db_path=None, allow_fixture=False):
         row=c.execute('SELECT * FROM rooms WHERE task_id=? AND room_id=?',(task,room)).fetchone()
         if row is None: raise HTTPException(404,'Room not found')
         return row
+    def bootstrap_context(c,room_id):
+        captured=c.execute("SELECT request_context FROM room_bootstrap WHERE room_id=? AND state='complete'",(room_id,)).fetchone()
+        return json.loads(captured[0]) if captured and captured[0] else None
     def room_view(c,row):
         out=dict(row)
         out['conversation_id'],out['last_message_id'],out['bootstrap_state']=room_transition(c,row)
+        out['bootstrap_request_context']=bootstrap_context(c,row['room_id'])
         out['counts']={r[0]:r[1] for r in c.execute('SELECT status,count(*) FROM jobs WHERE task_id=? AND room_id=? GROUP BY status',(row['task_id'],row['room_id']))}
         return out
     def ensure_room(c,task,name):
@@ -139,6 +146,23 @@ def create_app(db_path=None, allow_fixture=False):
         runtime_state:str=Field(pattern=r'^(pending|opening|ready|running|error|closing|closed)$')
         target_id:str|None=None
         error:str|None=None
+    class BootstrapContext(BaseModel):
+        model_config=ConfigDict(extra='forbid',strict=True)
+        path:Literal['/backend-api/f/conversation','/backend-api/conversation','/unauth-mweb/conversation/updates']
+        mime:str=Field(max_length=160,pattern=r'^[a-zA-Z0-9.+/-]+(?:;[^\r\n]{1,80})?$')
+        body_observed:bool
+        body_decoded:bool
+        turn_trigger:Literal['composer']|None=None
+        client_prepare_state:Literal['success','failure']|None=None
+        supported_encodings:list[Annotated[str,Field(pattern=r'^v[0-9]{1,3}$')]]|None=Field(default=None,max_length=8)
+        request_conversation_id:str|None=Field(default=None,pattern=r'^[A-Za-z0-9_-]{8,128}$')
+        request_parent_message_id:str|None=Field(default=None,pattern=r'^[A-Za-z0-9_-]{8,128}$')
+        request_user_message_id:str|None=Field(default=None,pattern=r'^[A-Za-z0-9_-]{8,128}$')
+        action:Literal['next','variant','continue']|None=None
+        model:str|None=Field(default=None,pattern=r'^(auto|gpt-[a-zA-Z0-9.\-]{1,40}|o[1-9][a-zA-Z0-9.\-]{0,30})$')
+        timezone:str|None=Field(default=None,pattern=r'^[A-Za-z_]+(?:/[A-Za-z_+0-9-]+){0,3}$',max_length=80)
+        timezone_offset_min:int|None=Field(default=None,ge=-840,le=840)
+        is_do_not_remember:bool|None=None
     class Bootstrap(BaseModel):
         model_config=ConfigDict(extra='forbid')
         task_id:str
@@ -147,6 +171,7 @@ def create_app(db_path=None, allow_fixture=False):
         attempt_id:str
         conversation_id:str|None=None
         message_id:str|None=None
+        request_context:BootstrapContext|None=None
     class Submit(BaseModel):
         model_config=ConfigDict(extra='forbid')
         request_id:str=Field(min_length=8,max_length=128)
@@ -304,26 +329,35 @@ def create_app(db_path=None, allow_fixture=False):
             if state!='pending':raise HTTPException(409,'Bootstrap already started')
             if c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='running'",(b.room_id,)).fetchone():
                 raise HTTPException(409,'Active user job')
-            c.execute("INSERT INTO room_bootstrap VALUES(?,?,'attempted',NULL,NULL,?)",
+            c.execute("INSERT INTO room_bootstrap(room_id,attempt_id,state,conversation_id,message_id,updated) VALUES(?,?,'attempted',NULL,NULL,?)",
                       (b.room_id,b.attempt_id,time.time()))
         return {'ok':True}
     @app.post('/worker/manager/bootstrap/complete')
     def bootstrap_complete(b:Bootstrap):
         if not RID.fullmatch(b.conversation_id or '') or not RID.fullmatch(b.message_id or ''):
             raise HTTPException(422,'Missing verified startup identities')
+        if b.request_context is None:raise HTTPException(422,'Missing startup request observation')
+        context=b.request_context.model_dump(exclude_none=True)
+        if context.get('request_conversation_id') and context['request_conversation_id']!=b.conversation_id:
+            raise HTTPException(409,'Bootstrap request conversation mismatch')
+        if context['body_decoded'] and not context['body_observed']:
+            raise HTTPException(422,'Invalid startup body observation')
+        if not ('event-stream' in context['mime'] or 'ndjson' in context['mime']):
+            raise HTTPException(422,'Invalid startup response type')
+        context_json=json.dumps(context,sort_keys=True,separators=(',',':'))
         with db(True) as c:
             room=get_room(c,b.task_id,b.room_id)
             row=c.execute('SELECT * FROM room_bootstrap WHERE room_id=?',(b.room_id,)).fetchone()
             if not row or row['attempt_id']!=b.attempt_id or room['target_id']!=b.target_id:
                 raise HTTPException(409,'Bootstrap identity mismatch')
             if row['state']=='complete':
-                if row['conversation_id']!=b.conversation_id or row['message_id']!=b.message_id:
+                if row['conversation_id']!=b.conversation_id or row['message_id']!=b.message_id or row['request_context']!=context_json:
                     raise HTTPException(409,'Immutable bootstrap mismatch')
                 return room_view(c,room)
             if row['state']!='attempted' or conversation_owned_elsewhere(c,b.conversation_id,b.room_id):
                 raise HTTPException(409,'Bootstrap conversation ownership conflict')
-            c.execute("UPDATE room_bootstrap SET state='complete',conversation_id=?,message_id=?,updated=? WHERE room_id=?",
-                      (b.conversation_id,b.message_id,time.time(),b.room_id))
+            c.execute("UPDATE room_bootstrap SET state='complete',conversation_id=?,message_id=?,request_context=?,updated=? WHERE room_id=?",
+                      (b.conversation_id,b.message_id,context_json,time.time(),b.room_id))
             out=room_view(c,room)
         wake_worker()
         return out
@@ -408,7 +442,7 @@ def create_app(db_path=None, allow_fixture=False):
             if not r: return {'job':None}
             cid=uuid.uuid4().hex
             c.execute("UPDATE jobs SET status='running',claim_id=?,updated=? WHERE job_id=?",(cid,now,r['job_id']))
-            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid,'upstream_conversation_id':room_conversation(c,r),'parent_message_id':room_transition(c,r)[1],'queue_wait_ms':max(0,round((now-r['created'])*1000))}}
+            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid,'upstream_conversation_id':room_conversation(c,r),'parent_message_id':room_transition(c,r)[1],'bootstrap_request_context':bootstrap_context(c,r['room_id']),'queue_wait_ms':max(0,round((now-r['created'])*1000))}}
     @app.post('/worker/recover')
     def recover(b:Claim):
         """Called by the single worker between attempts, never during a POST.
