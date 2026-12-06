@@ -79,5 +79,7 @@ jobs:
           pgrep -fl '[c]ollector-v1.py --continuous' || true
           echo "COLLECTOR_STDOUT_TAIL"
           tail -n 30 "$DIR/collector.stdout.log" || true
+          echo "COLLECTOR_EVENTS_TAIL"
+          tail -n 80 "$DIR/collector-events.jsonl" || true
           echo "COLLECTOR_STDERR_TAIL"
           tail -n 30 "$DIR/collector.stderr.log" || true
