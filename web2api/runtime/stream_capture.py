@@ -162,6 +162,16 @@ class NDJSONFinal:
             raise StreamError('NDJSON_INVALID_RECORD')
         t=obj.get('type'); detail=obj.get('detail')
         # Only structural diagnostics; never log raw response text or credentials.
+        def shape(value, depth=0):
+            if depth >= 3: return type(value).__name__
+            if isinstance(value,dict): return {k:shape(v,depth+1) for k,v in list(value.items())[:25]}
+            if isinstance(value,list): return [shape(v,depth+1) for v in value[:3]]
+            if isinstance(value,str): return 'str:'+str(len(value))
+            return type(value).__name__
+        if t not in ('content','control','end'):
+            LOG.info('CDP_RECORD other type=%s shape=%s',t,shape(obj))
+        elif t=='content':
+            LOG.info('CDP_RECORD content_structure=%s',shape(obj))
         if t in ('content','control','end'):
             fields = {k: type(v).__name__ for k,v in obj.items()}
             if t=='content':
