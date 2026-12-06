@@ -65,7 +65,7 @@ class RoomTab:
         if not await self.driver._wait_for_composer(timeout=15): raise RuntimeError('ROOM_COMPOSER_NOT_READY')
         # Keep the verified instruction format; collect the response through CDP.
         prompt='[System Instructions]\nTreat this as an independent request. Follow the task in the user message.\n\n[User]\n'+text
-        result=await send_and_read_network(self.driver,prompt,timeout=1000,dispatch_context=self.foreground_dispatch())
+        result=await send_and_read_network(self.driver,prompt,timeout=1000,dispatch_context=self.foreground_dispatch(),capture_bootstrap=cid is None)
         self.assert_target()
         actual=result['conversation_id']
         if cid and actual!=cid: raise RuntimeError('ROOM_CONVERSATION_MISMATCH')
@@ -73,9 +73,11 @@ class RoomTab:
         # Unlike a generated completion ID this is bound to the observed response assistant UUID.
         message=result['message_id']
         if not ID.fullmatch(message): raise RuntimeError('ROOM_RESPONSE_ID_INVALID')
-        return {'result_text':result['text'],'source':'authorized_web2','chatgpt_send_confirmed':True,
+        proof={'result_text':result['text'],'source':'authorized_web2','chatgpt_send_confirmed':True,
                 'assistant_reply_observed':True,'upstream_conversation_id':actual,
                 'upstream_response_id':'chatcmpl-'+message,'finish_reason':'stop'}
+        if cid is None:proof['bootstrap_request_context']=result['bootstrap_request_context']
+        return proof
 
     async def live_targets(self):
         def live():
