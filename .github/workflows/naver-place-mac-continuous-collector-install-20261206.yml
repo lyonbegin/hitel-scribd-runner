@@ -426,9 +426,20 @@ jobs:
                       if not links:raise RuntimeError("NO_VISIBLE_TITLE")
                       link=links[0]
                       title=(link.locator(child).first.inner_text(timeout=1500) if child and link.locator(child).count() else link.inner_text(timeout=1500)).splitlines()[0].strip()
-                      ids={r[0] for r in c.execute("SELECT place_id FROM place_observation WHERE response_id=? AND kind='list' AND name=?",(rid,title))}
-                      if len(ids)!=1:raise RuntimeError("DETAIL_EXPECTED_ID_NOT_UNIQUE")
-                      expected=next(iter(ids))
+                      # Resolve the detail identity from the actual visible public result URL,
+                      # then require that exact ID to exist in this saved list response.
+                      href=link.get_attribute("href") or ""
+                      href_id=path_id(urlsplit(href).path)
+                      if not href_id:
+                          emit("DETAIL_LINK_ID_MISSING",href=href[:300],title=title)
+                          raise RuntimeError("DETAIL_LINK_ID_MISSING")
+                      saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,href_id))}
+                      identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(href_id,)).fetchone()
+                      if saved_ids!={href_id} or not identity:
+                          emit("DETAIL_LINK_ID_NOT_IN_SAVED_LIST",href_id=href_id,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
+                          raise RuntimeError("DETAIL_LINK_ID_NOT_IN_SAVED_LIST")
+                      expected=href_id
+                      emit("DETAIL_ID_LINK_VERIFIED",place_id=expected,response_id=rid,title=title,href_path=urlsplit(href).path)
                       prior=c.execute("SELECT access_state FROM v7_detail_access WHERE place_id=?",(expected,)).fetchone()
                       if prior and prior[0]=="VERIFIED":
                           emit("V10_DETAIL_SKIPPED_VERIFIED",place_id=expected)
