@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
@@ -11,6 +12,7 @@ from runtime.worker import Worker, call, LOCAL, save, single_worker, ready
 from runtime.tab_manager import RoomTab
 
 LOG=logging.getLogger('hitel.rooms')
+BOOTSTRAP_PROMPT='This is a room initialization check. Reply with exactly READY.'
 
 @dataclass
 class Slot:
@@ -80,7 +82,35 @@ class RoomManager:
                     await self.report(room,'opening')
                     slot.tab=self.tab_factory(slot.room_id)
                     await slot.tab.open(current.get('conversation_id'))
-                    # Reject duplicate tab ownership before any prompt is sent.
+                    # Reserve target ownership before the initial network turn.
+                    await self.report(room,'opening',slot.tab.target_id)
+                    if current.get('bootstrap_state')=='pending':
+                        attempt={'task_id':room['task_id'],'room_id':slot.room_id,
+                                 'target_id':slot.tab.target_id,'attempt_id':uuid.uuid4().hex}
+                        await self.local('/worker/manager/bootstrap/start',attempt)
+                        try:
+                            proof=await slot.tab.send(BOOTSTRAP_PROMPT,None)
+                        except BaseException:
+                            try:await self.local('/worker/manager/bootstrap/fail',attempt)
+                            except Exception:LOG.warning('ROOM_BOOTSTRAP_FAILURE_REPORT_FAILED')
+                            raise
+                        try:
+                            if (not proof.get('chatgpt_send_confirmed') or not proof.get('assistant_reply_observed')
+                                    or proof.get('source')!='authorized_web2' or proof.get('finish_reason')!='stop'):
+                                raise RuntimeError('ROOM_BOOTSTRAP_UNVERIFIED')
+                            msg=proof.get('upstream_response_id','')
+                            cid=proof.get('upstream_conversation_id','')
+                            if not msg.startswith('chatcmpl-'):
+                                raise RuntimeError('ROOM_BOOTSTRAP_MESSAGE_INVALID')
+                            await self.local('/worker/manager/bootstrap/complete',
+                                attempt|{'conversation_id':cid,'message_id':msg.removeprefix('chatcmpl-')})
+                        except BaseException:
+                            try:await self.local('/worker/manager/bootstrap/fail',attempt)
+                            except Exception:LOG.warning('ROOM_BOOTSTRAP_FAILURE_REPORT_FAILED')
+                            raise
+                        LOG.info('ROOM_BOOTSTRAP_COMPLETE room=%s target=%s',slot.room_id,slot.tab.target_id)
+                    elif current.get('bootstrap_state')!='complete':
+                        raise RuntimeError('ROOM_BOOTSTRAP_UNCERTAIN')
                     await self.report(room,'ready',slot.tab.target_id)
                     slot.failures=0
                 if not pending:return
@@ -137,6 +167,7 @@ class RoomManager:
                 slot.actor.result()
                 slot.actor=None
             if slot.retry_at>now:continue
+            if room.get('bootstrap_state') in ('attempted','uncertain') and room['lifecycle']=='open':continue
             active=(room['lifecycle']=='closing' and (room.get('enabled',True) or not room['counts'].get('queued',0))) or (room.get('enabled',True) and
                     (slot.tab is None or room['counts'].get('queued',0)))
             if active:
