@@ -161,6 +161,18 @@ class NDJSONFinal:
         if self.events>50000 or not isinstance(obj,dict):
             raise StreamError('NDJSON_INVALID_RECORD')
         t=obj.get('type'); detail=obj.get('detail')
+        # Only structural diagnostics; never log raw response text or credentials.
+        if t in ('content','control','end'):
+            fields = {k: type(v).__name__ for k,v in obj.items()}
+            if t=='content':
+                LOG.info('CDP_RECORD type=content fields=%s revision=%s base=%s mode=%s status=%s markdown_len=%s',
+                         fields, obj.get('revision'), obj.get('baseRevision'), obj.get('mode'),
+                         obj.get('status'), len(obj['markdown']) if isinstance(obj.get('markdown'),str) else None)
+            elif t=='control' and isinstance(detail,dict):
+                LOG.info('CDP_RECORD type=control fields=%s detail_fields=%s kind=%s',
+                         fields, {k:type(v).__name__ for k,v in detail.items()}, detail.get('kind'))
+            else:
+                LOG.info('CDP_RECORD type=end fields=%s',fields)
         if not isinstance(detail,dict): detail={}
         cid=detail.get('conversationId')
         if cid is not None:
