@@ -39,13 +39,18 @@ jobs:
           def seed_page(c,cat,offset):
               c.execute("""INSERT OR IGNORE INTO collection_task(task_id,kind,scope_json,state,attempt_count,updated_at)
                   VALUES(?,?,?,'PENDING',0,?)""",(task_id(cat,offset),KIND,json.dumps({"query":SCOPE+" "+cat,"category":cat,"start_offset":offset,"scope":"observed page evidence"},ensure_ascii=False),utc()))
-          def next_page_offset(offset,actual,display,total):
+          def next_page_offset(c,query,offset,actual,display,total):
               if not isinstance(offset,int) or not isinstance(actual,int) or actual<=0:return None
-              step=display if isinstance(display,int) and display>0 else actual
+              # display_count is the number returned on this page, not the provider page stride.
+              # A short final page (e.g. 20 rows at offset 281) must advance by the prior full
+              # page size (70), producing offset 351 rather than the invalid offset 301.
+              prior=c.execute("SELECT MAX(actual_rows) FROM search_page WHERE query_text=? AND start_offset<? AND actual_rows>0",(query,offset)).fetchone()[0]
+              candidates=[x for x in (prior,display,actual,70) if isinstance(x,int) and x>0]
+              step=max(candidates)
               last=offset+actual-1
               if isinstance(total,int) and total>=0:
                   return offset+step if last<total and offset+step<=total else None
-              return offset+step if isinstance(display,int) and display>0 and actual>=display else None
+              return offset+step if actual>=step else None
           def verify(c):
               assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
               assert not c.execute("PRAGMA foreign_key_check").fetchall()
@@ -61,12 +66,12 @@ jobs:
                           p.display_count,p.reported_total
                           FROM search_page p LEFT JOIN search_page_member m ON m.page_id=p.page_id
                           WHERE p.query_text=? AND p.start_offset IS NOT NULL GROUP BY p.page_id
-                          HAVING p.actual_rows>0 AND p.actual_rows=COUNT(m.row_no)""",(SCOPE+" "+cat,)).fetchall()
+                          HAVING p.actual_rows>=0 AND p.actual_rows=COUNT(m.row_no)""",(SCOPE+" "+cat,)).fetchall()
                       for page_id,rid,offset,actual,n,display,total in pages:
                           seed_page(c,cat,offset)
                           c.execute("""INSERT OR IGNORE INTO v6_list_page_evidence VALUES(?,?,?,?,?,?,?)""",(task_id(cat,offset),rid,page_id,cat,offset,n,utc()))
                           c.execute("""UPDATE collection_task SET state='COMPLETED',last_success_offset=?,last_error=NULL,updated_at=? WHERE task_id=?""",(offset,utc(),task_id(cat,offset)))
-                          next_offset=next_page_offset(offset,actual,display,total)
+                          next_offset=next_page_offset(c,SCOPE+" "+cat,offset,actual,display,total)
                           state="more" if next_offset is not None else "terminal"
                           c.execute("UPDATE search_page SET termination_state=? WHERE page_id=?",(state,page_id))
                           if next_offset is not None:seed_page(c,cat,next_offset)
