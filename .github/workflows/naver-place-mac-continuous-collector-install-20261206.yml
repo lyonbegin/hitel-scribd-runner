@@ -24,7 +24,7 @@ jobs:
           test -s "$DIR/worker-v3.py"
           cat > "$DIR/collector-v1.py" <<'PYCODE'
           """Bounded public UI integration check: browser response to SQLite, no input file."""
-          import datetime,hashlib,json,os,re,sqlite3,subprocess,sys,time,threading,uuid,fcntl
+          import datetime,hashlib,json,os,re,sqlite3,subprocess,sys,time,threading,uuid,fcntl,traceback
           from pathlib import Path
           from urllib.parse import quote,urlsplit
           from playwright.sync_api import sync_playwright
@@ -72,9 +72,11 @@ jobs:
               global LAST_BEAT
               LAST_BEAT=time.monotonic()
               data={"time":utc(),"pid":os.getpid(),"state":state,"current_task":CURRENT_TASK,"last_task":LAST_TASK,"last_event":LAST_EVENT,"last_result":LAST_RESULT,"last_progress_utc":LAST_PROGRESS_UTC,"error":error}
-              tmp=HEART.with_suffix(".tmp")
+              # Collector main thread and progress_guard write concurrently.
+              # A per-thread temp path prevents atomic-replace races on one shared .tmp file.
+              tmp=HEART.with_name(HEART.name+"."+str(os.getpid())+"."+str(threading.get_ident())+".tmp")
               tmp.write_text(json.dumps(data,ensure_ascii=False),encoding="utf-8")
-              os.chmod(tmp,0o600);tmp.replace(HEART)
+              os.chmod(tmp,0o600);os.replace(str(tmp),str(HEART))
           def emit(event,**k):
               global LAST_BEAT,LAST_PROGRESS,LAST_PROGRESS_UTC,CURRENT_TASK,LAST_TASK,LAST_EVENT,LAST_RESULT
               now=time.monotonic();LAST_BEAT=now;LAST_EVENT=event
@@ -447,7 +449,7 @@ jobs:
                   except BaseException as e:
                       if STOP.exists():break
                       CURRENT_TASK=None
-                      emit("COLLECTOR_RETRY",error=type(e).__name__)
+                      emit("COLLECTOR_RETRY",error=type(e).__name__,error_detail=str(e)[:500],traceback=traceback.format_exc()[-3000:])
                   for _ in range(15):
                       if STOP.exists():break
                       time.sleep(1)
