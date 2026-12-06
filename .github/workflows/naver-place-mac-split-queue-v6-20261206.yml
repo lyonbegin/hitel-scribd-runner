@@ -89,6 +89,17 @@ jobs:
                       row=c.execute("SELECT state,last_error FROM collection_task WHERE task_id=?",(task_id(cat,1),)).fetchone()
                       if row and row[0]=="FAILED" and str(row[1] or "").startswith("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"):
                           c.execute("UPDATE collection_task SET state='PENDING',attempt_count=0,last_error='RETRY_AFTER_EMPTY_PAGE_RESPONSE_FIX',updated_at=? WHERE task_id=?",(utc(),task_id(cat,1)))
+                  # One diagnostic retry for page-group offsets after the visible 1-5 controls.
+                  # Preserve the failed attempt in v6_category_issue and never reset it repeatedly.
+                  retry_rows=c.execute("""SELECT task_id,json_extract(scope_json,'$.category') FROM collection_task
+                    WHERE kind=? AND json_extract(scope_json,'$.start_offset')>=351
+                    AND state IN ('FAILED','PARTIAL')
+                    AND (last_error LIKE 'PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:%' OR last_error='PROCESS_INTERRUPTED')""",(KIND,)).fetchall()
+                  for retry_task,retry_cat in retry_rows:
+                      seen=c.execute("SELECT 1 FROM v6_category_issue WHERE category=? AND code='PAGE6_DIAGNOSTIC_RETRY' AND old_task_id=?",(retry_cat,retry_task)).fetchone()
+                      if not seen:
+                          c.execute("INSERT INTO v6_category_issue VALUES(?,?,?,?)",(retry_cat,"PAGE6_DIAGNOSTIC_RETRY",retry_task,utc()))
+                          c.execute("UPDATE collection_task SET state='PENDING',attempt_count=0,last_error='RETRY_PAGE6_DIAGNOSTIC',updated_at=? WHERE task_id=?",(utc(),retry_task))
                   c.execute("INSERT OR IGNORE INTO place_detail_task(place_id,updated_at) SELECT place_id,? FROM place_identity",(utc(),))
                   c.execute("""UPDATE place_detail_task SET state='PARTIAL',last_error='DETAIL_COMPONENT_COVERAGE_NOT_CONFIRMED',updated_at=?
                       WHERE state='PENDING' AND place_id IN (SELECT place_id FROM v_place_detail_evidence WHERE verified_json_identity=1)""",(utc(),))
