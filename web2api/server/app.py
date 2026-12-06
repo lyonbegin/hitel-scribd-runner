@@ -6,6 +6,7 @@ from typing import Literal, Annotated
 from threading import Condition
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, HTMLResponse
+from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ConfigDict
 
 PREFIX='/integrations/v1/public'
@@ -72,6 +73,18 @@ def create_app(db_path=None, allow_fixture=False):
             SELECT room_id,task_id,room_name,CASE WHEN SUM(status IN ('queued','running'))>0
               THEN 'open' ELSE 'closed' END, 'pending',? FROM jobs GROUP BY room_id""",(time.time(),))
     app=FastAPI(title='HITEL Web2 HTTP API reconstruction',version='3.0.0',docs_url=None,redoc_url=None,openapi_url=None)
+    # The static dashboard is hosted separately; only its room and request API
+    # routes are eligible for CORS. Worker/admin endpoints are not exposed by it.
+    dashboard_origins=[x.strip() for x in os.environ.get('HITEL_PAGES_ORIGINS','https://lyonbegin.github.io').split(',') if x.strip()]
+    dashboard_paths=re.compile(r'^/integrations/v1/public/(?:isolated/tasks/[a-z0-9-]+/(?:status|chat|rooms(?:/[A-Za-z0-9_-]+(?:/(?:queue|close|reopen))?)?)|requests/[A-Za-z0-9_-]+)$')
+    class DashboardCORS:
+        def __init__(self,app):
+            self.app=app
+            self.cors=CORSMiddleware(app,allow_origins=dashboard_origins,allow_methods=['GET','POST'],allow_headers=['Content-Type'],allow_credentials=False,max_age=600)
+        async def __call__(self,scope,receive,send):
+            target=self.cors if scope['type']=='http' and dashboard_paths.fullmatch(scope.get('path','')) else self.app
+            await target(scope,receive,send)
+    app.add_middleware(DashboardCORS)
     def task_id(t):
         if not TASK.fullmatch(t): raise HTTPException(422,'Invalid task ID')
     def fetch(c,key,value):
