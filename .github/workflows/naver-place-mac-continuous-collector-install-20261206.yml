@@ -1,3 +1,4 @@
+# verified Mac collector install 20261206H empty-page-and-detail-id
 name: HITEL Place continuous local list collector and watchdog install
 on:
   push:
