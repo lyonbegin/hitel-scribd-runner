@@ -2,7 +2,7 @@ import asyncio
 import json
 import unittest
 from contextlib import asynccontextmanager
-from runtime.stream_capture import send_and_read_network, StreamError
+from runtime.stream_capture import send_and_read_network, StreamError, bootstrap_request_context
 
 CID='conversation-123'
 MID='assistant-123'
@@ -16,13 +16,14 @@ def payload(cid=CID, text='정답 42', complete=True):
     return '\n'.join(json.dumps(r,ensure_ascii=False) for r in rows)
 
 class Driver:
-    def __init__(self, *, cid=None, body=None, fail=None, delay=.02):
+    def __init__(self, *, cid=None, body=None, fail=None, delay=.02, post=None):
         self._ws=object();self._current_conv_id=cid;self._target_id='owned-target'
         self._cdp_event_handlers={};self.calls=[];self.sends=0
         self.body=body if body is not None else payload()
-        self.fail=fail;self.delay=delay
+        self.fail=fail;self.delay=delay;self.post=post
     async def _cdp(self, method, params, timeout=10):
         self.calls.append(method)
+        if method=='Network.getRequestPostData':return {'result':{'postData':self.post}}
         if method=='Network.getResponseBody':return {'result':{'body':self.body,'base64Encoded':False}}
         return {'result':{}}
     def emit(self,key,**p):
@@ -44,6 +45,33 @@ class Driver:
         asyncio.create_task(done())
 
 class Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_bootstrap_captures_only_allowlisted_request_context(self):
+        post=json.dumps({'model':'gpt-6-2','action':'next','timezone':'Asia/Seoul','timezone_offset_min':-540,
+                         'parent_message_id':'parent-123','messages':[{'id':'user-msg-123','author':{'role':'user'},'content':{'parts':['secret prompt']}}],
+                         'authorization':'secret-token','client_contextual_info':{'precise_location':'secret-location'},
+                         'supported_encodings':['v1'],'turn_attribution':{'turn_trigger':'composer'}})
+        result=await send_and_read_network(Driver(post=post),'initial',2,capture_bootstrap=True)
+        context=result['bootstrap_request_context']
+        self.assertEqual(context['model'],'gpt-6-2')
+        self.assertEqual(context['request_parent_message_id'],'parent-123')
+        self.assertEqual(context['request_user_message_id'],'user-msg-123')
+        self.assertEqual(context['timezone_offset_min'],-540)
+        self.assertEqual(context['supported_encodings'],['v1'])
+        self.assertEqual(context['turn_trigger'],'composer')
+        self.assertTrue(context['body_observed'] and context['body_decoded'])
+        self.assertNotIn('secret',json.dumps(context))
+    async def test_bootstrap_unobserved_body_is_explicit(self):
+        context=(await send_and_read_network(Driver(),'initial',2,capture_bootstrap=True))['bootstrap_request_context']
+        self.assertFalse(context['body_observed'])
+        self.assertFalse(context['body_decoded'])
+        self.assertNotIn('model',context)
+    def test_form_encoded_and_unknown_values(self):
+        from urllib.parse import urlencode
+        raw=urlencode({'payload':json.dumps({'model':'auto','action':'next','timezone':'Asia/Seoul','authorization':'private'}),'token':'private'})
+        c=bootstrap_request_context('/unauth-mweb/conversation/updates',raw,'application/x-ndjson')
+        self.assertEqual(c['model'],'auto')
+        self.assertNotIn('private',json.dumps(c))
+
     async def test_no_dom_after_send_and_focus_released(self):
         d=Driver();held=False;released=asyncio.Event()
         @asynccontextmanager
