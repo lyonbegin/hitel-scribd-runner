@@ -292,6 +292,34 @@ jobs:
                   if len(pages)!=1:
                       emit("COLLECTOR_WAITING_MAP_TAB",count=len(pages));return False
               return True
+          def click_page_control(frame,page_no):
+              matches=frame.get_by_role("button",name=str(page_no),exact=True).all()
+              eligible=[];diagnostics=[]
+              for loc in matches:
+                  try:
+                      try:loc.scroll_into_view_if_needed(timeout=4000)
+                      except Exception:pass
+                      state=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {tag:el.tagName,text:(el.innerText||'').trim(),className:String(el.className||''),href:el.getAttribute('href'),rect:{x:r.x,y:r.y,width:r.width,height:r.height},display:s.display,visibility:s.visibility,opacity:s.opacity,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
+                      state["visible"]=loc.is_visible();state["enabled"]=loc.is_enabled()
+                      diagnostics.append(state)
+                      if state["visible"] and state["enabled"] and state["rect"]["width"]>0 and state["rect"]["height"]>0 and state["display"]!="none" and state["visibility"]!="hidden" and state["ariaDisabled"]!="true" and not state["disabled"]:
+                          eligible.append((loc,state))
+                  except Exception as e:
+                      diagnostics.append({"error":type(e).__name__,"detail":str(e)[:250]})
+              if len(eligible)!=1:
+                  raise RuntimeError("PAGE_CONTROL_NOT_UNIQUE_OR_VISIBLE:"+json.dumps({"page":page_no,"matches":len(matches),"eligible":len(eligible),"diagnostics":diagnostics},ensure_ascii=False))
+              loc,state=eligible[0];method="playwright"
+              try:
+                  loc.click(timeout=10000)
+              except Exception as click_error:
+                  # A visible, enabled pagination anchor can remain in CSS transition.
+                  # Use its native click only after rechecking that it is still on-screen and enabled.
+                  current=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {width:r.width,height:r.height,display:s.display,visibility:s.visibility,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
+                  if not (loc.is_visible() and loc.is_enabled() and current["width"]>0 and current["height"]>0 and current["display"]!="none" and current["visibility"]!="hidden" and current["ariaDisabled"]!="true" and not current["disabled"]):
+                      raise RuntimeError("PAGE_CONTROL_CLICK_FAILED:"+type(click_error).__name__+":"+json.dumps({"page":page_no,"state":current},ensure_ascii=False))
+                  loc.evaluate("(el)=>el.click()")
+                  method="native_dom_click_after_visibility_check"
+              emit("V10_PAGE_CONTROL_CLICK",page=page_no,method=method,state=state)
           def _main_locked():
               global RUN,CURRENT_TASK
               RUN=uuid.uuid4().hex;CURRENT_TASK=None
@@ -346,19 +374,19 @@ jobs:
                           page_no=((OFFSET-1)//70)+1
                           buttons=[x for x in f.get_by_role("button",name=str(page_no),exact=True).all() if x.is_visible()]
                           if len(buttons)!=1:raise RuntimeError("PAGE_CONTROL_NOT_UNIQUE")
-                          buttons[0].click(timeout=8000);g.wait(6)
+                          click_page_control(f,page_no);g.wait(6)
                           if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!=str(page_no):raise RuntimeError("PAGE_NOT_CONFIRMED")
                           candidate_events=g.events
                       else:
                           # Page 1 is SSR on initial load. A normal 2 -> 1 transition triggers its JSON response.
                           page2=[x for x in f.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
                           if len(page2)!=1:raise RuntimeError("PAGE2_CONTROL_NOT_UNIQUE")
-                          page2[0].click(timeout=8000);g.wait(6)
+                          click_page_control(f,2);g.wait(6)
                           if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!="2":raise RuntimeError("PAGE2_NOT_CONFIRMED")
                           page1=[x for x in f.get_by_role("button",name="1",exact=True).all() if x.is_visible()]
                           if len(page1)!=1:raise RuntimeError("PAGE1_CONTROL_NOT_UNIQUE")
                           page1_event_start=len(g.events)
-                          page1[0].click(timeout=8000);g.wait(6)
+                          click_page_control(f,1);g.wait(6)
                           if f.locator("a.mBN2s.qxokY").first.inner_text(timeout=1000).strip()!="1":raise RuntimeError("PAGE1_RETURN_NOT_CONFIRMED")
                           candidate_events=g.events[page1_event_start:]
                           emit("V10_PAGE1_ROUNDTRIP",page2_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"roots":[e["root"]]} for e in g.events if e["phase"]=="search" and e["meta"].get("start")==71],page1_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"roots":[e["root"]]} for e in candidate_events])
