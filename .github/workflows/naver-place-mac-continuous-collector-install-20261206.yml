@@ -292,11 +292,10 @@ jobs:
                   if len(pages)!=1:
                       emit("COLLECTOR_WAITING_MAP_TAB",count=len(pages));return False
               return True
-          def main():
+          def _main_locked():
               global RUN,CURRENT_TASK
               RUN=uuid.uuid4().hex;CURRENT_TASK=None
               assert not STOP.exists(),"SITE_REVIEW_REQUIRED"
-              lock=(ROOT/"place-db-writer.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
               c=w.conn(ROOT/"place-research-v1.sqlite3")
               backup=ROOT/"place-research-before-integrated-v10.sqlite3"
               if not backup.exists():
@@ -432,6 +431,12 @@ jobs:
               q.verify(c);after=counts(c)
               emit("V10_RESULT",before=before,after=after,delta={k:after[k]-before[k] for k in before},queue=q.metrics(c),error=failure,integrity="ok",scope="one category sample")
               assert list_saved,"LIST_STAGE_NOT_CONFIRMED"
+          def main():
+              # Hold the single-writer lock only for this invocation. Explicit context
+              # management releases it on success, early return, and every exception.
+              with (ROOT/"place-db-writer.lock").open("a") as lock:
+                  fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                  return _main_locked()
           def continuous_main():
               global CURRENT_TASK
               def progress_guard():
@@ -447,6 +452,10 @@ jobs:
               while not STOP.exists():
                   try:
                       main()
+                  except BlockingIOError as e:
+                      if STOP.exists():break
+                      CURRENT_TASK=None
+                      emit("COLLECTOR_WRITER_LOCK_BUSY",error_detail=str(e),traceback=traceback.format_exc()[-2000:])
                   except BaseException as e:
                       if STOP.exists():break
                       CURRENT_TASK=None
