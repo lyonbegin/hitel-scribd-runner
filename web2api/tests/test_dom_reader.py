@@ -1,7 +1,7 @@
 """Regression cases for DOM turn ownership and completion; not live E2E."""
 import copy
 import unittest
-from runtime.dom_reader import select_turn
+from runtime.dom_reader import select_turn, dispatch_observed
 CID="conversation-test-123"
 def state():
     return {"supported":True,"conversation_id":CID,"path":"/uc/"+CID,"messages":[
@@ -11,6 +11,16 @@ def state():
         {"id":"new-answer-123","role":"assistant","text":"new answer","complete":True,"started":True,"actions":True,"busy":False}]}
 OLD={"old-user-123","old-answer-123"}
 class DOMReaderTests(unittest.TestCase):
+    def test_dispatch_requires_new_user_and_confirmed_conversation(self):
+        self.assertTrue(dispatch_observed(state(),OLD,"same prompt"))
+        s=state();s["messages"]=s["messages"][:2]
+        self.assertFalse(dispatch_observed(s,OLD,"same prompt"))
+        s=state();s["path"]="/"
+        self.assertFalse(dispatch_observed(s,OLD,"same prompt"))
+        s=state();s["messages"][-2]["text"]="different"
+        self.assertFalse(dispatch_observed(s,OLD,"same prompt"))
+        s=state();s["messages"]=s["messages"][:-1]
+        self.assertTrue(dispatch_observed(s,OLD,"same prompt"))
     def test_same_prompt_selects_only_new_turn(self):
         self.assertEqual(select_turn(state(),OLD,"same prompt")["text"],"new answer")
     def test_old_answer_is_never_reused(self):

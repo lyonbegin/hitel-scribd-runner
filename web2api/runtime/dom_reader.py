@@ -121,6 +121,19 @@ SNAPSHOT = r"""(() => {
 def normalize(text):
     return " ".join(text.split())
 
+def dispatch_observed(state,previous_ids,prompt):
+    """Proof of a new user turn on the real conversation page, not a click."""
+    if not state.get("supported"):return False
+    cid=state.get("conversation_id")
+    path=re.search(r"/(?:uc|c)/([A-Za-z0-9_-]+)/?$",state.get("path",""))
+    if not isinstance(cid,str) or not ID.fullmatch(cid) or not path or path[1]!=cid:return False
+    rows=state.get("messages",[])
+    users=[m for m in rows if m.get("role")=="user" and m.get("id") not in previous_ids
+           and isinstance(m.get("id"),str) and ID.fullmatch(m["id"])
+           and normalize(m.get("text",""))==normalize(prompt)]
+    if len(users)>1:raise RuntimeError("DOM_AMBIGUOUS_USER_TURN")
+    return len(users)==1
+
 def select_turn(state, previous_ids, prompt):
     if not state.get("supported"):
         return None
@@ -196,6 +209,22 @@ async def send_and_read(driver, text, timeout, dispatch_context=None):
         await driver.type_message(text)
         await driver.click_send()
         LOG.info("DOM_TURN dispatched baseline_messages=%d",len(previous_ids))
+        if dispatch_context is not None:
+            # Switching focus before React commits the user turn can silently
+            # strand the click. Release focus immediately on observed admission,
+            # never wait for the assistant answer or replay an uncertain click.
+            admit_deadline=min(deadline,loop.time()+12)
+            while loop.time()<admit_deadline:
+                admitted=await snapshot()
+                if expected_cid and admitted.get("conversation_id") not in (None,expected_cid):
+                    raise RuntimeError("DOM_CONVERSATION_CHANGED")
+                if dispatch_observed(admitted,previous_ids,text):
+                    LOG.info("DOM_TURN admission confirmed elapsed=%.2f",loop.time()-start)
+                    break
+                await asyncio.sleep(.1)
+            else:
+                LOG.error("DOM_TURN unconfirmed dispatch %s",json.dumps(diagnostic(admitted)))
+                raise RuntimeError("DOM_SEND_NOT_OBSERVED")
     next_log=start
     candidate=None
     stable_since=None
