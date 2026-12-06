@@ -29,17 +29,67 @@ jobs:
           PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
           test ! -e "$DB/access-stop.json"
           test ! -e "$DB/operator-stop.json"
-          test ! -e "$DB/technical-stop-v4.json"
           for L in "$OLD" "$CTL" "$LABEL"; do
             if launchctl print "$DOMAIN/$L" 2>/dev/null | grep -q 'state = running'; then echo ACTIVE_SERVICE_REVIEW "$L"; exit 1; fi
           done
+          # Verify the real domestic category route in the existing Chrome 9888 profile.
+          # Create a dedicated store.kyobobook.co.kr tab if the old www maintenance tab is stale.
+          "$PY" - "$DB" <<'PY'
+          import json,re,subprocess,sys
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from urllib.request import urlopen,Request
+          from urllib.robotparser import RobotFileParser
+          from playwright.sync_api import sync_playwright
+          root=Path(sys.argv[1]);origin="https://store.kyobobook.co.kr";host=urlsplit(origin).hostname
+          ua="CatalogStructureResearch/1.0";url=origin+"/category/domestic/050505/home"
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(root.parent/"chrome-9888") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"KYOBO_PORT_PROFILE_MISMATCH"
+          policy=RobotFileParser()
+          with urlopen(Request(origin+"/robots.txt",headers={"User-Agent":ua}),timeout=15) as r:
+              assert r.status==200,("ROBOTS_HTTP",r.status)
+              policy.parse(r.read().decode("utf-8",errors="replace").splitlines())
+          assert policy.can_fetch(ua,url),"ROBOTS_POLICY_DENIED_FOR_CATEGORY_ROUTE"
+          with sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp("http://127.0.0.1:9888",timeout=10000)
+              ctx=browser.contexts[0]
+              page=next((p for p in ctx.pages if urlsplit(p.url).hostname==host),None)
+              if page is None:page=ctx.new_page()
+              restricted=[]
+              def watch(resp):
+                  if urlsplit(resp.url).hostname==host and resp.status in (401,403,429):restricted.append({"status":resp.status,"url":resp.url})
+              page.on("response",watch)
+              response=page.goto(url,wait_until="domcontentloaded",timeout=30000)
+              page.wait_for_timeout(1800)
+              final=urlsplit(page.url);title=page.title();body=page.locator("body").inner_text(timeout=5000)[:1600]
+              blocked=bool(re.search(r"captcha|client challenge|access denied|자동입력 방지|비정상적인 접근|접근이 제한|서비스 점검|점검 안내|서비스 준비 중|temporarily unavailable",title+"\n"+body,re.I))
+              data={"http":response.status if response else None,"host":final.hostname,"path":final.path,"title":title,"restricted_responses":restricted,"maintenance_or_challenge":blocked,"category_list_link":page.locator('a[href*="/category/domestic/050505/all"]').count()>0,"body_excerpt":body[:450]}
+              print("KYOBO_SITE_READINESS",json.dumps(data,ensure_ascii=False),flush=True)
+              if restricted:raise SystemExit("KYOBO_RESTRICTED_HTTP")
+              if not response or response.status!=200 or final.hostname!=host or blocked or not data["category_list_link"]:
+                  raise SystemExit("KYOBO_CATEGORY_ROUTE_NOT_READY")
+          PY
+          # Archive only this collector's internal crash-loop latch, after the live site test passed.
+          "$PY" - "$DB" <<'PY'
+          import datetime,json,sys
+          from pathlib import Path
+          root=Path(sys.argv[1]);p=root/"technical-stop-v4.json"
+          if p.exists():
+              data=json.loads(p.read_text())
+              assert data.get("reason") in ("three_starts_in_fifteen_minutes","three_consecutive_job_failures"),data
+              stamp=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+              target=root/"backups"/("technical-stop-v4-resolved-"+stamp+".json")
+              p.rename(target)
+              print("TECHNICAL_STOP_V4_ARCHIVED",target.name,json.dumps(data))
+          else:print("TECHNICAL_STOP_V4_NOT_PRESENT")
+          PY
+          test ! -e "$DB/technical-stop-v4.json"
           "$PY" - "$DB" <<'PY'
           import json,re,sys,subprocess
           from pathlib import Path
           from urllib.parse import urlsplit
           from playwright.sync_api import sync_playwright
           root=Path(sys.argv[1])
-          assert json.loads((root/"technical-stop-v3.json").read_text())["reason"]=="three_consecutive_job_failures"
           pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9888","-sTCP:LISTEN"],text=True).split()
           assert any("--user-data-dir="+str(root.parent/"chrome-9888") in subprocess.check_output(["ps","-p",p,"-o","command="],text=True) for p in pids),"profile mismatch"
           with sync_playwright() as pw:
@@ -328,13 +378,11 @@ jobs:
           with open(plist,"wb") as f:plistlib.dump({"Label":label,"ProgramArguments":[py,"-u",str(root/"catalog_collector_v4.py")],"RunAtLoad":True,"KeepAlive":{"SuccessfulExit":False},"ThrottleInterval":60,"StandardOutPath":str(root/"collector-v4.stdout.log"),"StandardErrorPath":str(root/"collector-v4.stderr.log")},f)
           PY
           "$PY" - "$DB" <<'PY'
-          import datetime,json,sys
+          import sys
           from pathlib import Path
-          root=Path(sys.argv[1]);p=root/"technical-stop-v3.json"
-          assert json.loads(p.read_text())["reason"]=="three_consecutive_job_failures"
-          stamp=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-          p.rename(root/"backups"/("technical-stop-v3-"+stamp+".json"))
-          print("TECHNICAL_STOP_ARCHIVED; failed routes retained for review")
+          root=Path(sys.argv[1])
+          assert not (root/"technical-stop-v4.json").exists(),"V4 technical stop latch remains"
+          print("V4_TECHNICAL_STOP_CLEAR")
           PY
           if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then launchctl bootout "$DOMAIN/$LABEL"; fi
           launchctl bootstrap "$DOMAIN" "$PLIST"
