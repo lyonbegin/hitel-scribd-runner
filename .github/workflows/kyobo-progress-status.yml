@@ -77,3 +77,4 @@ jobs:
           for i,(query,saved,titles) in enumerate(rows,1):
               print("DDG_CONFIRMED_QUERY",json.dumps({"no":i,"query":query,"saved":saved,"result_titles":(titles or "").split(" || ")},ensure_ascii=False),flush=True)
           PY
+# Read-only live status refresh requested 2026-12-06.
