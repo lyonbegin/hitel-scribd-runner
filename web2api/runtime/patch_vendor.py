@@ -337,3 +337,87 @@ b='''            if not await d._verify_composer_text(verify_selector, text):
                 if d._breakers:'''
 s=replace_exact(s,a,b,1)
 compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
+
+# Read-only diagnostics of the exact production resolver. The previously
+# supplied DOM contains both home and thread composers in the same document.
+# Record which one the existing code picks, without changing its selection,
+# input, submission, or recovery behavior.
+_probe_js = r"""(() => {
+ const editor = __EDITOR__;
+ const send = __SEND__;
+ const placement = e => e?.closest('form')?.getAttribute('data-composer-placement') || null;
+ const expected = location.pathname==='/' ? 'home' :
+   /(?:^|\/)(?:c|uc)\/[^/]+/.test(location.pathname) ? 'thread' : 'unknown';
+ const describe = e => {
+   if (!e) return null;
+   const rect=e.getBoundingClientRect(), f=e.closest('form');
+   let hidden=null;
+   for(let n=e;n;n=n.parentElement){
+     const s=getComputedStyle(n);
+     if(n.matches('[hidden],[inert],[aria-hidden=true]')){hidden='attribute';break;}
+     if(s.display==='none'||s.visibility==='hidden'||s.visibility==='collapse'||s.opacity==='0'){hidden='style';break;}
+   }
+   const inViewport=rect.width>0&&rect.height>0&&rect.right>0&&rect.bottom>0&&rect.left<innerWidth&&rect.top<innerHeight;
+   const x=Math.max(0,Math.min(innerWidth-1,rect.left+rect.width/2));
+   const y=Math.max(0,Math.min(innerHeight-1,rect.top+rect.height/2));
+   const hit=inViewport?document.elementFromPoint(x,y):null;
+   return {tag:e.tagName,id:e.id||null,placement:placement(e),form:!!f,
+     role:e.getAttribute('role'),type:e.getAttribute('type'),testid:e.getAttribute('data-testid'),
+     markdown:e.hasAttribute('data-composer-markdown'),prosemirror:e.classList.contains('ProseMirror'),
+     editable:e.isContentEditable,disabled:!!e.disabled,aria_disabled:e.getAttribute('aria-disabled'),
+     aria_label:e.getAttribute('aria-label')?.slice(0,80)||null,
+     hidden,rects:e.getClientRects().length,width:Math.round(rect.width),height:Math.round(rect.height),
+     in_viewport:inViewport,hit:!!hit&&(hit===e||e.contains(hit)),
+     active:document.activeElement===e,contains_focus:e.contains(document.activeElement),
+     text_chars:(e.tagName==='TEXTAREA'?e.value:e.innerText||'').length,
+     text_content_chars:(e.textContent||'').length,child_nodes:e.childNodes.length};
+ };
+ const candidates=Array.from(document.querySelectorAll('[data-composer-markdown],#prompt-textarea,div.ProseMirror,textarea,[contenteditable=true][role=textbox]'));
+ const forms=Array.from(document.querySelectorAll('form[data-chatgpt-composer],form[data-composer-placement]'));
+ const form=editor?.closest('form');
+ const buttons=Array.from(document.querySelectorAll('form button[type=submit],button[data-testid=send-button],button[aria-label="보내기"],button[data-composer-voice-start],button[data-testid=stop-button]'));
+ return {expected_placement:expected,selected_placement:placement(editor),
+   placement_match:expected==='unknown'||!placement(editor)?null:placement(editor)===expected,
+   document_focus:document.hasFocus(),visibility:document.visibilityState,
+   editor_candidate_count:candidates.length,form_count:forms.length,
+   forms:forms.slice(0,12).map(f=>({placement:placement(f),editor_count:candidates.filter(e=>e.closest('form')===f).length,hidden:describe(f).hidden,in_viewport:describe(f).in_viewport})),
+   selected_editor:describe(editor),selected_send:describe(send),
+   active_editor:candidates.includes(document.activeElement)?describe(document.activeElement):null,
+   send_same_form:!!send&&!!form&&send.closest('form')===form,
+   editor_candidates:candidates.slice(0,12).map(describe),
+   send_candidates:buttons.slice(0,16).map(describe)};
+})()""".replace("__EDITOR__", _editor_expr).replace("__SEND__", _send_expr)
+p=root/'chatgpt_dom.py';s=p.read_text(encoding='utf-8')
+anchor='    async def type_message(self, text: str) -> None:'
+helper='''    async def _hitel_composer_probe(self, stage, expected_chars=None):
+        try:
+            snapshot = await self._driver._js_strict('''+repr(_probe_js)+''', timeout=3)
+            logger.info("HITEL_COMPOSER_PROBE stage=%s target=%s expected_chars=%s %s",
+                        stage, getattr(self._driver, "_target_id", None), expected_chars,
+                        __import__("json").dumps(snapshot, ensure_ascii=False, separators=(",", ":")))
+        except Exception as exc:
+            logger.warning("HITEL_COMPOSER_PROBE stage=%s capture_failed=%s", stage, type(exc).__name__)
+
+'''
+s=replace_exact(s,anchor,helper+anchor,1)
+s=replace_exact(s,'            await asyncio.sleep(0.5)\n        return False\n',
+    '            await asyncio.sleep(0.5)\n        await self._hitel_composer_probe("composer_wait_timeout")\n        return False\n',1)
+s=replace_exact(s,'        focused_target = focus_result  # \'composer\' or \'fallback\'',
+    '        await self._hitel_composer_probe("after_focus", len(text))\n        focused_target = focus_result  # \'composer\' or \'fallback\'',1)
+s=replace_exact(s,'        # Focus the composer. Try the ProseMirror textbox first, then the',
+    '        await self._hitel_composer_probe("before_input", len(text))\n        # Focus the composer. Try the ProseMirror textbox first, then the',1)
+s=replace_exact(s,'        if not await d._verify_composer_text(verify_selector, text):\n            logger.warning(',
+    '        if not await d._verify_composer_text(verify_selector, text):\n            await self._hitel_composer_probe("first_input_mismatch", len(text))\n            logger.warning(',1)
+s=replace_exact(s,'                    f"Composer text verification failed after retry; expected {text[:60]!r}"',
+    '                    "Composer text verification failed after retry"',1)
+s=replace_exact(s,'                raise SendReadinessError(\n                    "Composer text verification failed after retry"',
+    '                await self._hitel_composer_probe("final_input_mismatch", len(text))\n                raise SendReadinessError(\n                    "Composer text verification failed after retry"',1)
+s=replace_exact(s,'        logger.info("Typed: %s", text[:80])',
+    '        await self._hitel_composer_probe("input_verified", len(text))\n        logger.info("Typed: %s chars", len(text))',1)
+s=replace_exact(s,'        deadline = time.monotonic() + SEND_BUTTON_POLL_MAX_WAIT_S',
+    '        await self._hitel_composer_probe("before_button_lookup")\n        deadline = time.monotonic() + SEND_BUTTON_POLL_MAX_WAIT_S',1)
+s=replace_exact(s,'        if result != "sent":\n            await d._capture_selector_diagnostic',
+    '        if result != "sent":\n            await self._hitel_composer_probe("button_lookup_failed")\n            await d._capture_selector_diagnostic',1)
+s=replace_exact(s,'        logger.info("Message sent")',
+    '        await self._hitel_composer_probe("after_button_click")\n        logger.info("Message sent")',1)
+compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
