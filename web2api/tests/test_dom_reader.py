@@ -101,7 +101,9 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         async with TurnEvents(a) as ea, TurnEvents(b) as eb:
             a.emit('Network.responseReceived',{'type':'Image','requestId':'r','response':{'url':'https://chatgpt.com/image'}})
             self.assertFalse(ea.event.is_set())
-            a.emit('Network.responseReceived',{'type':'XHR','requestId':'r','response':{'url':'https://chatgpt.com/backend-api/authorized'}})
+            a.emit('Network.responseReceived',{'type':'XHR','requestId':'irrelevant','response':{'url':'https://chatgpt.com/backend-api/settings'}})
+            self.assertFalse(ea.event.is_set())
+            a.emit('Network.responseReceived',{'type':'XHR','requestId':'r','response':{'url':'https://chatgpt.com/backend-api/f/conversation'}})
             self.assertTrue(ea.event.is_set())
             self.assertFalse(eb.event.is_set())
             ea.event.clear()

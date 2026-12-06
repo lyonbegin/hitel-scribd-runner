@@ -133,7 +133,12 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
             async def click_send(self):
                 async def finish():
                     await asyncio.sleep(.7)
-                    await page.evaluate('(html)=>document.querySelector("main").insertAdjacentHTML("beforeend",html)',user()+answer())
+                    await page.evaluate('(html)=>document.querySelector("main").insertAdjacentHTML("beforeend",html)',user()+answer(actions=False))
+                    for i in range(12):
+                        await page.evaluate('(i)=>document.querySelectorAll(".markdown")[1].textContent="partial "+i',i)
+                        await asyncio.sleep(.04)
+                    await page.evaluate('document.querySelectorAll(".markdown")[1].textContent="new answer"')
+                    await page.evaluate("document.querySelectorAll('article')[3].insertAdjacentHTML('beforeend','<button data-testid=\"copy-turn-action-button\">Copy</button>')")
                 self.task=asyncio.create_task(finish())
         driver=Driver()
         job=asyncio.create_task(send_and_read(driver,PROMPT,5))
@@ -141,7 +146,7 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(driver.snapshots,2)
         result=await job
         self.assertEqual(result['text'],'new answer')
-        self.assertLessEqual(driver.snapshots,5)
+        self.assertLessEqual(driver.snapshots,6)
         self.assertFalse(driver._cdp_event_handlers)
 
     async def test_full_send_collect_ignores_old_answer_and_sends_once(self):

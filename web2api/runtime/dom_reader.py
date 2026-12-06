@@ -221,7 +221,13 @@ class TurnEvents:
     def _response(self,p):
         from urllib.parse import urlsplit
         if p.get('type') not in ('XHR','Fetch','EventSource'):return
-        if urlsplit(p.get('response',{}).get('url','')).hostname not in ('chatgpt.com','www.chatgpt.com'):return
+        response=p.get('response',{})
+        url=urlsplit(response.get('url',''))
+        if url.hostname not in ('chatgpt.com','www.chatgpt.com'):return
+        mime=response.get('mimeType','').lower()
+        # Ignore unrelated telemetry, asset and account AJAX traffic.
+        if not (url.path.startswith('/backend-api/') and url.path.rstrip('/').endswith('/conversation')
+                or 'event-stream' in mime or 'ndjson' in mime):return
         rid=p.get('requestId')
         if rid and len(self.requests)<1024:self.requests.add(rid)
         self._signal()
@@ -260,14 +266,34 @@ class TurnEvents:
                 e.matches('main,[data-conversation-transcript]') ||
                 e.querySelector('main,[data-conversation-transcript]')));
           }};
-          let queued=false;
+          // Lightweight semantic state, not the full answer snapshot. Ignore
+          // ordinary token-by-token DOM changes until the final turn has actions.
+          const signature=()=>{{
+            const root=document.querySelector('main,[data-conversation-transcript]');
+            if(!root)return location.pathname;
+            const all=s=>root.querySelectorAll(s);
+            const count=s=>all(s).length;
+            const last=s=>{{const rows=all(s);return rows[rows.length-1]}};
+            const u=last('[data-message-role="user"],[data-message-author-role="user"],[data-user-message-bubble]');
+            const a=last('[data-message-role="assistant"],[data-message-author-role="assistant"],[data-chatgpt-assistant-response][data-final-response]');
+            const controls='[data-assistant-message-actions],[data-testid="copy-turn-action-button"],[data-testid="good-response-turn-action-button"],[data-testid="bad-response-turn-action-button"],.turn-action-controls[data-markdown-copy="exclude"]';
+            const owner=a?.closest('article,[data-testid^="conversation-turn-"],[data-turn-key]')||a;
+            const final=!!(a&&(a.matches('[data-message-complete],[data-final-response]')||owner?.querySelector(controls)));
+            const id=e=>e?.id||e?.getAttribute('data-message-id')||e?.getAttribute('data-chatgpt-search-message-ids')||'';
+            return JSON.stringify([location.pathname,count('[data-message-role="user"],[data-message-author-role="user"],[data-user-message-bubble]'),
+                id(u),u?.textContent?.length||0,count('[data-message-role="assistant"],[data-message-author-role="assistant"],[data-chatgpt-assistant-response][data-final-response]'),
+                id(a),count('[data-message-complete],[data-final-response]'),count(controls),
+                count('[aria-busy="true"],.result-streaming,[data-testid="stop-button"],button[aria-label="Stop"],button[aria-label="Stop generating"]'),
+                final,final?(a.textContent||'').length:0]);
+          }};
+          let previous=signature(),queued=false;
           const observer=new MutationObserver(records=>{{
             if(queued)return;
             if(records.some(r=>relevant(r.target)||
               Array.from(r.addedNodes||[]).some(relevant)||
               Array.from(r.removedNodes||[]).some(relevant))) {{
                 queued=true;
-                setTimeout(()=>{{queued=false;notify()}},100);
+                setTimeout(()=>{{queued=false;const next=signature();if(next!==previous){{previous=next;notify()}}}},100);
             }}
           }});
           observer.observe(document,{{subtree:true,childList:true,characterData:true,attributes:true}});
