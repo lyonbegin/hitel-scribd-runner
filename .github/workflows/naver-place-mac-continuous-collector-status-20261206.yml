@@ -1,4 +1,5 @@
 name: HITEL Place continuous collector live status
+# read-only detail click fallback verification 20261206T0242Z
 # live read-only poll after detail-click fallback 20261206T0240Z
 # read-only status after duplicate-detail cleanup 20261206T0235Z
 # read-only refresh after visible-href identity fix 20261206T0227Z
