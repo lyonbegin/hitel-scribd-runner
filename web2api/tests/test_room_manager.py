@@ -48,7 +48,8 @@ class Tabs:
                     self.cid=self.cid or str(uuid.uuid4())
                     return {'result_text':text,'source':'authorized_web2','chatgpt_send_confirmed':True,
                             'assistant_reply_observed':True,'upstream_conversation_id':self.cid,
-                            'upstream_response_id':'chatcmpl-'+uuid.uuid4().hex,'finish_reason':'stop'}
+                            'upstream_response_id':'chatcmpl-'+uuid.uuid4().hex,'finish_reason':'stop',
+                            **({'bootstrap_request_context':{'path':'/backend-api/f/conversation','mime':'text/event-stream','body_observed':True,'body_decoded':True,'model':'gpt-6-2','request_user_message_id':uuid.uuid4().hex}} if text==BOOTSTRAP_PROMPT else {})}
                 finally:
                     pool.active.remove(rid);pool.events.append(('end',rid,text))
             async def close(self):
@@ -113,6 +114,8 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(initial['bootstrap_state'],'complete')
         self.assertTrue(initial['conversation_id']);self.assertTrue(initial['last_message_id'])
         self.assertEqual(initial['counts'],{})
+        self.assertEqual(initial['bootstrap_request_context']['model'],'gpt-6-2')
+        self.assertTrue(initial['bootstrap_request_context']['body_decoded'])
         self.assertEqual(self.tabs.bootstraps,[created['room_id']])
         j=await self.submit('A','real question')
         result=await self.result(j)
@@ -122,7 +125,9 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(initial['last_message_id'],last['last_message_id'])
         await self.stop()
         await self.start()
-        await self.until(ready)
+        restored=await self.until(ready)
+        self.assertEqual(restored['bootstrap_request_context'],initial['bootstrap_request_context'])
+        self.assertEqual(restored['last_message_id'],last['last_message_id'])
         self.assertEqual(self.tabs.bootstraps,[created['room_id']])
     async def test_uncertain_bootstrap_does_not_replay_or_send_queued_job(self):
         self.tabs.fail.add(BOOTSTRAP_PROMPT)
@@ -148,6 +153,8 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         br=await self.result(b);br2=await self.result(b2)
         self.assertEqual(br['upstream_conversation_id'],br2['upstream_conversation_id'])
         self.assertIn(a['room_id'],self.tabs.active)
+        contexts=[(await self.room(x))['bootstrap_request_context'] for x in (a,b,c)]
+        self.assertEqual(len({x['request_user_message_id'] for x in contexts}),3)
         self.tabs.gates['A1'].set();self.tabs.gates['C1'].set()
         ar,ar2,cr=await asyncio.gather(self.result(a),self.result(a2),self.result(c))
         self.assertEqual(ar['upstream_conversation_id'],ar2['upstream_conversation_id'])
