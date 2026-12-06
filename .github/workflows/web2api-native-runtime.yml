@@ -2,7 +2,7 @@ name: Web2API background CDP acceptance
 on:
   workflow_dispatch:
   push:
-    branches: [fix/web2-dom-live-20261201, fix/web2-room-manager-20261206, fix/web2-room-events-20261206, fix/web2-background-cdp-20261206, fix/web2-room-bootstrap-20261206, fix/web2-room-bootstrap-capture-20261206]
+    branches: [fix/web2-dom-live-20261201, fix/web2-room-manager-20261206, fix/web2-room-events-20261206, fix/web2-background-cdp-20261206, fix/web2-room-bootstrap-20261206, fix/web2-room-bootstrap-capture-20261206, fix/web2-room-dashboard-20261206]
     paths:
       - '.github/workflows/web2api-native-runtime.yml'
       - 'web2api/runtime/**'
@@ -53,6 +53,9 @@ jobs:
         run: |
           python -m pip install playwright==1.58.0
           PYTHONPATH=web2api VENDOR_DIR="$RUNNER_TEMP/hitel-vendor" CHROME_PATH="$(command -v google-chrome)" python -m unittest discover -s web2api/tests -p test_dom_browser.py -v
+      - name: Verify room management screen in real Chromium
+        run: |
+          PYTHONPATH=web2api CHROME_PATH="$(command -v google-chrome)" python -m unittest discover -s web2api/tests -p test_room_dashboard.py -v
       - name: Launch actual supervisor and exercise public task API
         shell: bash
         run: |
