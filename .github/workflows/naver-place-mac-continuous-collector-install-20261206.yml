@@ -332,6 +332,22 @@ jobs:
                   loc.evaluate("(el)=>el.click()")
                   method="native_dom_click_after_visibility_check"
               emit("V10_PAGE_CONTROL_CLICK",page=page_no,method=method,state=state)
+          def click_detail_result(loc):
+              try:loc.scroll_into_view_if_needed(timeout=4000)
+              except Exception:pass
+              state=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {tag:el.tagName,text:(el.innerText||'').trim().slice(0,100),className:String(el.className||''),href:el.getAttribute('href'),width:r.width,height:r.height,display:s.display,visibility:s.visibility,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
+              if not (loc.is_visible() and loc.is_enabled() and state["width"]>0 and state["height"]>0 and state["display"]!="none" and state["visibility"]!="hidden" and state["ariaDisabled"]!="true" and not state["disabled"]):
+                  raise RuntimeError("DETAIL_LINK_NOT_VISIBLE_OR_ENABLED:"+json.dumps(state,ensure_ascii=False))
+              method="playwright"
+              try:
+                  loc.click(timeout=7000)
+              except Exception as click_error:
+                  current=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {width:r.width,height:r.height,display:s.display,visibility:s.visibility,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
+                  if not (loc.is_visible() and loc.is_enabled() and current["width"]>0 and current["height"]>0 and current["display"]!="none" and current["visibility"]!="hidden" and current["ariaDisabled"]!="true" and not current["disabled"]):
+                      raise RuntimeError("DETAIL_LINK_CLICK_FAILED:"+type(click_error).__name__+":"+json.dumps(current,ensure_ascii=False))
+                  loc.evaluate("(el)=>el.click()")
+                  method="native_dom_click_after_visibility_check"
+              emit("V10_DETAIL_LINK_CLICK",method=method,state=state)
           def _main_locked():
               global RUN,CURRENT_TASK
               RUN=uuid.uuid4().hex;CURRENT_TASK=None
@@ -448,7 +464,7 @@ jobs:
                           emit("V10_DETAIL_SKIPPED_VERIFIED",place_id=expected)
                       else:
                           g.phase="detail";g.events.clear();g.shapes.clear();g.documents.clear()
-                          link.click(timeout=10000)
+                          click_detail_result(link)
                           entry=None
                           for _ in range(20):
                               g.wait(.5);e=page.frame(name="entryIframe")
