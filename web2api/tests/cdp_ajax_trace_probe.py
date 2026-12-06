@@ -6,7 +6,7 @@ import uuid
 import urllib.error
 import asyncio
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qsl
 from runtime.worker import call, LOCAL, UPSTREAM
 
 PREFIX="/integrations/v1/public"
@@ -118,7 +118,7 @@ async def trace_turns(task):
         headers=req.get("headers") or {}
         safe={k.lower():v for k,v in headers.items() if k.lower() in ("content-type","accept")}
         raw=req.get("postData")
-        schema=[]; prompt_paths=[]
+        schema=[]; prompt_paths=[]; form_fields=[]
         def walk(value,path="$",depth=0):
             if depth>8 or len(schema)>150:return
             if isinstance(value,dict):
@@ -138,7 +138,17 @@ async def trace_turns(task):
             body=json.loads(raw) if isinstance(raw,str) else None
             if isinstance(body,dict):walk(body)
         except (ValueError,TypeError):pass
-        return {"header_names":sorted(k.lower() for k in headers),
+        if isinstance(raw,str) and "x-www-form-urlencoded" in str(safe.get("content-type","")).lower():
+            for k,v in parse_qsl(raw,keep_blank_values=True,max_num_fields=256):
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,79}",k):continue
+                if re.search(r"(?i)token|cookie|authorization|secret|signature|credential|password|proof",k):continue
+                form_fields.append({"name":k,"length":len(v)})
+                if prompt in v:prompt_paths.append("form."+k)
+                try:
+                    nested=json.loads(v)
+                    if isinstance(nested,(dict,list)):walk(nested,"form."+k)
+                except (ValueError,TypeError):pass
+        return {"form_fields":form_fields,"header_names":sorted(k.lower() for k in headers),
                 "public_header_values":safe,"post_data_present":isinstance(raw,str),
                 "post_data_bytes":len(raw.encode()) if isinstance(raw,str) else None,
                 "json_schema":schema,"test_prompt_paths":prompt_paths}
