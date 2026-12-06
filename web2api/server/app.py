@@ -2,6 +2,7 @@
 import base64, hashlib, json, os, re, sqlite3, time, uuid
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Condition
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict
@@ -14,6 +15,10 @@ MAX_RESULT=2_000_000
 def create_app(db_path=None, allow_fixture=False):
     path=Path(db_path or os.environ.get('HITEL_DB','/data/hitel.sqlite3'))
     path.parent.mkdir(parents=True,exist_ok=True)
+    # Single API process: SQLite is the durable queue; condition signals committed changes.
+    queue_changed=Condition()
+    def wake_worker():
+        with queue_changed: queue_changed.notify_all()
     @contextmanager
     def db(write=False):
         c=sqlite3.connect(path,timeout=10,isolation_level=None)
@@ -108,6 +113,7 @@ def create_app(db_path=None, allow_fixture=False):
         task_id(task)
         with db(True) as c:
             c.execute('INSERT INTO tasks VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled',(task,int(b.enabled),time.time()))
+        wake_worker()
         return {'task_id':task,'enabled':b.enabled}
     @app.get('/admin/tasks')
     def tasks():
@@ -137,7 +143,10 @@ def create_app(db_path=None, allow_fixture=False):
             room='room_'+hashlib.sha256(json.dumps([task,b.room_name],ensure_ascii=False).encode()).hexdigest()[:32]
             job='job_'+uuid.uuid4().hex; now=time.time()
             c.execute('INSERT INTO jobs(job_id,request_id,task_id,room_id,room_name,text,fingerprint,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',(job,b.request_id,task,room,b.room_name,b.text,fp,'queued',now,now))
-            return {'accepted':True,**proof(fetch(c,'job_id',job))}
+            reply={'accepted':True,**proof(fetch(c,'job_id',job))}
+        # Do not notify before the transaction commits.
+        wake_worker()
+        return reply
     @app.get(PREFIX+'/requests/{req}')
     def request(req:str):
         with db() as c: return proof(fetch(c,'request_id',req))
@@ -152,6 +161,22 @@ def create_app(db_path=None, allow_fixture=False):
         if offset>=len(raw): raise HTTPException(416,'Offset out of range')
         part=raw[offset:offset+limit]
         return {k:p[k] for k in ('job_id','room_id','result_sha256','result_length_bytes')}|{'offset':offset,'bytes_returned':len(part),'next_offset':offset+len(part),'content_base64':base64.b64encode(part).decode()}
+    @app.post('/worker/wait')
+    def wait_for_work(b:Claim,wait_seconds:float=Query(15,ge=0,le=20)):
+        task_id(b.task_id)
+        deadline=time.monotonic()+wait_seconds
+        with queue_changed:
+            while True:
+                # Predicate checked under the notification lock, preventing lost
+                # wakeups. Release DB before sleeping; recheck all spurious wakes.
+                with db() as c:
+                    pending=c.execute("""SELECT 1 FROM jobs j JOIN tasks t ON t.id=j.task_id
+                        WHERE j.status='queued' AND t.enabled=1 AND j.task_id=?
+                        AND NOT EXISTS (SELECT 1 FROM jobs WHERE status='running') LIMIT 1""",(b.task_id,)).fetchone()
+                if pending: return {'ready':True}
+                remaining=deadline-time.monotonic()
+                if remaining<=0: return {'ready':False}
+                queue_changed.wait(remaining)
     @app.post('/worker/claim')
     def claim(b:Claim):
         task_id(b.task_id)
@@ -166,7 +191,7 @@ def create_app(db_path=None, allow_fixture=False):
             if not r: return {'job':None}
             cid=uuid.uuid4().hex
             c.execute("UPDATE jobs SET status='running',claim_id=?,updated=? WHERE job_id=?",(cid,now,r['job_id']))
-            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid,'upstream_conversation_id':room_conversation(c,r)}}
+            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid,'upstream_conversation_id':room_conversation(c,r),'queue_wait_ms':max(0,round((now-r['created'])*1000))}}
     @app.post('/worker/recover')
     def recover(b:Claim):
         """Called by the single worker between attempts, never during a POST.
@@ -199,7 +224,9 @@ def create_app(db_path=None, allow_fixture=False):
                     (b.upstream_conversation_id,r['task_id'],r['room_id'])).fetchone():
                     raise HTTPException(409,'Conversation belongs to another room')
             c.execute("UPDATE jobs SET status='completed',result=?,source=?,upstream_conversation_id=?,upstream_response_id=?,sent=1,observed=1,error=NULL,updated=? WHERE job_id=?",(b.result_text,b.source,b.upstream_conversation_id,b.upstream_response_id,time.time(),job))
-            return proof(fetch(c,'job_id',job))
+            reply=proof(fetch(c,'job_id',job))
+        wake_worker()
+        return reply
     @app.post('/worker/jobs/{job}/fail')
     @app.post('/worker/jobs/{job}/uncertain')
     def uncertain(job:str,b:Failure):
@@ -208,7 +235,9 @@ def create_app(db_path=None, allow_fixture=False):
             if r['status'] in ('failed','completed','abandoned'): return proof(r)
             if r['status'] not in ('running','stalled'): raise HTTPException(409,'Invalid job state')
             c.execute("UPDATE jobs SET status='failed',error=?,updated=? WHERE job_id=?",(b.error_code,time.time(),job))
-            return proof(fetch(c,'job_id',job))
+            reply=proof(fetch(c,'job_id',job))
+        wake_worker()
+        return reply
     @app.post('/admin/jobs/{job}/abandon')
     def abandon(job:str):
         with db(True) as c:

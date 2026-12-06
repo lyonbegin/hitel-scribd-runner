@@ -1,4 +1,6 @@
 import tempfile, unittest, hashlib, base64, sqlite3, time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import patch
 from pathlib import Path
 from fastapi.testclient import TestClient
@@ -31,6 +33,55 @@ class Tests(unittest.TestCase):
         self.assertIsNone(other['upstream_conversation_id'])
         self.assertEqual(self.live_finish(other,'fixture-conv-0001').status_code,409)
         self.assertEqual(self.live_finish(other,'fixture-conv-0002').status_code,200)
+    def wait(self,task=None,seconds=5):
+        return self.c.post('/worker/wait',params={'wait_seconds':seconds},json={'task_id':task or self.task}).json()
+    def test_idle_wait_is_woken_after_committed_submit(self):
+        self.reg()
+        entered=Event()
+        def waiter():
+            entered.set()
+            return self.wait()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(waiter)
+            self.assertTrue(entered.wait(1))
+            time.sleep(.15);self.assertFalse(future.done())
+            start=time.monotonic();submitted=self.submit().json()
+            self.assertTrue(future.result(timeout=1.5)['ready'])
+            self.assertLess(time.monotonic()-start,1.5)
+            self.assertEqual(self.claim()['job_id'],submitted['job_id'])
+    def test_no_missed_wake_when_submit_precedes_wait(self):
+        self.reg();self.submit()
+        begin=time.monotonic()
+        self.assertTrue(self.wait()['ready'])
+        self.assertLess(time.monotonic()-begin,.5)
+    def test_wait_timeout_leaves_no_claim(self):
+        self.reg()
+        begin=time.monotonic()
+        self.assertFalse(self.wait(seconds=.15)['ready'])
+        self.assertGreaterEqual(time.monotonic()-begin,.1)
+        self.assertIsNone(self.claim())
+    def test_other_task_does_not_wake_wrong_worker(self):
+        self.reg();other='other-task'
+        self.c.put('/admin/tasks/'+other,json={'enabled':True})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(self.wait)
+            time.sleep(.1)
+            self.c.post(PREFIX+'/isolated/tasks/'+other+'/chat',json=self.body|{'request_id':'request-other'})
+            time.sleep(.1);self.assertFalse(future.done())
+            self.submit()
+            self.assertTrue(future.result(timeout=1.5)['ready'])
+    def test_disabled_task_wakes_when_enabled(self):
+        self.reg();self.submit();self.c.put('/admin/tasks/'+self.task,json={'enabled':False})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(self.wait)
+            time.sleep(.1);self.assertFalse(future.done())
+            self.reg();self.assertTrue(future.result(timeout=1.5)['ready'])
+    def test_wait_does_not_reserve_active_browser(self):
+        self.reg();self.submit();j=self.claim();self.submit(self.body|{'request_id':'request-002'})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(self.wait)
+            time.sleep(.1);self.assertFalse(future.done())
+            self.finish(j);self.assertTrue(future.result(timeout=1.5)['ready'])
     def test_health(self): self.assertEqual(self.c.get('/health').status_code,200)
     def test_public_client_and_worker(self):
         self.reg();j=self.submit();self.assertEqual(j.status_code,202)

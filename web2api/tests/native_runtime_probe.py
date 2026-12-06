@@ -98,6 +98,7 @@ def main():
            ("korean","다음 문구만 그대로 답변하세요. 다른 설명은 하지 마세요: 화면 응답 확인","화면 응답 확인")]
     room_conversations={}
     for case_id,prompt,expected in cases:
+        if room_conversations: time.sleep(.35)  # Ensure the idle worker has entered its wait.
         request_id="native-"+uuid.uuid4().hex
         room_name="native-dom-shared" if case_id in ("arithmetic","nonce") else "native-dom-korean"
         body={"request_id":request_id,"room_name":room_name,"text":prompt}
@@ -106,6 +107,8 @@ def main():
         except Exception as e:
             emit("SUBMIT_UNCERTAIN",error=type(e).__name__,request_id=request_id)
             raise SystemExit("NO_REPLAY")
+        accepted_at=time.monotonic()
+        started_at=None
         emit("JOB_ACCEPTED",request_id=request_id,status=accepted.get("status"),accepted=accepted.get("accepted"))
         if not accepted.get("accepted"):
             raise SystemExit("JOB_NOT_ACCEPTED")
@@ -118,6 +121,11 @@ def main():
                 time.sleep(2)
                 continue
             status=obj.get("status")
+            if status in ("running","completed") and started_at is None:
+                started_at=time.monotonic()
+                observed_wait=started_at-accepted_at
+                emit("QUEUE_DISPATCH_OBSERVED",case=case_id,seconds=round(observed_wait,3))
+                if observed_wait>4: raise SystemExit("QUEUE_DISPATCH_TOO_SLOW")
             emit("JOB_STATUS",request_id=request_id,status=status,error=obj.get("error"),
                 sent=obj.get("chatgpt_send_confirmed"),reply=obj.get("assistant_reply_observed"),
                 live=obj.get("verified_live"),elapsed=round(time.monotonic()-begin,1))
@@ -135,11 +143,11 @@ def main():
                 if any(other!=room_name and old==cid for other,old in room_conversations.items()):
                     raise SystemExit("ROOM_CONVERSATION_SHARED_ACROSS_ROOMS")
                 room_conversations[room_name]=cid
-                emit("ROOM_CONVERSATION_VERIFIED",case=case_id,reused=bool(previous))
+                emit("ROOM_CONVERSATION_VERIFIED",case=case_id,reused=bool(previous),elapsed_seconds=round(time.monotonic()-accepted_at,3))
                 break
             if status in ("stalled","abandoned","failed"):
                 raise SystemExit("DOM_API_JOB_FAILED")
-            time.sleep(2)
+            time.sleep(.25)
         else:
             raise SystemExit("DOM_API_RESULT_TIMEOUT_NO_REPLAY")
 

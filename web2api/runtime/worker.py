@@ -60,6 +60,9 @@ class Worker:
         self.root=Path(root); self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
         self.task=task; self.call=call_fn
     def local(self,path,body=None): return self.call(LOCAL,path,body)
+    def wait_for_work(self):
+        # The timeout is a heartbeat/recovery safety net, not a fixed poll delay.
+        return self.local('/worker/wait?wait_seconds=15',{'task_id':self.task}).get('ready') is True
     def identity(self,j): return {k:j[k] for k in ('claim_id','request_id','room_id')}
     def path(self,j):
         if not re.fullmatch(r'job_[a-f0-9]{32}',j.get('job_id','')): raise Uncertain('INVALID_JOB_ID')
@@ -107,6 +110,7 @@ class Worker:
         if not ready(self.call): return 'upstream_not_ready'
         j=self.local('/worker/claim',{'task_id':self.task}).get('job')
         if not j: return 'idle'
+        LOG.info('queue claim job=%s queue_wait_ms=%s',j['job_id'],j.get('queue_wait_ms'))
         path=self.path(j)
         if path.exists(): raise Uncertain('JOURNAL_CONFLICT')
         rec={'phase':'attempted','job':{k:j[k] for k in ('job_id','claim_id','request_id','room_id')}}
@@ -140,8 +144,13 @@ def main():
         while True:
             try:
                 outcome=worker.once()
+                if outcome=='idle':
+                    worker.wait_for_work()
+                elif outcome=='upstream_not_ready':
+                    # Browser health can change without an enqueue event.
+                    time.sleep(1)
             except Exception as e:
                 LOG.warning('Worker attempt failed: %s',type(e).__name__)
-                outcome='error'
-            if outcome not in ('completed','failed'): time.sleep(10)
+                # Bound error retries without delaying healthy idle workers.
+                time.sleep(1)
 if __name__=='__main__': main()

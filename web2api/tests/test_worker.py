@@ -1,4 +1,5 @@
-import json,tempfile,unittest,urllib.error
+import json,tempfile,unittest,urllib.error,time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from fastapi.testclient import TestClient
 from server.app import create_app,PREFIX
@@ -109,6 +110,16 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.w.once(),'completed')
         self.assertEqual(self.state(first)['status'],'failed')
         self.assertEqual(self.state(second)['status'],'completed');self.assertEqual(self.posts,2)
+    def test_idle_worker_wakes_and_processes_next_request_promptly(self):
+        self.assertEqual(self.w.once(),'idle')
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future=pool.submit(self.w.wait_for_work)
+            time.sleep(.15);self.assertFalse(future.done())
+            start=time.monotonic();j=self.submit()
+            self.assertTrue(future.result(timeout=1.5))
+            self.assertEqual(self.w.once(),'completed')
+            self.assertLess(time.monotonic()-start,2)
+            self.assertEqual(self.state(j)['status'],'completed')
     def test_same_room_reuses_proven_conversation_after_worker_restart(self):
         first=self.submit();self.assertEqual(self.w.once(),'completed')
         self.assertNotIn('conversation_id',self.upstream_bodies[0])
