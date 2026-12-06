@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HITEL · 대화방 관리</title>
+<style>
+:root{font:15px system-ui,sans-serif;color:#182331;background:#f3f5f8}*{box-sizing:border-box}body{max-width:1200px;margin:auto;padding:24px}h1{margin:0 0 6px;font-size:26px}h2{font-size:17px;margin:0 0 14px}p{margin:.5em 0}.muted{color:#596779;font-size:13px}.toolbar,.actions{display:flex;align-items:center;gap:9px;flex-wrap:wrap}header{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:18px;flex-wrap:wrap}.panel{background:white;border:1px solid #dce2e9;border-radius:10px;padding:18px;min-width:0}.layout{display:grid;grid-template-columns:minmax(260px,1fr) minmax(350px,1.7fr);gap:14px}button,input,select,textarea{font:inherit;padding:9px;border:1px solid #bdc8d4;border-radius:6px;background:white;color:inherit}button{cursor:pointer}button:disabled{opacity:.5;cursor:not-allowed}button.primary{background:#225aa9;color:white;border-color:#225aa9}button.warn{color:#a52b2b}input,select{min-width:0}textarea{width:100%;min-height:100px;resize:vertical}form{display:flex;gap:8px;margin-bottom:15px}form input{flex:1;min-width:50px}.room{display:block;width:100%;text-align:left;margin:6px 0;padding:12px;overflow-wrap:anywhere}.room.selected{border:2px solid #225aa9;background:#edf4ff}.room strong{display:block;margin-bottom:5px}.state{font-size:12px;font-weight:600;color:#245d9b}dl{display:grid;grid-template-columns:110px 1fr;gap:7px;margin:12px 0}dt{color:#596779}dd{margin:0;overflow-wrap:anywhere}pre{white-space:pre-wrap;word-break:break-word;background:#f4f6f9;padding:12px;border-radius:6px;max-height:300px;overflow:auto}#notice{min-height:26px;color:#234e77}#notice[data-error="true"]{color:#a52b2b}#queue{padding-left:20px}#queue li{margin:8px 0;overflow-wrap:anywhere}hr{border:0;border-top:1px solid #dce2e9;margin:18px 0}@media(max-width:750px){body{padding:14px}.layout{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><div><h1>대화방 관리</h1><p class="muted">새 방은 초기화 후 사용 · 기존 방은 대화 ID 유지 · 종료는 기록 보존</p></div><div class="toolbar"><label for="task">서비스</label><select id="task"></select><button id="refresh">새로 고침</button></div></header>
+<div id="notice" role="status" aria-live="polite"></div>
+<div class="layout">
+<section class="panel"><h2>대화방 <span id="capacity" class="muted"></span></h2>
+<form id="create"><input id="name" maxlength="160" placeholder="새 대화방 이름" aria-label="새 대화방 이름" required><button class="primary" id="createButton">새 방 생성</button></form>
+<div id="rooms" aria-label="대화방 목록"></div></section>
+<section class="panel"><h2 id="selectedTitle">대화방을 선택하십시오</h2><p id="empty" class="muted">왼쪽에서 기존 방을 선택하거나 새 방을 생성하십시오.</p>
+<div id="details" hidden><div class="actions"><button id="reopen" class="primary">기존 방 재개</button><button id="close" class="warn">탭 종료</button></div>
+<dl id="state"></dl><details><summary>최초 요청 확보 정보</summary><pre id="context"></pre></details>
+<hr><h2>대기열</h2><ol id="queue"></ol><hr><h2>선택한 방에 질문</h2>
+<label for="prompt" class="muted">기존 방에서만 전송됩니다. 닫힌 방은 먼저 재개하십시오.</label><textarea id="prompt" maxlength="24000" placeholder="질문을 입력하십시오"></textarea><div class="actions"><button id="send" class="primary">이 방에 요청 등록</button></div>
+<p id="resultLabel" class="muted"></p><pre id="result" hidden></pre>
+</div></section></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const base='/integrations/v1/public/isolated/tasks/';
+const statusNames={open:'열림',closing:'종료 중',closed:'종료됨',pending:'대기',opening:'초기화 중',ready:'준비',running:'실행 중',error:'오류',complete:'완료',attempted:'초기화 진행',uncertain:'확인 필요',queued:'대기',completed:'완료',failed:'실패',abandoned:'종료'};
+let task='', rooms=[], selectedId=null, selected=null, busy=false, generation=0, watching=null, timer=null, maxRooms=0, polling=false;
+function desc(s){return statusNames[s]||s||'—'}
+function notice(m,error=false){$('notice').textContent=m;$('notice').dataset.error=String(error)}
+async function api(url,body){
+ const options={cache:'no-store'};
+ if(body!==undefined){options.method='POST';options.headers={'Content-Type':'application/json'};options.body=JSON.stringify(body)}
+ const r=await fetch(url,options);if(!r.ok){let error;try{error=(await r.json()).detail}catch{}throw Error(typeof error==='string'?error:'HTTP '+r.status)}
+ return r.json();
+}
+function root(){return base+encodeURIComponent(task)}
+function roomPath(id){return root()+'/rooms/'+encodeURIComponent(id)}
+function syncControls(){
+ $('task').disabled=busy;
+ $('rooms').querySelectorAll('button').forEach(b=>b.disabled=busy);
+ $('createButton').disabled=busy||!task;
+ $('refresh').disabled=busy||!task;
+ $('reopen').disabled=busy||!selected||selected.lifecycle!=='closed'||selected.bootstrap_state==='uncertain';
+ $('close').disabled=busy||!selected||selected.lifecycle!=='open';
+ $('send').disabled=busy||!selected||selected.lifecycle!=='open'||selected.bootstrap_state==='uncertain';
+}
+function render(){
+ $('capacity').textContent='('+rooms.filter(x=>x.lifecycle!=='closed').length+' / '+maxRooms+'개 열림)';
+ const list=$('rooms');list.replaceChildren();
+ for(const r of rooms){const b=document.createElement('button');b.type='button';b.className='room'+(r.room_id===selectedId?' selected':'');b.dataset.roomId=r.room_id;b.setAttribute('aria-pressed',String(r.room_id===selectedId));const name=document.createElement('strong');name.textContent=r.room_name;const status=document.createElement('span');status.className='state';status.textContent=desc(r.lifecycle)+' · '+desc(r.runtime_state)+' · 대기 '+(r.counts.queued||0)+' / 실행 '+(r.counts.running||0);b.append(name,status);b.onclick=()=>select(r.room_id);list.append(b)}
+ if(!rooms.length){const p=document.createElement('p');p.className='muted';p.textContent='등록된 대화방이 없습니다.';list.append(p)}
+ selected=rooms.find(x=>x.room_id===selectedId)||null;
+ $('details').hidden=!selected;$('empty').hidden=!!selected;$('selectedTitle').textContent=selected?selected.room_name:'대화방을 선택하십시오';
+ if(selected){const r=selected;const fields=[['상태',desc(r.lifecycle)+' / '+desc(r.runtime_state)],['초기화',desc(r.bootstrap_state)],['대화방 ID',r.conversation_id],['마지막 응답 ID',r.last_message_id],['Chrome 탭',r.target_id],['대기 / 실행',(r.counts.queued||0)+' / '+(r.counts.running||0)],['성공 / 실패',(r.counts.completed||0)+' / '+(r.counts.failed||0)],['오류',r.error]];
+ $('state').replaceChildren();for(const [label,value] of fields){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value||'—';$('state').append(dt,dd)}
+ $('context').textContent=r.bootstrap_request_context?JSON.stringify(r.bootstrap_request_context,null,2):'아직 확보된 정보가 없습니다.';
+ }
+ syncControls();
+}
+async function refresh(){
+ const gen=++generation;if(!task)return;const rootPath=root();
+ const data=await api(rootPath+'/rooms');if(gen!==generation)return;
+ rooms=data.rooms;maxRooms=data.max_open_rooms;render();
+ if(selected){const id=selected.room_id;const q=await api(roomPath(id)+'/queue');if(gen!==generation||id!==selectedId)return;
+  $('queue').replaceChildren();if(!q.jobs.length){const li=document.createElement('li');li.textContent='대기 중인 요청 없음';$('queue').append(li)}
+  for(const j of q.jobs){const li=document.createElement('li');li.textContent=desc(j.status)+' · '+j.request_id;$('queue').append(li)}
+ }
+ if(watching&&watching.task===task&&watching.room===selectedId){const job=watching;const j=await api('/integrations/v1/public/requests/'+encodeURIComponent(job.id));if(gen!==generation||watching!==job)return;
+  $('resultLabel').textContent='요청 '+job.id+' · '+desc(j.status);
+  $('result').hidden=!j.result_ready&&!j.error;$('result').textContent=j.result_text??j.error??(j.result_ready?'결과가 길어 API로 조회하십시오.':'');
+ }
+}
+function select(id){if(busy)return;selectedId=id;generation++;watching=null;$('resultLabel').textContent='';$('result').hidden=true;$('prompt').value='';$('queue').replaceChildren();render();refresh().catch(e=>notice(e.message,true))}
+async function action(fn){if(busy)return;busy=true;generation++;syncControls();try{await fn();await refresh()}catch(e){notice(e.message,true)}finally{busy=false;syncControls()}}
+$('create').onsubmit=e=>{e.preventDefault();action(async()=>{const name=$('name').value.trim();if(!name)return;const r=await api(root()+'/rooms',{room_name:name,create_only:true});selectedId=r.room_id;watching=null;$('name').value='';$('prompt').value='';$('result').hidden=true;$('resultLabel').textContent='';notice('새 방 생성 요청 접수. 최초 대화 초기화가 진행됩니다.')})};
+$('reopen').onclick=()=>action(async()=>{const id=selectedId;await api(roomPath(id)+'/reopen',{});notice('기존 방 재개 요청 접수. 대화 기록은 유지됩니다.')});
+$('close').onclick=()=>{if(!selected||busy)return;const id=selectedId;const name=selected.room_name;if(!confirm('"'+name+'" 탭을 종료하시겠습니까? 이미 접수된 요청을 완료한 후 탭만 닫습니다. 기록은 보존됩니다.'))return;action(async()=>{await api(roomPath(id)+'/close',{});notice('종료 요청 접수. 대기열이 비면 해당 탭만 닫힙니다.')})};
+$('send').onclick=()=>action(async()=>{if(!selected)return;const text=$('prompt').value.trim();if(!text)return;const room=selected;const id='ui-'+crypto.randomUUID();await api(root()+'/chat',{request_id:id,room_name:room.room_name,room_id:room.room_id,text});watching={task,room:room.room_id,id};$('prompt').value='';notice('선택한 방에 요청을 등록했습니다.')});
+$('refresh').onclick=()=>action(async()=>{notice('목록을 새로 고쳤습니다.')});
+$('task').onchange=()=>{task=$('task').value;rooms=[];selectedId=null;selected=null;watching=null;generation++;$('prompt').value='';$('result').hidden=true;$('resultLabel').textContent='';render();refresh().catch(e=>notice(e.message,true))};
+async function init(){const data=await api('/admin/tasks');for(const t of data.tasks){const o=document.createElement('option');o.value=t.id;o.textContent=t.id+(t.enabled?'':' (중지)');$('task').append(o)}task=$('task').value;syncControls();if(task)await refresh();else notice('등록된 서비스가 없습니다.');timer=setInterval(async()=>{if(!busy&&!polling&&task&&!document.hidden){polling=true;try{await refresh()}catch(e){notice(e.message,true)}finally{polling=false}}},2000)}
+init().catch(e=>notice(e.message,true));
+</script>
+</body></html>
