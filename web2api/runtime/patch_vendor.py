@@ -289,3 +289,16 @@ s=s[:start]+'''        from .hitel_dom_reader import send_and_read
 
 '''+s[end:]
 compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
+
+# An explicit room-bound conversation must not reload the already open chat.
+# Keep the pinned driver's URL reconciliation for switching rooms or recovery.
+p=root/'api_server.py';s=p.read_text(encoding='utf-8')
+s=replace_exact(s,'''                    # Explicit conversation_id from client — navigate to it
+                    await self._driver.navigate_conversation(conversation_id)
+''','''                    # Reuse the live tab only if it really matches this room.
+                    await self._driver.ensure_current_conversation(conversation_id)
+                    if not await self._driver._wait_for_composer(timeout=15):
+                        raise RuntimeError("Existing conversation composer not ready")
+                    self._driver._current_conv_id = conversation_id
+''',1)
+compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')

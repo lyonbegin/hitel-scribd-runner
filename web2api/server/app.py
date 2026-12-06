@@ -41,6 +41,7 @@ def create_app(db_path=None, allow_fixture=False):
             if key not in columns: c.execute('ALTER TABLE jobs ADD COLUMN '+key+' TEXT')
         # Historical stalled rows are finished failures, not active queue entries.
         c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'LEGACY_STALLED'),updated=? WHERE status='stalled'",(time.time(),))
+        c.execute("CREATE INDEX IF NOT EXISTS job_room_history ON jobs(task_id,room_id,status,created)")
     app=FastAPI(title='HITEL Web2 HTTP API reconstruction',version='3.0.0',docs_url=None,redoc_url=None,openapi_url=None)
     def task_id(t):
         if not TASK.fullmatch(t): raise HTTPException(422,'Invalid task ID')
@@ -57,6 +58,15 @@ def create_app(db_path=None, allow_fixture=False):
             obj.update(result_length_bytes=len(raw),result_sha256=hashlib.sha256(raw).hexdigest())
             if len(raw)<=65536: obj['result_text']=result
         return obj
+    def room_conversation(c,r):
+        # A successful, proved turn is the durable room binding. Never infer
+        # it from whichever conversation happens to be open in the browser.
+        old=c.execute("""SELECT upstream_conversation_id FROM jobs
+          WHERE task_id=? AND room_id=? AND status='completed'
+          AND source='authorized_web2' AND sent=1 AND observed=1
+          AND upstream_conversation_id IS NOT NULL AND upstream_response_id IS NOT NULL
+          ORDER BY created DESC,job_id DESC LIMIT 1""",(r['task_id'],r['room_id'])).fetchone()
+        return old[0] if old else None
     class Submit(BaseModel):
         model_config=ConfigDict(extra='forbid')
         request_id:str=Field(min_length=8,max_length=128)
@@ -156,7 +166,7 @@ def create_app(db_path=None, allow_fixture=False):
             if not r: return {'job':None}
             cid=uuid.uuid4().hex
             c.execute("UPDATE jobs SET status='running',claim_id=?,updated=? WHERE job_id=?",(cid,now,r['job_id']))
-            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid}}
+            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid,'upstream_conversation_id':room_conversation(c,r)}}
     @app.post('/worker/recover')
     def recover(b:Claim):
         """Called by the single worker between attempts, never during a POST.
@@ -180,6 +190,14 @@ def create_app(db_path=None, allow_fixture=False):
                 if r['result']!=b.result_text or r['source']!=b.source or r['upstream_conversation_id']!=b.upstream_conversation_id or r['upstream_response_id']!=b.upstream_response_id: raise HTTPException(409,'Immutable result mismatch')
                 return proof(r)
             if r['status']!='running': raise HTTPException(409,'Job already terminated')
+            if b.source=='authorized_web2':
+                expected=room_conversation(c,r)
+                if expected and b.upstream_conversation_id!=expected:
+                    raise HTTPException(409,'Room conversation identity mismatch')
+                if c.execute("""SELECT 1 FROM jobs WHERE status='completed'
+                    AND upstream_conversation_id=? AND (task_id!=? OR room_id!=?) LIMIT 1""",
+                    (b.upstream_conversation_id,r['task_id'],r['room_id'])).fetchone():
+                    raise HTTPException(409,'Conversation belongs to another room')
             c.execute("UPDATE jobs SET status='completed',result=?,source=?,upstream_conversation_id=?,upstream_response_id=?,sent=1,observed=1,error=NULL,updated=? WHERE job_id=?",(b.result_text,b.source,b.upstream_conversation_id,b.upstream_response_id,time.time(),job))
             return proof(fetch(c,'job_id',job))
     @app.post('/worker/jobs/{job}/fail')

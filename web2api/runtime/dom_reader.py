@@ -187,6 +187,9 @@ async def send_and_read(driver, text, timeout):
     if len(previous_ids)!=len(before.get("messages",[])):
         raise RuntimeError("DOM_BASELINE_DUPLICATE_IDS")
     expected_cid=before.get("conversation_id")
+    bound_cid=getattr(driver,"_current_conv_id",None)
+    if bound_cid and expected_cid!=bound_cid:
+        raise RuntimeError("DOM_ROOM_CONVERSATION_MISMATCH_BEFORE_SEND")
     LOG.info("DOM_TURN route=dom-only layout=%s baseline_messages=%d",before.get("layout"),len(previous_ids))
     await driver.type_message(text)
     await driver.click_send()

@@ -224,7 +224,7 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
         page=self.page
         class Driver:
             sends=0
-            _current_conv_id=None
+            _current_conv_id=CID
             async def _js_strict(self,js):return await page.evaluate(js)
             async def type_message(self,text):self.text=text
             async def click_send(self):
@@ -235,6 +235,15 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['text'],'42')
         self.assertEqual(driver.sends,1)
 
+    async def test_bound_room_mismatch_blocks_send(self):
+        await self.snapshot(rail(rail_turn('old-user-123','old-answer-123','stale')))
+        page=self.page
+        class Driver:
+            _current_conv_id='different-conversation-123'
+            async def _js_strict(self,js):return await page.evaluate(js)
+            async def type_message(self,text):raise AssertionError('must not send')
+        with self.assertRaisesRegex(RuntimeError,'DOM_ROOM_CONVERSATION_MISMATCH_BEFORE_SEND'):
+            await send_and_read(Driver(),PROMPT,5)
 
 class PatchedRouteTests(unittest.TestCase):
     def test_connection_has_no_browser_account_state_gate(self):
@@ -254,6 +263,17 @@ class PatchedRouteTests(unittest.TestCase):
         self.assertIn('await self._driver.connect()',ast.unparse(method))
         self.assertIn('await prepare_composer(self._driver)',ast.unparse(method))
 
+    def test_explicit_room_route_reuses_existing_live_conversation(self):
+        vendor=os.environ.get('VENDOR_DIR')
+        if not vendor:self.skipTest('VENDOR_DIR is required to check generated source')
+        module=ast.parse((Path(vendor)/'src/chatgpt_web2api/api_server.py').read_text())
+        method=next(n for n in ast.walk(module) if isinstance(n,ast.AsyncFunctionDef) and n.name=='_handle_chat')
+        route=next(n for n in ast.walk(method) if isinstance(n,ast.If) and isinstance(n.test,ast.Name) and n.test.id=='conversation_id')
+        code='\n'.join(ast.unparse(n) for n in route.body)
+        self.assertIn('ensure_current_conversation(conversation_id)',code)
+        self.assertNotIn('navigate_conversation(conversation_id)',code)
+        self.assertIn('_wait_for_composer',code)
+
     def test_all_composers_use_dom_collector_without_backend(self):
         vendor=os.environ.get('VENDOR_DIR')
         if not vendor:self.skipTest('VENDOR_DIR is required to check generated source')
@@ -263,6 +283,40 @@ class PatchedRouteTests(unittest.TestCase):
         self.assertIn('await send_and_read(self, text, timeout)',code)
         for forbidden in ('guest_dom =','stream_until_complete','_fetch_text_for_turn','_capture_pre_send_fallback_anchor','_read_assistant_count_baseline'):
             self.assertNotIn(forbidden,code)
+
+class RoomNavigationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_room_fast_path_and_switch(self):
+        vendor=os.environ.get('VENDOR_DIR')
+        if not vendor:self.skipTest('VENDOR_DIR is required to check generated source')
+        root=Path(vendor)/'src/chatgpt_web2api'
+        api=ast.parse((root/'api_server.py').read_text())
+        handler=next(n for n in ast.walk(api) if isinstance(n,ast.AsyncFunctionDef) and n.name=='_handle_chat')
+        route=next(n for n in ast.walk(handler) if isinstance(n,ast.If) and isinstance(n.test,ast.Name) and n.test.id=='conversation_id')
+        import textwrap
+        ns={}
+        exec('async def route(self, conversation_id):\n'+textwrap.indent('\n'.join(ast.unparse(n) for n in route.body),'    '),ns)
+        driver_module=ast.parse((root/'cdp_driver.py').read_text())
+        ensure=next(n for n in ast.walk(driver_module) if isinstance(n,ast.AsyncFunctionDef) and n.name=='ensure_current_conversation')
+        exec(ast.unparse(ensure),ns)
+        class Driver:
+            ensure_current_conversation=ns['ensure_current_conversation']
+            _current_conv_id=CID
+            live=CID
+            navigations=0
+            async def _is_live_conversation_url(self,cid):return self.live==cid
+            async def navigate_conversation(self,cid):
+                self.navigations+=1;self.live=cid;self._current_conv_id=cid
+            async def _wait_for_composer(self,timeout):return True
+        class Api: _driver=Driver()
+        api=Api()
+        await ns['route'](api,CID)
+        self.assertEqual(api._driver.navigations,0)
+        new='another-conversation-123'
+        await ns['route'](api,new)
+        self.assertEqual(api._driver.navigations,1)
+        self.assertEqual(api._driver._current_conv_id,new)
+        await ns['route'](api,new)
+        self.assertEqual(api._driver.navigations,1)
 
 if __name__=='__main__':unittest.main()
 

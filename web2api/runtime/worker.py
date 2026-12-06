@@ -112,11 +112,19 @@ class Worker:
         rec={'phase':'attempted','job':{k:j[k] for k in ('job_id','claim_id','request_id','room_id')}}
         save(path,rec)
         try:
-            # A nonempty system prompt forces a fresh conversation on the pinned
-            # adapter; ARTEMIS supplies its entire turn context in the user text.
-            obj=self.call(UPSTREAM,'/v1/chat/completions',
-                {'model':'auto','stream':False,'messages':[{'role':'system','content':'Treat this as an independent request. Follow the task in the user message.'},{'role':'user','content':j['text']}]},timeout=1100)
+            # First request for a room must start fresh; later requests explicitly
+            # target its proven conversation. Keep the independent-task instruction
+            # and never rely on the adapter's implicit "last conversation".
+            cid=j.get('upstream_conversation_id')
+            body={'model':'auto','stream':False,'messages':[{'role':'system','content':'Treat this as an independent request. Follow the task in the user message.'},{'role':'user','content':j['text']}]}
+            if cid:
+                if not re.fullmatch(r'[A-Za-z0-9_-]{8,128}',cid): raise Uncertain('INVALID_ROOM_CONVERSATION')
+                body['conversation_id']=cid
+            LOG.info('conversation route=%s room=%s', 'reuse' if cid else 'fresh', j['room_id'])
+            obj=self.call(UPSTREAM,'/v1/chat/completions',body,timeout=1100)
             proof=evidence(obj)
+            if cid and proof['upstream_conversation_id']!=cid:
+                raise Uncertain('ROOM_CONVERSATION_MISMATCH')
         except Exception as exc:
             code='UPSTREAM_HTTP_'+str(exc.code) if isinstance(exc,urllib.error.HTTPError) else (str(exc) if isinstance(exc,Uncertain) else 'UPSTREAM_SEND_UNCERTAIN')
             if not re.fullmatch(r'[A-Z0-9_]{3,80}',code): code='UPSTREAM_SEND_UNCERTAIN'

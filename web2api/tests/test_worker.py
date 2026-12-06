@@ -7,17 +7,18 @@ from runtime.worker import Worker,UPSTREAM,evidence,Uncertain,ready,single_worke
 class WorkerTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
-        self.c=TestClient(create_app(self.root/'db.sqlite'));self.task='artemis-web2-20261129';self.posts=0;self.fail_completion=False;self.fail_upstream=False;self.online=True;self.composer_ready=True
+        self.c=TestClient(create_app(self.root/'db.sqlite'));self.task='artemis-web2-20261129';self.posts=0;self.upstream_bodies=[];self.reply_cid='fixture-conv-0001';self.fail_completion=False;self.fail_upstream=False;self.online=True;self.composer_ready=True
         self.c.put('/admin/tasks/'+self.task,json={'enabled':True}).raise_for_status()
         self.w=Worker(self.root/'journal',self.task,self.call)
     def tearDown(self): self.c.close();self.tmp.cleanup()
-    def submit(self,request_id='request-001'): return self.c.post(PREFIX+'/isolated/tasks/'+self.task+'/chat',json={'request_id':request_id,'room_name':'fixture','text':'test input'}).json()
+    def submit(self,request_id='request-001',room='fixture'): return self.c.post(PREFIX+'/isolated/tasks/'+self.task+'/chat',json={'request_id':request_id,'room_name':room,'text':'test input'}).json()
     def state(self,j): return self.c.get(PREFIX+'/jobs/'+j['job_id']).json()
-    def reply(self): return {'id':'chatcmpl-fixture0001','conversation_id':'fixture-conv-0001','choices':[{'finish_reason':'stop','message':{'role':'assistant','content':'synthetic test result'}}]}
+    def reply(self): return {'id':'chatcmpl-fixture0001','conversation_id':self.reply_cid,'choices':[{'finish_reason':'stop','message':{'role':'assistant','content':'synthetic test result'}}]}
     def call(self,base,path,body=None,timeout=20,method=None):
         if base==UPSTREAM:
             if path=='/health': return {'status':'starting','chrome_running':self.online,'driver_connected':self.online,'composer_ready':self.composer_ready,'open_breakers':[]}
             self.posts+=1
+            self.upstream_bodies.append(body)
             if self.fail_upstream: raise TimeoutError('synthetic uncertain POST')
             return self.reply()
         if path.endswith('/complete') and self.fail_completion: raise TimeoutError('synthetic completion delivery error')
@@ -108,4 +109,26 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.w.once(),'completed')
         self.assertEqual(self.state(first)['status'],'failed')
         self.assertEqual(self.state(second)['status'],'completed');self.assertEqual(self.posts,2)
+    def test_same_room_reuses_proven_conversation_after_worker_restart(self):
+        first=self.submit();self.assertEqual(self.w.once(),'completed')
+        self.assertNotIn('conversation_id',self.upstream_bodies[0])
+        self.w=Worker(self.root/'journal',self.task,self.call)
+        second=self.submit('request-002');self.assertEqual(self.w.once(),'completed')
+        self.assertEqual(self.upstream_bodies[1]['conversation_id'],self.state(first)['upstream_conversation_id'])
+        self.assertEqual(self.state(second)['upstream_conversation_id'],self.state(first)['upstream_conversation_id'])
+    def test_rooms_never_inherit_other_room_conversation(self):
+        self.submit();self.assertEqual(self.w.once(),'completed')
+        self.reply_cid='fixture-conv-0002'
+        self.submit('request-002','other-room');self.assertEqual(self.w.once(),'completed')
+        self.assertNotIn('conversation_id',self.upstream_bodies[1])
+        self.reply_cid='fixture-conv-0001'
+        self.submit('request-003');self.assertEqual(self.w.once(),'completed')
+        self.assertEqual(self.upstream_bodies[2]['conversation_id'],'fixture-conv-0001')
+    def test_wrong_returned_conversation_fails_without_replay(self):
+        self.submit();self.assertEqual(self.w.once(),'completed')
+        self.reply_cid='fixture-wrong-conv'
+        j=self.submit('request-002');self.assertEqual(self.w.once(),'failed')
+        self.assertEqual(self.state(j)['error'],'ROOM_CONVERSATION_MISMATCH')
+        self.assertEqual(self.posts,2)
+        self.w.once();self.assertEqual(self.posts,2)
 if __name__=='__main__':unittest.main()

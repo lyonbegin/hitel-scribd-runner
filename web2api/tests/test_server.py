@@ -16,6 +16,21 @@ class Tests(unittest.TestCase):
     def finish(self,j,result='ok',**kwargs):
         b={k:j[k] for k in ('claim_id','request_id','room_id')}|{'result_text':result,'source':'fixture','chatgpt_send_confirmed':True,'assistant_reply_observed':True}|kwargs
         return self.c.post('/worker/jobs/'+j['job_id']+'/complete',json=b)
+    def live_finish(self,j,cid):
+        return self.finish(j,source='authorized_web2',upstream_conversation_id=cid,
+            upstream_response_id='chatcmpl-fixture0001',finish_reason='stop')
+    def test_claim_binds_only_proven_same_room_and_rejects_cross_room(self):
+        self.reg();self.submit();j=self.claim()
+        self.assertIsNone(j['upstream_conversation_id'])
+        self.assertEqual(self.live_finish(j,'fixture-conv-0001').status_code,200)
+        self.submit(self.body|{'request_id':'request-002'});second=self.claim()
+        self.assertEqual(second['upstream_conversation_id'],'fixture-conv-0001')
+        self.assertEqual(self.live_finish(second,'fixture-conv-0002').status_code,409)
+        self.assertEqual(self.live_finish(second,'fixture-conv-0001').status_code,200)
+        self.submit(self.body|{'request_id':'request-003','room_name':'other-room'});other=self.claim()
+        self.assertIsNone(other['upstream_conversation_id'])
+        self.assertEqual(self.live_finish(other,'fixture-conv-0001').status_code,409)
+        self.assertEqual(self.live_finish(other,'fixture-conv-0002').status_code,200)
     def test_health(self): self.assertEqual(self.c.get('/health').status_code,200)
     def test_public_client_and_worker(self):
         self.reg();j=self.submit();self.assertEqual(j.status_code,202)
