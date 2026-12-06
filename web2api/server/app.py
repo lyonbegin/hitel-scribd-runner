@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal, Annotated
 from threading import Condition
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 from pydantic import BaseModel, Field, ConfigDict
 
 PREFIX='/integrations/v1/public'
@@ -139,6 +139,7 @@ def create_app(db_path=None, allow_fixture=False):
     class RoomName(BaseModel):
         model_config=ConfigDict(extra='forbid')
         room_name:str=Field(min_length=1,max_length=160)
+        create_only:bool=False
     class RoomUpdate(BaseModel):
         model_config=ConfigDict(extra='forbid')
         task_id:str
@@ -177,6 +178,7 @@ def create_app(db_path=None, allow_fixture=False):
         request_id:str=Field(min_length=8,max_length=128)
         room_name:str=Field(min_length=1,max_length=160)
         text:str=Field(min_length=1,max_length=24000)
+        room_id:str|None=None
     class TaskState(BaseModel):
         model_config=ConfigDict(extra='forbid')
         enabled:bool
@@ -216,6 +218,11 @@ def create_app(db_path=None, allow_fixture=False):
             c.execute('INSERT INTO tasks VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled',(task,int(b.enabled),time.time()))
         wake_worker()
         return {'task_id':task,'enabled':b.enabled}
+    @app.get('/admin/rooms',response_class=HTMLResponse)
+    def room_dashboard():
+        return HTMLResponse(Path(__file__).with_name('rooms.html').read_text(encoding='utf-8'),
+                            headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff',
+                                     'Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"})
     @app.get('/admin/tasks')
     def tasks():
         with db() as c: return {'tasks':[dict(r) for r in c.execute('SELECT * FROM tasks ORDER BY id')]}
@@ -238,10 +245,18 @@ def create_app(db_path=None, allow_fixture=False):
             if not t or not t[0]: raise HTTPException(403,'Task not enabled')
             existing=c.execute('SELECT * FROM jobs WHERE request_id=?',(b.request_id,)).fetchone()
             if existing:
-                if existing['fingerprint']!=fp: raise HTTPException(409,'Request ID reused with different input')
+                if existing['fingerprint']!=fp or (b.room_id is not None and existing['room_id']!=b.room_id): raise HTTPException(409,'Request ID reused with different input')
                 return {'accepted':True,**proof(existing)}
             if c.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]>=1000: raise HTTPException(429,'Queue full')
-            room=ensure_room(c,task,b.room_name)
+            if b.room_id is not None:
+                selected=get_room(c,task,b.room_id)
+                if selected['room_name']!=b.room_name or selected['lifecycle']!='open':
+                    raise HTTPException(409,'Selected room is not open or name changed')
+                if room_transition(c,selected)[2]=='uncertain':
+                    raise HTTPException(409,'Room bootstrap requires reconciliation')
+                room=selected['room_id']
+            else:
+                room=ensure_room(c,task,b.room_name)
             job='job_'+uuid.uuid4().hex; now=time.time()
             c.execute('INSERT INTO jobs(job_id,request_id,task_id,room_id,room_name,text,fingerprint,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',(job,b.request_id,task,room,b.room_name,b.text,fp,'queued',now,now))
             reply={'accepted':True,**proof(fetch(c,'job_id',job))}
@@ -261,8 +276,23 @@ def create_app(db_path=None, allow_fixture=False):
         with db(True) as c:
             t=c.execute('SELECT enabled FROM tasks WHERE id=?',(task,)).fetchone()
             if not t or not t[0]: raise HTTPException(403,'Task not enabled')
+            if b.create_only and c.execute('SELECT 1 FROM rooms WHERE task_id=? AND room_name=?',(task,b.room_name)).fetchone():
+                raise HTTPException(409,'Room already exists; select or reopen it')
             room=ensure_room(c,task,b.room_name)
             out=room_view(c,get_room(c,task,room))
+        wake_worker()
+        return out
+    @app.post(PREFIX+'/isolated/tasks/{task}/rooms/{room}/reopen',status_code=202)
+    def reopen_room(task:str,room:str):
+        task_id(task)
+        with db(True) as c:
+            row=get_room(c,task,room)
+            if not c.execute('SELECT enabled FROM tasks WHERE id=?',(task,)).fetchone()[0]:
+                raise HTTPException(403,'Task not enabled')
+            if room_key(task,row['room_name'])!=room:
+                raise HTTPException(409,'Legacy room identity needs reconciliation')
+            rid=ensure_room(c,task,row['room_name'])
+            out=room_view(c,get_room(c,task,rid))
         wake_worker()
         return out
     @app.get(PREFIX+'/isolated/tasks/{task}/rooms/{room}')
