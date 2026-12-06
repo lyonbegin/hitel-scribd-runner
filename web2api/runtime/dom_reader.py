@@ -187,80 +187,237 @@ def diagnostic(state):
                         {"id_present":bool(m.get("id")),"chars":len(m.get("text",""))}
                         for m in state.get("messages",[])[-8:]]}
 
+class TurnEvents:
+    """Passive per-target notifications. No HTTP replay or payload collection."""
+    def __init__(self,driver):
+        self.driver=driver
+        self.event=asyncio.Event()
+        self.handlers=getattr(driver,'_cdp_event_handlers',None)
+        self.native=isinstance(self.handlers,dict) and callable(getattr(driver,'_cdp',None))
+        self.old={}
+        self.requests=set()
+        self.first_chunks=set()
+        self.binding=None
+        self.script=None
+        self.ws=None
+        self.checks=0
+        self.wakes=0
+        self.watchdogs=0
+
+    def _listen(self,method,callback):
+        previous=self.handlers.get(method)
+        self.old[method]=previous
+        def handler(message):
+            try:
+                if previous:previous(message)
+            finally:
+                callback(message.get('params',{}))
+        self.handlers[method]=handler
+
+    def _signal(self,*_):
+        self.wakes+=1
+        self.event.set()
+
+    def _response(self,p):
+        from urllib.parse import urlsplit
+        if p.get('type') not in ('XHR','Fetch','EventSource'):return
+        if urlsplit(p.get('response',{}).get('url','')).hostname not in ('chatgpt.com','www.chatgpt.com'):return
+        rid=p.get('requestId')
+        if rid and len(self.requests)<1024:self.requests.add(rid)
+        self._signal()
+
+    def _chunk(self,p):
+        rid=p.get('requestId')
+        if rid in self.requests and rid not in self.first_chunks:
+            self.first_chunks.add(rid)
+            self._signal()
+
+    def _finished(self,p):
+        rid=p.get('requestId')
+        if rid in self.requests:
+            self.requests.discard(rid)
+            self.first_chunks.discard(rid)
+            self._signal()
+
+    def _binding(self,p):
+        if p.get('name')==self.binding and p.get('payload')=='changed':self._signal()
+
+    async def _command(self,method,params=None):
+        res=await self.driver._cdp(method,params or {},timeout=5)
+        if 'error' in res:raise RuntimeError('CDP_EVENT_SETUP_'+method.replace('.','_').upper())
+        return res.get('result',{})
+
+    def _script_source(self):
+        n=json.dumps(self.binding)
+        return f"""(() => {{
+          const key={n};
+          if (window[key+'_observer']) return true;
+          if (typeof window[key] !== 'function') return false;
+          const notify=()=>{{try{{window[key]('changed')}}catch{{}}}};
+          const relevant=(node)=>{{
+            const e=node.nodeType===1?node:node.parentElement;
+            return !!(e && (e.closest('main,[data-conversation-transcript]') ||
+                e.matches('main,[data-conversation-transcript]') ||
+                e.querySelector('main,[data-conversation-transcript]')));
+          }};
+          let queued=false;
+          const observer=new MutationObserver(records=>{{
+            if(queued)return;
+            if(records.some(r=>relevant(r.target)||
+              Array.from(r.addedNodes||[]).some(relevant)||
+              Array.from(r.removedNodes||[]).some(relevant))) {{
+                queued=true;
+                setTimeout(()=>{{queued=false;notify()}},100);
+            }}
+          }});
+          observer.observe(document,{{subtree:true,childList:true,characterData:true,attributes:true}});
+          window[key+'_observer']=observer;
+          return true;
+        }})()"""
+
+    async def __aenter__(self):
+        if not self.native:return self  # Legacy fixture drivers; real driver always has CDP events.
+        import uuid
+        self.binding='hitel_turn_'+uuid.uuid4().hex
+        self._listen('Runtime.bindingCalled',self._binding)
+        self._listen('Network.responseReceived',self._response)
+        self._listen('Network.dataReceived',self._chunk)
+        self._listen('Network.eventSourceMessageReceived',self._chunk)
+        self._listen('Network.loadingFinished',self._finished)
+        self._listen('Network.loadingFailed',self._finished)
+        self._listen('Page.navigatedWithinDocument',self._signal)
+        self._listen('Runtime.executionContextsCleared',self._signal)
+        try:
+            await self._command('Runtime.enable')
+            await self._command('Page.enable')
+            await self._command('Network.enable')
+            await self._command('Runtime.addBinding',{'name':self.binding})
+            self.script=(await self._command('Page.addScriptToEvaluateOnNewDocument',{'source':self._script_source()})).get('identifier')
+            if not self.script or not await self.driver._js_strict(self._script_source()):
+                raise RuntimeError('CDP_EVENT_OBSERVER_NOT_READY')
+            self.ws=getattr(self.driver,'_ws',None)
+            LOG.info('DOM_EVENTS subscribed target=%s',getattr(self.driver,'_target_id',None))
+            return self
+        except BaseException:
+            await self.__aexit__(None,None,None)
+            raise
+
+    async def __aexit__(self,*_):
+        if not self.native:return
+        # Remove only our binding and script, not another driver's event handlers.
+        try:
+            if self.binding:
+                key=json.dumps(self.binding)
+                try:await self.driver._js_strict(f"(() => {{const k={key}+'_observer';window[k]?.disconnect();delete window[k];return true}})()",timeout=3)
+                except Exception:pass
+            if self.script:
+                try:await self._command('Page.removeScriptToEvaluateOnNewDocument',{'identifier':self.script})
+                except Exception:pass
+            if self.binding:
+                try:await self._command('Runtime.removeBinding',{'name':self.binding})
+                except Exception:pass
+        finally:
+            for method,old in self.old.items():
+                if old is None:self.handlers.pop(method,None)
+                else:self.handlers[method]=old
+            LOG.info('DOM_EVENTS summary snapshots=%d signals=%d watchdogs=%d',self.checks,self.wakes,self.watchdogs)
+
+    def before_snapshot(self):
+        self.event.clear()
+        self.checks+=1
+        if self.native and self.ws is not getattr(self.driver,'_ws',None):
+            raise RuntimeError('CDP_EVENT_CONNECTION_CHANGED')
+
+    async def wait(self,deadline,*,stable=False):
+        loop=asyncio.get_running_loop()
+        remaining=deadline-loop.time()
+        if remaining<=0:return
+        # Watchdog is only for missing browser events, not a normal polling loop.
+        period=min(remaining,15 if self.native else .25)
+        try:await asyncio.wait_for(self.event.wait(),period)
+        except asyncio.TimeoutError:
+            if self.native and not stable and remaining>=15:self.watchdogs+=1
+        else:
+            # Coalesce bursty mutation/network notifications; no periodic scan.
+            if self.native:await asyncio.sleep(min(.05,max(0,deadline-loop.time())))
+
+
 async def send_and_read(driver, text, timeout, dispatch_context=None):
     loop=asyncio.get_running_loop()
     start=loop.time()
     deadline=start+timeout
     async def snapshot():
+        events.before_snapshot()
         remaining=deadline-loop.time()
         if remaining<=0:
             raise TimeoutError("DOM_DEADLINE_EXCEEDED")
         return json.loads(await asyncio.wait_for(driver._js_strict(SNAPSHOT),timeout=min(remaining,10)))
     from contextlib import nullcontext
-    async with (dispatch_context or nullcontext()):
-        before=await snapshot()
-        if not before.get("supported"):
-            LOG.error("DOM_TURN unsupported_before_send %s",json.dumps(diagnostic(before)))
-            raise RuntimeError("DOM_UNSUPPORTED_BEFORE_SEND")
-        previous_ids={m["id"] for m in before.get("messages",[]) if m.get("id")}
-        if any(not m.get("id") for m in before.get("messages",[])):
-            raise RuntimeError("DOM_BASELINE_MISSING_IDS")
-        if len(previous_ids)!=len(before.get("messages",[])):
-            raise RuntimeError("DOM_BASELINE_DUPLICATE_IDS")
-        expected_cid=before.get("conversation_id")
-        bound_cid=getattr(driver,"_current_conv_id",None)
-        if bound_cid and expected_cid!=bound_cid:
-            raise RuntimeError("DOM_ROOM_CONVERSATION_MISMATCH_BEFORE_SEND")
-        LOG.info("DOM_TURN route=dom-only layout=%s baseline_messages=%d",before.get("layout"),len(previous_ids))
-        await driver.type_message(text)
-        await driver.click_send()
-        LOG.info("DOM_TURN dispatched baseline_messages=%d",len(previous_ids))
-        if dispatch_context is not None:
-            # Switching focus before React commits the user turn can silently
-            # strand the click. Release focus immediately on observed admission,
-            # never wait for the assistant answer or replay an uncertain click.
-            admitted=before
-            admit_deadline=min(deadline,loop.time()+12)
-            while loop.time()<admit_deadline:
-                admitted=await snapshot()
-                if expected_cid and admitted.get("conversation_id") not in (None,expected_cid):
+    async with TurnEvents(driver) as events:
+        async with (dispatch_context or nullcontext()):
+            before=await snapshot()
+            if not before.get("supported"):
+                LOG.error("DOM_TURN unsupported_before_send %s",json.dumps(diagnostic(before)))
+                raise RuntimeError("DOM_UNSUPPORTED_BEFORE_SEND")
+            previous_ids={m["id"] for m in before.get("messages",[]) if m.get("id")}
+            if any(not m.get("id") for m in before.get("messages",[])):
+                raise RuntimeError("DOM_BASELINE_MISSING_IDS")
+            if len(previous_ids)!=len(before.get("messages",[])):
+                raise RuntimeError("DOM_BASELINE_DUPLICATE_IDS")
+            expected_cid=before.get("conversation_id")
+            bound_cid=getattr(driver,"_current_conv_id",None)
+            if bound_cid and expected_cid!=bound_cid:
+                raise RuntimeError("DOM_ROOM_CONVERSATION_MISMATCH_BEFORE_SEND")
+            LOG.info("DOM_TURN route=dom-only layout=%s baseline_messages=%d",before.get("layout"),len(previous_ids))
+            await driver.type_message(text)
+            await driver.click_send()
+            LOG.info("DOM_TURN dispatched baseline_messages=%d",len(previous_ids))
+            if dispatch_context is not None:
+                # Switching focus before React commits the user turn can silently
+                # strand the click. Release focus immediately on observed admission,
+                # never wait for the assistant answer or replay an uncertain click.
+                admitted=before
+                admit_deadline=min(deadline,loop.time()+12)
+                while loop.time()<admit_deadline:
+                    admitted=await snapshot()
+                    if expected_cid and admitted.get("conversation_id") not in (None,expected_cid):
+                        raise RuntimeError("DOM_CONVERSATION_CHANGED")
+                    if dispatch_observed(admitted,previous_ids,text):
+                        LOG.info("DOM_TURN admission confirmed elapsed=%.2f",loop.time()-start)
+                        break
+                    await events.wait(admit_deadline)
+                else:
+                    LOG.error("DOM_TURN unconfirmed dispatch %s",json.dumps(diagnostic(admitted)))
+                    raise RuntimeError("DOM_SEND_NOT_OBSERVED")
+        next_log=start
+        candidate=None
+        stable_since=None
+        state=before
+        try:
+            while loop.time()<deadline:
+                state=await snapshot()
+                if expected_cid and state.get("conversation_id") not in (None,expected_cid):
                     raise RuntimeError("DOM_CONVERSATION_CHANGED")
-                if dispatch_observed(admitted,previous_ids,text):
-                    LOG.info("DOM_TURN admission confirmed elapsed=%.2f",loop.time()-start)
-                    break
-                await asyncio.sleep(.1)
-            else:
-                LOG.error("DOM_TURN unconfirmed dispatch %s",json.dumps(diagnostic(admitted)))
-                raise RuntimeError("DOM_SEND_NOT_OBSERVED")
-    next_log=start
-    candidate=None
-    stable_since=None
-    state=before
-    try:
-        while loop.time()<deadline:
-            state=await snapshot()
-            if expected_cid and state.get("conversation_id") not in (None,expected_cid):
-                raise RuntimeError("DOM_CONVERSATION_CHANGED")
-            result=select_turn(state,previous_ids,text)
-            now=loop.time()
-            if now>=next_log:
-                LOG.info("DOM_TURN observe elapsed=%.1f %s",now-start,json.dumps(diagnostic(state)))
-                next_log=now+10
-            if result is not None:
-                if result!=candidate:
-                    candidate=result
-                    stable_since=now
-                elif now-stable_since>=1.0:
-                    driver._current_conv_id=result["conversation_id"]
-                    LOG.info("DOM_TURN complete layout=%s user=%s assistant=%s chars=%d elapsed=%.1f",
-                             state.get("layout"),result["user_id"],result["message_id"],len(result["text"]),now-start)
-                    return result
-            else:
-                candidate=None
-                stable_since=None
-            await asyncio.sleep(.25)
-        raise RuntimeError("DOM_TIMEOUT_NO_CONFIRMED_ANSWER")
-    except Exception:
-        LOG.error("DOM_TURN failed %s",json.dumps(diagnostic(state)))
-        raise
+                result=select_turn(state,previous_ids,text)
+                now=loop.time()
+                if now>=next_log:
+                    LOG.info("DOM_TURN observe elapsed=%.1f %s",now-start,json.dumps(diagnostic(state)))
+                    next_log=now+10
+                if result is not None:
+                    if result!=candidate:
+                        candidate=result
+                        stable_since=now
+                    elif now-stable_since>=1.0:
+                        driver._current_conv_id=result["conversation_id"]
+                        LOG.info("DOM_TURN complete layout=%s user=%s assistant=%s chars=%d elapsed=%.1f",
+                                 state.get("layout"),result["user_id"],result["message_id"],len(result["text"]),now-start)
+                        return result
+                else:
+                    candidate=None
+                    stable_since=None
+                await events.wait(min(deadline, stable_since+1.0) if stable_since is not None else deadline,stable=stable_since is not None)
+            raise RuntimeError("DOM_TIMEOUT_NO_CONFIRMED_ANSWER")
+        except Exception:
+            LOG.error("DOM_TURN failed %s",json.dumps(diagnostic(state)))
+            raise
 

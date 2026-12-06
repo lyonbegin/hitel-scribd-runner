@@ -1,5 +1,8 @@
 """Regression cases for DOM turn ownership and completion; not live E2E."""
 import copy
+import asyncio
+import json
+from runtime.dom_reader import TurnEvents, SNAPSHOT, send_and_read
 import unittest
 from runtime.dom_reader import select_turn, dispatch_observed
 CID="conversation-test-123"
@@ -48,4 +51,75 @@ class DOMReaderTests(unittest.TestCase):
     def test_unsupported_dom_inconclusive(self):
         s=state();s["supported"]=False
         self.assertIsNone(select_turn(s,OLD,"same prompt"))
+class EventDriver:
+    def __init__(self):
+        self._cdp_event_handlers={}
+        self._ws=object()
+        self._current_conv_id=None
+        self._target_id='target-test'
+        self.binding=None
+        self.calls=[]
+        self.snapshots=0
+        self.state={'supported':True,'layout':'transcript','messages':[],'conversation_id':None,'path':'/'}
+    async def _cdp(self,method,params,timeout=5):
+        self.calls.append(method)
+        if method=='Runtime.addBinding':self.binding=params['name']
+        return {'result':{'identifier':'fixture-script'}} if method=='Page.addScriptToEvaluateOnNewDocument' else {'result':{}}
+    async def _js_strict(self,expr,timeout=15):
+        if expr==SNAPSHOT:
+            self.snapshots+=1
+            return json.dumps(self.state)
+        return True
+    def emit(self,method,params):
+        self._cdp_event_handlers[method]({'params':params})
+    async def type_message(self,text):pass
+    async def click_send(self):
+        async def deliver():
+            await asyncio.sleep(.6)
+            self.state=state()
+            self.state['messages']=self.state['messages'][2:]
+            self.emit('Runtime.bindingCalled',{'name':self.binding,'payload':'changed'})
+        self.task=asyncio.create_task(deliver())
+
+class EventTests(unittest.IsolatedAsyncioTestCase):
+    async def test_event_driven_complete_and_cleanup(self):
+        driver=EventDriver()
+        prior=[]
+        driver._cdp_event_handlers['Network.responseReceived']=lambda m:prior.append(m)
+        original=driver._cdp_event_handlers['Network.responseReceived']
+        job=asyncio.create_task(send_and_read(driver,'same prompt',5))
+        await asyncio.sleep(.35)
+        self.assertEqual(driver.snapshots,2) # initial and immediate post-click, no periodic scan
+        result=await job
+        self.assertEqual(result['text'],'new answer')
+        self.assertLessEqual(driver.snapshots,5)
+        self.assertEqual(driver._cdp_event_handlers,{'Network.responseReceived':original})
+        self.assertIn('Runtime.removeBinding',driver.calls)
+        self.assertIn('Page.removeScriptToEvaluateOnNewDocument',driver.calls)
+    async def test_network_filters_and_per_tab_isolation(self):
+        a,b=EventDriver(),EventDriver()
+        async with TurnEvents(a) as ea, TurnEvents(b) as eb:
+            a.emit('Network.responseReceived',{'type':'Image','requestId':'r','response':{'url':'https://chatgpt.com/image'}})
+            self.assertFalse(ea.event.is_set())
+            a.emit('Network.responseReceived',{'type':'XHR','requestId':'r','response':{'url':'https://chatgpt.com/backend-api/authorized'}})
+            self.assertTrue(ea.event.is_set())
+            self.assertFalse(eb.event.is_set())
+            ea.event.clear()
+            a.emit('Network.dataReceived',{'requestId':'other'})
+            self.assertFalse(ea.event.is_set())
+            a.emit('Network.dataReceived',{'requestId':'r'})
+            self.assertTrue(ea.event.is_set())
+            self.assertFalse(eb.event.is_set())
+            ea.event.clear()
+            a.emit('Network.loadingFinished',{'requestId':'r'})
+            self.assertTrue(ea.event.is_set())
+            self.assertNotIn('r',ea.requests)
+    async def test_event_during_snapshot_not_lost(self):
+        d=EventDriver()
+        async with TurnEvents(d) as events:
+            events.before_snapshot()
+            d.emit('Runtime.bindingCalled',{'name':d.binding,'payload':'changed'})
+            loop=asyncio.get_running_loop();start=loop.time()
+            await events.wait(start+2)
+            self.assertLess(loop.time()-start,.2)
 if __name__=="__main__":unittest.main()

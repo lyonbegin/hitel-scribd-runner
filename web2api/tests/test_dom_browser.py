@@ -110,6 +110,40 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_markdown_never_returns_thinking_label(self):
         state=await self.snapshot(user()+answer(text='').replace('<div class="markdown">','<span>Thinking...</span><div class="markdown">'))
         self.assertIsNone(select_turn(state,set(),PROMPT))
+    async def test_event_driven_real_cdp_binding(self):
+        await self.snapshot(user('old-user-123')+answer('old-answer-123',text='stale'))
+        page=self.page
+        session=await page.context.new_cdp_session(page)
+        self.addAsyncCleanup(session.detach)
+        class Driver:
+            _current_conv_id=None
+            _target_id='fixture-target'
+            _ws=session
+            def __init__(self):
+                self._cdp_event_handlers={}
+                self.snapshots=0
+                for method in ('Runtime.bindingCalled','Network.responseReceived','Network.dataReceived','Network.eventSourceMessageReceived','Network.loadingFinished','Network.loadingFailed','Page.navigatedWithinDocument','Runtime.executionContextsCleared'):
+                    session.on(method,lambda p,m=method:self._cdp_event_handlers.get(m,lambda _:None)({'params':p}))
+            async def _cdp(self,method,params,timeout=5):
+                return {'result':await session.send(method,params)}
+            async def _js_strict(self,expr,timeout=15):
+                if expr==SNAPSHOT:self.snapshots+=1
+                return await page.evaluate(expr)
+            async def type_message(self,text):self.text=text
+            async def click_send(self):
+                async def finish():
+                    await asyncio.sleep(.7)
+                    await page.evaluate('(html)=>document.querySelector("main").insertAdjacentHTML("beforeend",html)',user()+answer())
+                self.task=asyncio.create_task(finish())
+        driver=Driver()
+        job=asyncio.create_task(send_and_read(driver,PROMPT,5))
+        await asyncio.sleep(.4)
+        self.assertEqual(driver.snapshots,2)
+        result=await job
+        self.assertEqual(result['text'],'new answer')
+        self.assertLessEqual(driver.snapshots,5)
+        self.assertFalse(driver._cdp_event_handlers)
+
     async def test_full_send_collect_ignores_old_answer_and_sends_once(self):
         await self.snapshot(user('old-user-123')+answer('old-answer-123',text='stale'))
         page=self.page
