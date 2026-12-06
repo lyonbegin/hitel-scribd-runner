@@ -75,7 +75,13 @@ jobs:
                           state="more" if next_offset is not None else "terminal"
                           c.execute("UPDATE search_page SET termination_state=? WHERE page_id=?",(state,page_id))
                           if next_offset is not None:seed_page(c,cat,next_offset)
-                  c.execute("INSERT OR IGNORE INTO place_detail_task(place_id,updated_at) SELECT place_id,? FROM place_identity",(utc(),))
+                  # Retry first-page categories that previously failed only because no page-2
+              # control existed. The collector now accepts an explicit empty list JSON response.
+              for cat in cats:
+                  row=c.execute("SELECT state,last_error FROM collection_task WHERE task_id=?",(task_id(cat,1),)).fetchone()
+                  if row and row[0]=="FAILED" and str(row[1] or "").startswith("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"):
+                      c.execute("UPDATE collection_task SET state='PENDING',attempt_count=0,last_error='RETRY_AFTER_EMPTY_PAGE_RESPONSE_FIX',updated_at=? WHERE task_id=?",(utc(),task_id(cat,1)))
+              c.execute("INSERT OR IGNORE INTO place_detail_task(place_id,updated_at) SELECT place_id,? FROM place_identity",(utc(),))
                   c.execute("""UPDATE place_detail_task SET state='PARTIAL',last_error='DETAIL_COMPONENT_COVERAGE_NOT_CONFIRMED',updated_at=?
                       WHERE state='PENDING' AND place_id IN (SELECT place_id FROM v_place_detail_evidence WHERE verified_json_identity=1)""",(utc(),))
                   # Historical v5 failures remain in their own task/attempt records.
