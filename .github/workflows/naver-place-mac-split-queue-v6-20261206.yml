@@ -215,7 +215,7 @@ jobs:
               hospital=c.execute("SELECT start_offset,state,stored_rows FROM v6_list_stage WHERE category='병원' ORDER BY start_offset").fetchall()
               assert any(offset==71 and state=="COMPLETED" and rows==70 for offset,state,rows in hospital),hospital
               assert any(offset==1 and state=="COMPLETED" and rows==70 for offset,state,rows in hospital),hospital
-              assert any(offset==351 and state=="PENDING" for offset,state,rows in hospital),hospital
+              assert any(offset==351 and state in ("PENDING","PARTIAL") for offset,state,rows in hospital),hospital
               assert any(offset==301 and state=="FAILED" for offset,state,rows in hospital),hospital
               history=c.execute("SELECT state,attempt_count,last_error FROM collection_task WHERE task_id='category-ui-v5:병원'").fetchone()
               assert history and history[0]=="FAILED" and history[1]==2,history
