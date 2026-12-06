@@ -114,6 +114,8 @@ def main():
     assert all(v["bootstrap_state"]=="complete" and v["conversation_id"] and v["last_message_id"] and not v["counts"] for v in views.values()),"ROOM_BOOTSTRAP_MISSING"
     assert len({v["conversation_id"] for v in views.values()})==2,"BOOTSTRAP_ROOM_ID_COLLISION"
     emit("ROOM_BOOTSTRAP_VERIFIED",rooms={n:{"conversation_id":v["conversation_id"],"last_message_id":v["last_message_id"]} for n,v in views.items()},user_jobs=0)
+    assert all(v["bootstrap_request_context"] and v["bootstrap_request_context"]["body_observed"] for v in views.values()),"BOOTSTRAP_REQUEST_NOT_OBSERVED"
+    emit("ROOM_BOOTSTRAP_REQUEST_CAPTURED",rooms={n:{"path":v["bootstrap_request_context"]["path"],"body_decoded":v["bootstrap_request_context"]["body_decoded"],"observed_fields":sorted(v["bootstrap_request_context"])} for n,v in views.items()})
     nonce="DOM_"+uuid.uuid4().hex[:12]
     cases=[("native-A","A1","What is 17 + 25? Reply with only the number.","42"),
            ("native-A","A2","Reply with exactly this string and nothing else: "+nonce,nonce),
@@ -167,6 +169,7 @@ def main():
         assert actual["conversation_id"]==views[name]["conversation_id"]==complete[label]["upstream_conversation_id"],"BOOTSTRAP_CONVERSATION_DRIFT"
         assert actual["last_message_id"]==complete[label]["upstream_response_id"].removeprefix("chatcmpl-"),"ROOM_PARENT_NOT_ADVANCED"
         assert actual["last_message_id"]!=views[name]["last_message_id"],"ROOM_PARENT_STALE"
+        assert actual["bootstrap_request_context"]==views[name]["bootstrap_request_context"],"BOOTSTRAP_CONTEXT_CHANGED"
     emit("ROOM_PARENT_ADVANCED",rooms=2,initial_conversation_reused=True)
     emit("ROOM_PARALLEL_FIFO_VERIFIED",max_parallel=max_parallel,completed=len(complete),same_room_reuse=True,cross_room_isolation=True)
     api(root+"/rooms/"+rooms["native-A"]+"/close",{})
