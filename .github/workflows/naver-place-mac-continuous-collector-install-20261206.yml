@@ -315,8 +315,11 @@ jobs:
                           eligible.append((loc,state))
                   except Exception as e:
                       diagnostics.append({"error":type(e).__name__,"detail":str(e)[:250]})
-              if len(eligible)!=1:
-                  raise RuntimeError("PAGE_CONTROL_NOT_UNIQUE_OR_VISIBLE:"+json.dumps({"page":page_no,"matches":len(matches),"eligible":len(eligible),"diagnostics":diagnostics},ensure_ascii=False))
+              if not eligible:
+                  raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"+json.dumps({"page":page_no,"matches":len(matches),"eligible":0,"diagnostics":diagnostics},ensure_ascii=False))
+              # Naver can render both top and bottom pagination bars. Both are valid;
+              # choose the uppermost visible enabled control rather than requiring one DOM match.
+              eligible.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
               loc,state=eligible[0];method="playwright"
               try:
                   loc.click(timeout=10000)
@@ -381,8 +384,6 @@ jobs:
                       if not f:raise RuntimeError("LIST_FRAME_NOT_FOUND")
                       if OFFSET>1:
                           page_no=((OFFSET-1)//70)+1
-                          buttons=[x for x in f.get_by_role("button",name=str(page_no),exact=True).all() if x.is_visible()]
-                          if len(buttons)!=1:raise RuntimeError("PAGE_CONTROL_NOT_UNIQUE")
                           click_start=len(g.events)
                           click_page_control(f,page_no)
                           candidate_events=wait_for_list_event(g,query,OFFSET,click_start)
@@ -390,24 +391,25 @@ jobs:
                               emit("LIST_PAGE_RESPONSE_TIMEOUT",task=key,expected_offset=OFFSET,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start")} for e in g.events[click_start:] if e["phase"]=="search"])
                               raise RuntimeError("LIST_JSON_NOT_CONFIRMED")
                       else:
-                          # Page 1 is SSR on initial load. Confirm page 2 and then page 1 by their captured JSON offsets.
-                          page2=[x for x in f.get_by_role("button",name="2",exact=True).all() if x.is_visible()]
-                          if len(page2)!=1:raise RuntimeError("PAGE2_CONTROL_NOT_UNIQUE")
-                          page2_event_start=len(g.events)
-                          click_page_control(f,2)
-                          page2_events=wait_for_list_event(g,query,71,page2_event_start)
-                          if not page2_events:
-                              emit("PAGE2_JSON_NOT_CONFIRMED",task=key,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start")} for e in g.events[page2_event_start:] if e["phase"]=="search"])
-                              raise RuntimeError("PAGE2_JSON_NOT_CONFIRMED")
-                          page1=[x for x in f.get_by_role("button",name="1",exact=True).all() if x.is_visible()]
-                          if len(page1)!=1:raise RuntimeError("PAGE1_CONTROL_NOT_UNIQUE")
-                          page1_event_start=len(g.events)
-                          click_page_control(f,1)
-                          candidate_events=wait_for_list_event(g,query,OFFSET,page1_event_start)
-                          if not candidate_events:
-                              emit("PAGE1_JSON_NOT_CONFIRMED",task=key,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start")} for e in g.events[page1_event_start:] if e["phase"]=="search"])
-                              raise RuntimeError("PAGE1_JSON_NOT_CONFIRMED")
-                          emit("V10_PAGE1_ROUNDTRIP",page2_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"root":e["root"]} for e in page2_events],page1_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"root":e["root"]} for e in candidate_events])
+                          # Prefer the page-1 response already captured on initial load.
+                          # Only use a 2 -> 1 roundtrip when the initial document emitted no matching list JSON.
+                          candidate_events=wait_for_list_event(g,query,OFFSET,0,timeout=3)
+                          if candidate_events:
+                              emit("V10_PAGE1_INITIAL_CAPTURE",task=key,responses=len(candidate_events))
+                          else:
+                              page2_event_start=len(g.events)
+                              click_page_control(f,2)
+                              page2_events=wait_for_list_event(g,query,71,page2_event_start)
+                              if not page2_events:
+                                  emit("PAGE2_JSON_NOT_CONFIRMED",task=key,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start")} for e in g.events[page2_event_start:] if e["phase"]=="search"])
+                                  raise RuntimeError("PAGE2_JSON_NOT_CONFIRMED")
+                              page1_event_start=len(g.events)
+                              click_page_control(f,1)
+                              candidate_events=wait_for_list_event(g,query,OFFSET,page1_event_start)
+                              if not candidate_events:
+                                  emit("PAGE1_JSON_NOT_CONFIRMED",task=key,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start")} for e in g.events[page1_event_start:] if e["phase"]=="search"])
+                                  raise RuntimeError("PAGE1_JSON_NOT_CONFIRMED")
+                              emit("V10_PAGE1_ROUNDTRIP",page2_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"root":e["root"]} for e in page2_events],page1_events=[{"operation":e["operation"],"start":e["meta"].get("start"),"root":e["root"]} for e in candidate_events])
                       evs=[ev for ev in candidate_events if ev["phase"]=="search" and ev["root"] in ("placeList","restaurants","openingRestaurants") and ev["meta"].get("query")==query and ev["meta"].get("start")==OFFSET and arr(obj(obj(ev["value"]).get("businesses")).get("items"))]
                       if not evs:
                           emit("LIST_CAPTURE_DIAGNOSTIC",task=key,query=query,expected_offset=OFFSET,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start"),"display":e["meta"].get("display")} for e in g.events if e["phase"]=="search"])
