@@ -2,7 +2,7 @@ name: Web2API background CDP acceptance
 on:
   workflow_dispatch:
   push:
-    branches: [fix/web2-dom-live-20261201, fix/web2-room-manager-20261206, fix/web2-room-events-20261206, fix/web2-background-cdp-20261206, fix/web2-room-bootstrap-20261206, fix/web2-room-bootstrap-capture-20261206, fix/web2-room-dashboard-20261206]
+    branches: [fix/web2-dom-live-20261201, fix/web2-room-manager-20261206, fix/web2-room-events-20261206, fix/web2-background-cdp-20261206, fix/web2-room-bootstrap-20261206, fix/web2-room-bootstrap-capture-20261206, fix/web2-room-dashboard-20261206, fix/web2-room-pages-20261206]
     paths:
       - '.github/workflows/web2api-native-runtime.yml'
       - 'web2api/runtime/**'
@@ -46,6 +46,7 @@ jobs:
         run: |
           python -m pip install httpx==0.28.1
           PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_server.py -v
+          PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_pages_cors.py -v
           PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_worker.py -v
           PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_client.py -v
           PYTHONPATH=web2api python -m unittest discover -s web2api/tests -p test_room_manager.py -v
@@ -63,6 +64,7 @@ jobs:
           export HITEL_DATA_DIR="$RUNNER_TEMP/hitel-fresh-runtime"
           export HITEL_CHROME_PATH="$(command -v google-chrome)"
           export HITEL_API_HOST=127.0.0.1
+          export HITEL_PAGES_ORIGINS='https://lyonbegin.github.io,http://127.0.0.1:8766'
           export HITEL_TASK_ID=isolated-native-test
           export HITEL_STARTUP_DIAGNOSTICS=1
           export PYTHONPATH="$GITHUB_WORKSPACE/web2api"
@@ -70,6 +72,7 @@ jobs:
           supervisor_pid=$!
           trap 'kill -TERM "$supervisor_pid" 2>/dev/null || true; wait "$supervisor_pid" || true' EXIT
           python -u web2api/tests/native_runtime_probe.py | tee native-evidence/acceptance.jsonl
+          python -u web2api/tests/native_pages_probe.py | tee native-evidence/pages-acceptance.jsonl
       - name: Preserve redacted startup diagnostics
         if: always()
         run: |
