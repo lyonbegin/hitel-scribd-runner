@@ -277,18 +277,18 @@ b="""        except Exception:
 s=replace_exact(s,a,b,1)
 compile(s,str(p),"exec");p.write_text(s,encoding="utf-8")
 
-# Use the DOM collector for every ordinary text turn, independent of composer
+# Use the CDP network collector for every ordinary text turn, independent of composer
 # type or authentication state. Keep profile and transport setup unchanged.
 shutil.copyfile(Path(__file__).with_name('dom_reader.py'),root/'hitel_dom_reader.py')
 p=root/'cdp_driver.py';s=p.read_text(encoding='utf-8')
 method=s.index('    async def send_and_stream(')
 doc_start=s.index('        '+chr(34)*3,method)
 body_start=s.index('        # PR4 belt-and-suspenders:',doc_start)
-s=s[:doc_start]+'        '+chr(34)*3+'Send once and collect the completed, correlated DOM answer.'+chr(34)*3+'\n'+s[body_start:]
+s=s[:doc_start]+'        '+chr(34)*3+'Send once and collect the completed, correlated network answer.'+chr(34)*3+'\n'+s[body_start:]
 start=s.index('        # A1: count existing assistants BEFORE sending (fail-closed baseline).',method)
 end=s.index('    async def _fetch_text_for_turn(',start)
-s=s[:start]+'''        from .hitel_dom_reader import send_and_read
-        result = await send_and_read(self, text, timeout)
+s=s[:start]+'''        from .hitel_stream_capture import send_and_read_network
+        result = await send_and_read_network(self, text, timeout)
         yield StreamChunk(delta=result["text"])
         yield StreamChunk(delta="", finish_reason="stop")
 

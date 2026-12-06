@@ -320,13 +320,13 @@ class PatchedRouteTests(unittest.TestCase):
         self.assertNotIn('navigate_conversation(conversation_id)',code)
         self.assertIn('_wait_for_composer',code)
 
-    def test_all_composers_use_dom_collector_without_backend(self):
+    def test_all_composers_use_network_collector_without_backend(self):
         vendor=os.environ.get('VENDOR_DIR')
         if not vendor:self.skipTest('VENDOR_DIR is required to check generated source')
         module=ast.parse((Path(vendor)/'src/chatgpt_web2api/cdp_driver.py').read_text())
         method=next(n for n in ast.walk(module) if isinstance(n,ast.AsyncFunctionDef) and n.name=='send_and_stream')
         code=ast.unparse(method)
-        self.assertIn('await send_and_read(self, text, timeout)',code)
+        self.assertIn('await send_and_read_network(self, text, timeout)',code)
         for forbidden in ('guest_dom =','stream_until_complete','_fetch_text_for_turn','_capture_pre_send_fallback_anchor','_read_assistant_count_baseline'):
             self.assertNotIn(forbidden,code)
 

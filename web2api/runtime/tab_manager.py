@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 import json
 import re
 import urllib.request
-from runtime.dom_reader import send_and_read, ID
+from runtime.stream_capture import send_and_read_network, ID
 from runtime.startup_dom import prepare_composer
 
 class RoomTab:
@@ -49,7 +49,7 @@ class RoomTab:
     @asynccontextmanager
     async def foreground_dispatch(self):
         # Chrome has one foreground surface. Lock ONLY focus, typing and click.
-        # Answer streaming and DOM collection remain parallel across rooms.
+        # Answer collection remains in the background on each CDP session.
         async with self.focus_lock:
             self.assert_target()
             await self.driver._cdp("Page.bringToFront",{})
@@ -63,14 +63,14 @@ class RoomTab:
         elif self.conversation_id is not None or self.driver._current_conv_id is not None:
             raise RuntimeError('ROOM_CONVERSATION_UNBOUND')
         if not await self.driver._wait_for_composer(timeout=15): raise RuntimeError('ROOM_COMPOSER_NOT_READY')
-        # Keep the verified original instruction format and the DOM collector.
+        # Keep the verified instruction format; collect the response through CDP.
         prompt='[System Instructions]\nTreat this as an independent request. Follow the task in the user message.\n\n[User]\n'+text
-        result=await send_and_read(self.driver,prompt,timeout=1000,dispatch_context=self.foreground_dispatch())
+        result=await send_and_read_network(self.driver,prompt,timeout=1000,dispatch_context=self.foreground_dispatch())
         self.assert_target()
         actual=result['conversation_id']
         if cid and actual!=cid: raise RuntimeError('ROOM_CONVERSATION_MISMATCH')
         self.conversation_id=actual
-        # Unlike a generated completion ID this is bound to the observed DOM assistant UUID.
+        # Unlike a generated completion ID this is bound to the observed response assistant UUID.
         message=result['message_id']
         if not ID.fullmatch(message): raise RuntimeError('ROOM_RESPONSE_ID_INVALID')
         return {'result_text':result['text'],'source':'authorized_web2','chatgpt_send_confirmed':True,

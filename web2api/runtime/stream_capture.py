@@ -334,3 +334,182 @@ class NetworkTurn:
             if v is None:self.d._cdp_event_handlers.pop(k,None)
             else:self.d._cdp_event_handlers[k]=v
         self.pending.clear()
+
+
+class BackgroundTurn:
+    """Receive the browser's own completed response, solely through CDP.
+
+    One owned target, single outstanding turn, no DOM response reads, no
+    network replay. The focus lock is released on the observed POST.
+    """
+    PATHS = frozenset(('/unauth-mweb/conversation/updates',
+                       '/backend-api/f/conversation', '/backend-api/conversation'))
+    EVENTS = ('Network.requestWillBeSent', 'Network.responseReceived',
+              'Network.loadingFinished', 'Network.loadingFailed')
+
+    def __init__(self, driver, expected_cid=None):
+        self.driver = driver
+        self.expected_cid = expected_cid
+        self.old = {}
+        self.handlers = {}
+        self.armed = False
+        self.request_id = None
+        self.mime = None
+        self.status = None
+        self.error = None
+        self.ws = None
+        self.admitted = asyncio.Event()
+        self.finished = asyncio.Event()
+
+    async def __aenter__(self):
+        self.ws = self.driver._ws
+        for event in self.EVENTS:
+            old = self.driver._cdp_event_handlers.get(event)
+            self.old[event] = old
+            def handler(msg, key=event, previous=old):
+                try:
+                    self.on(key, msg.get('params') or {})
+                except Exception:
+                    self.fail('CDP_EVENT_INVALID')
+                if previous:
+                    previous(msg)
+            self.handlers[event] = handler
+            self.driver._cdp_event_handlers[event] = handler
+        try:
+            await self.driver._cdp('Network.enable', {
+                'maxTotalBufferSize': 64_000_000,
+                'maxResourceBufferSize': LIMIT * 8,
+            }, timeout=10)
+            if self.driver._ws is not self.ws:
+                raise StreamError('CDP_CONNECTION_CHANGED')
+            return self
+        except BaseException:
+            self.close()
+            raise
+
+    async def __aexit__(self, *_):
+        self.close()
+
+    def close(self):
+        for key, handler in self.handlers.items():
+            if self.driver._cdp_event_handlers.get(key) is handler:
+                previous = self.old[key]
+                if previous is None:
+                    self.driver._cdp_event_handlers.pop(key, None)
+                else:
+                    self.driver._cdp_event_handlers[key] = previous
+
+    def fail(self, code):
+        self.error = self.error or code
+        self.admitted.set()
+        self.finished.set()
+
+    def on(self, event, p):
+        if not self.armed:
+            return
+        rid = p.get('requestId')
+        if event == 'Network.requestWillBeSent':
+            req = p.get('request') or {}
+            url = urlsplit(req.get('url', ''))
+            if (req.get('method') != 'POST' or url.scheme != 'https'
+                    or url.hostname != 'chatgpt.com' or url.path not in self.PATHS):
+                return
+            if not isinstance(rid, str) or not rid:
+                return self.fail('CDP_REQUEST_ID_INVALID')
+            if self.request_id is not None:
+                return self.fail('CDP_MULTIPLE_TURN_REQUESTS')
+            self.request_id = rid
+            self.admitted.set()
+            LOG.info('CDP_TURN admitted target=%s request=%s path=%s',
+                     getattr(self.driver, '_target_id', None), rid, url.path)
+            return
+        if rid != self.request_id or self.request_id is None:
+            return
+        if event == 'Network.responseReceived':
+            response = p.get('response') or {}
+            self.status = response.get('status')
+            self.mime = str(response.get('mimeType', '')).lower()
+            if self.status != 200 or not ('ndjson' in self.mime or 'event-stream' in self.mime):
+                self.fail('CDP_RESPONSE_HTTP_OR_MIME')
+        elif event == 'Network.loadingFailed':
+            self.fail('CDP_RESPONSE_NETWORK_FAILED')
+        elif event == 'Network.loadingFinished':
+            self.finished.set()
+
+    def check(self):
+        if self.driver._ws is not self.ws:
+            raise StreamError('CDP_CONNECTION_CHANGED')
+        if self.error:
+            raise StreamError(self.error)
+
+    async def wait_event(self, event, deadline, timeout_code):
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise StreamError(timeout_code)
+        try:
+            await asyncio.wait_for(event.wait(), remaining)
+        except TimeoutError:
+            raise StreamError(timeout_code) from None
+        self.check()
+
+    async def result(self, deadline):
+        await self.wait_event(self.finished, deadline, 'CDP_RESPONSE_TIMEOUT')
+        if self.status != 200 or not self.mime:
+            raise StreamError('CDP_RESPONSE_UNCONFIRMED')
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise StreamError('CDP_RESPONSE_TIMEOUT')
+        body = await self.driver._cdp('Network.getResponseBody',
+                    {'requestId': self.request_id}, timeout=min(10, remaining))
+        self.check()
+        raw = body.get('body')
+        if not isinstance(raw, str):
+            raise StreamError('CDP_RESPONSE_BODY_MISSING')
+        data = base64.b64decode(raw, validate=True) if body.get('base64Encoded') else raw.encode()
+        if len(data) > LIMIT * 8:
+            raise StreamError('CDP_RESPONSE_BYTE_LIMIT')
+        result = decode_completed_response(data, self.mime)
+        if self.expected_cid and result['conversation_id'] != self.expected_cid:
+            raise StreamError('CDP_ROOM_CONVERSATION_MISMATCH')
+        LOG.info('CDP_TURN complete target=%s request=%s mime=%s bytes=%d answer_bytes=%d',
+                 getattr(self.driver, '_target_id', None), self.request_id, self.mime,
+                 len(data), len(result['text'].encode()))
+        return result
+
+
+def decode_completed_response(data, mime):
+    """Parse only explicitly completed, visible assistant text."""
+    if 'ndjson' in mime:
+        reader = NDJSONFinal()
+        reader.feed(data)
+        reader.finish()
+        LOG.info('CDP_NDJSON records=%d modes=%s assistant_started=%d terminal=%s end=%s',
+                 reader.events, sorted(reader.modes), len(reader.started),
+                 reader.terminal, reader.done)
+    elif 'event-stream' in mime:
+        reader = FinalText()
+        decoder = SSE(reader)
+        decoder.feed(data)
+    else:
+        raise StreamError('CDP_RESPONSE_HTTP_OR_MIME')
+    result = reader.result()
+    if not result:
+        raise StreamError('CDP_RESPONSE_NO_VERIFIED_FINAL')
+    return result
+
+
+async def send_and_read_network(driver, text, timeout, dispatch_context=None):
+    from contextlib import nullcontext
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    async with BackgroundTurn(driver, getattr(driver, '_current_conv_id', None)) as turn:
+        async with (dispatch_context or nullcontext()):
+            await driver.type_message(text)
+            turn.armed = True
+            await driver.click_send()
+            # Do not give focus away before the browser dispatches the request.
+            await turn.wait_event(turn.admitted, min(deadline, loop.time() + 12),
+                                  'CDP_SEND_NOT_OBSERVED')
+        result = await turn.result(deadline)
+        driver._current_conv_id = result['conversation_id']
+        return result
