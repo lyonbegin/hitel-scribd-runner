@@ -161,28 +161,6 @@ class NDJSONFinal:
         if self.events>50000 or not isinstance(obj,dict):
             raise StreamError('NDJSON_INVALID_RECORD')
         t=obj.get('type'); detail=obj.get('detail')
-        # Only structural diagnostics; never log raw response text or credentials.
-        def shape(value, depth=0):
-            if depth >= 3: return type(value).__name__
-            if isinstance(value,dict): return {k:shape(v,depth+1) for k,v in list(value.items())[:25]}
-            if isinstance(value,list): return [shape(v,depth+1) for v in value[:3]]
-            if isinstance(value,str): return 'str:'+str(len(value))
-            return type(value).__name__
-        if t not in ('content','control','end'):
-            LOG.info('CDP_RECORD other type=%s shape=%s',t,shape(obj))
-        elif t=='content':
-            LOG.info('CDP_RECORD content_structure=%s',shape(obj))
-        if t in ('content','control','end'):
-            fields = {k: type(v).__name__ for k,v in obj.items()}
-            if t=='content':
-                LOG.info('CDP_RECORD type=content fields=%s revision=%s base=%s mode=%s status=%s markdown_len=%s',
-                         fields, obj.get('revision'), obj.get('baseRevision'), obj.get('mode'),
-                         obj.get('status'), len(obj['markdown']) if isinstance(obj.get('markdown'),str) else None)
-            elif t=='control' and isinstance(detail,dict):
-                LOG.info('CDP_RECORD type=control fields=%s detail_fields=%s kind=%s',
-                         fields, {k:type(v).__name__ for k,v in detail.items()}, detail.get('kind'))
-            else:
-                LOG.info('CDP_RECORD type=end fields=%s',fields)
         if not isinstance(detail,dict): detail={}
         cid=detail.get('conversationId')
         if cid is not None:
@@ -207,6 +185,18 @@ class NDJSONFinal:
             if len(text.encode())>LIMIT: raise StreamError('NDJSON_TEXT_LIMIT')
             previous=self.messages.get(mid)
             if previous and rev<=previous['revision']: return
+            # Some public text responses use a presentation fallback rather than
+            # the legacy markdown field. Read only the explicit text fallback;
+            # do not interpret executable presentation data or other records.
+            presentation=obj.get('dil')
+            fallback=previous.get('fallback') if previous and mode=='append' else None
+            if isinstance(presentation,dict):
+                candidate=presentation.get('fallbackMarkdown')
+                if isinstance(candidate,str):
+                    if len(candidate.encode())>LIMIT: raise StreamError('NDJSON_TEXT_LIMIT')
+                    fallback=candidate
+                else:
+                    fallback=None
             # Do not assume that a patch is a full snapshot. Support only
             # explicitly named snapshot/replace modes or append with a matching base.
             if mode in ('replace','snapshot','full'):
@@ -216,16 +206,23 @@ class NDJSONFinal:
             else:
                 full=None
             if full is not None and len(full.encode())>LIMIT: raise StreamError('NDJSON_TEXT_LIMIT')
-            self.messages[mid]={'revision':rev,'text':full,'status':status}
+            if full is None: fallback=None
+            self.messages[mid]={'revision':rev,'text':full,'fallback':fallback,'status':status}
     def result(self):
         if self.failed: raise StreamError('NDJSON_REMOTE_ERROR')
         if not (self.done and self.terminal and self.cid): return None
-        candidates=[(mid,m) for mid,m in self.messages.items() if m['status']=='complete' and m['text'] and m['text'].strip() and (mid in self.started or (self.started_without_id and len(self.messages)==1))]
+        candidates=[]
+        for mid,m in self.messages.items():
+            if m['status']!='complete' or m['text'] is None or not (mid in self.started or (self.started_without_id and len(self.messages)==1)):
+                continue
+            text=m['text'] if m['text'].strip() else m.get('fallback')
+            if isinstance(text,str) and text.strip():
+                candidates.append((mid,text))
         if not candidates and any(m['status']=='complete' and m['text']=='' for m in self.messages.values()):
             raise StreamError('NDJSON_EMPTY_PUBLIC_TEXT')
         if len(candidates)!=1: raise StreamError('NDJSON_FINAL_AMBIGUOUS_OR_MISSING')
-        mid,m=candidates[0]
-        return {'conversation_id':self.cid,'message_id':mid,'text':m['text']}
+        mid,text=candidates[0]
+        return {'conversation_id':self.cid,'message_id':mid,'text':text}
 
 class NetworkTurn:
     """Observer on the existing CDP event dispatch; no private HTTP replay.

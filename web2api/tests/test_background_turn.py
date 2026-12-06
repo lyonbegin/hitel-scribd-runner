@@ -60,6 +60,17 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d.calls,['Network.enable','Network.getResponseBody'])
         self.assertEqual(d.sends,1);self.assertEqual(d._current_conv_id,CID)
         self.assertEqual(d._cdp_event_handlers,{})
+    async def test_public_text_fallback_survives_empty_completion_append(self):
+        rows=[json.loads(line) for line in payload().splitlines()]
+        rows[1].update(markdown='',status='streaming',mode='replace',dil={'fallbackMarkdown':'정답 42','code':'not executable'})
+        rows.insert(2,{'type':'content','messageId':MID,'revision':2,'baseRevision':1,'mode':'append','markdown':'','status':'complete'})
+        d=Driver(body='\n'.join(map(json.dumps,rows)))
+        self.assertEqual((await send_and_read_network(d,'x',2))['text'],'정답 42')
+    async def test_unknown_presentation_without_plain_text_fails(self):
+        rows=[json.loads(line) for line in payload(text='').splitlines()]
+        rows[1]['dil']={'code':'do not return this'}
+        with self.assertRaisesRegex(StreamError,'NDJSON_EMPTY_PUBLIC_TEXT'):
+            await send_and_read_network(Driver(body='\n'.join(map(json.dumps,rows))),'x',2)
     async def test_room_mismatch(self):
         with self.assertRaisesRegex(StreamError,'CDP_ROOM_CONVERSATION_MISMATCH'):
             await send_and_read_network(Driver(cid='wrong-conversation'), 'x',2)
