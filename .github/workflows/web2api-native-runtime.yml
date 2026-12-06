@@ -9,6 +9,7 @@ on:
       - 'web2api/server/**'
       - 'web2api/client/**'
       - 'web2api/tests/**'
+      - 'universal/web/web2api/**'
 permissions:
   contents: read
 concurrency:
@@ -57,6 +58,7 @@ jobs:
       - name: Verify room management screen in real Chromium
         run: |
           PYTHONPATH=web2api CHROME_PATH="$(command -v google-chrome)" python -m unittest discover -s web2api/tests -p test_room_dashboard.py -v
+          PYTHONPATH=web2api CHROME_PATH="$(command -v google-chrome)" python -m unittest discover -s web2api/tests -p test_pages_browser.py -v
       - name: Launch actual supervisor and exercise public task API
         shell: bash
         run: |
