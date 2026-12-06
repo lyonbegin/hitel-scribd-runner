@@ -170,3 +170,30 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.c.get(PREFIX+'/jobs/'+pending['job_id']).json()['status'],'queued')
         self.assertEqual(self.c.get(PREFIX+'/jobs/'+other_job['job_id']).json()['status'],'running')
         self.assertEqual(self.c.get(PREFIX+'/jobs/'+j['job_id']).json()['status'],'completed')
+
+    def test_explicit_room_control_does_not_implicitly_reopen_or_create(self):
+        self.reg();root=PREFIX+'/isolated/tasks/'+self.task
+        a=self.c.post(root+'/rooms',json={'room_name':'A','create_only':True}).json()
+        b=self.c.post(root+'/rooms',json={'room_name':'B','create_only':True}).json()
+        aid,bid=a['room_id'],b['room_id']
+        self.assertNotEqual(aid,bid)
+        self.assertEqual(self.c.post(root+'/rooms',json={'room_name':'A','create_only':True}).status_code,409)
+        # Explicitly selected request must not create a new room or cross a room boundary.
+        body={'room_name':'A','room_id':bid,'request_id':'selected-001','text':'only A'}
+        self.assertEqual(self.submit(body).status_code,409)
+        self.assertEqual(self.submit(body|{'room_id':'nonexistent'}).status_code,404)
+        self.c.post(root+'/rooms/'+aid+'/close',json={}).raise_for_status()
+        self.assertEqual(self.submit(body|{'room_id':aid}).status_code,409)
+        self.c.post('/worker/manager/room',json={'task_id':self.task,'room_id':aid,'runtime_state':'closed'}).raise_for_status()
+        self.assertEqual(self.submit(body|{'room_id':aid}).status_code,409)
+        self.assertEqual(self.c.post(root+'/rooms',json={'room_name':'A','create_only':True}).status_code,409)
+        reopened=self.c.post(root+'/rooms/'+aid+'/reopen',json={}).json()
+        self.assertEqual(reopened['room_id'],aid)
+        self.assertEqual(reopened['lifecycle'],'open')
+        self.assertEqual(self.submit(body|{'room_id':aid}).json()['room_id'],aid)
+        self.assertEqual(len(self.c.get(root+'/rooms').json()['rooms']),2)
+    def test_management_page_served(self):
+        response=self.c.get('/admin/rooms')
+        self.assertEqual(response.status_code,200)
+        self.assertIn('대화방 관리',response.text)
+        self.assertIn('no-store',response.headers['cache-control'])
