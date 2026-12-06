@@ -23,7 +23,9 @@ class Slot:
 class RoomManager:
     def __init__(self,root,call_fn=call,tab_factory=RoomTab,browser_ready=None):
         self.root=Path(root);self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
-        self.call=call_fn;self.tab_factory=tab_factory
+        self.call=call_fn
+        self.focus_lock=asyncio.Lock()
+        self.tab_factory=(lambda rid:RoomTab(rid,focus_lock=self.focus_lock)) if tab_factory is RoomTab else tab_factory
         self.browser_ready=browser_ready or (lambda:ready(call_fn))
         self.slots={}
         self.revision=''
@@ -111,6 +113,7 @@ class RoomManager:
             proof=await slot.tab.send(job['text'],cid)
             if cid and proof.get('upstream_conversation_id')!=cid:raise RuntimeError('ROOM_CONVERSATION_MISMATCH')
         except Exception as exc:
+            LOG.warning('ROOM_SEND_FAILED room=%s job=%s type=%s',slot.room_id,job['job_id'],type(exc).__name__)
             code=str(exc) if re.fullmatch(r'[A-Z0-9_]{3,80}',str(exc)) else 'UPSTREAM_SEND_UNCERTAIN'
             rec['error']=code
             await asyncio.to_thread(save,path,rec)

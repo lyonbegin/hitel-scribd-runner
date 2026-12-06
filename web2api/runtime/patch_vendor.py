@@ -117,6 +117,11 @@ for filename, expected in (("chatgpt_dom.py", 8), ("cdp_driver.py", 8)):
 # unchanged. Forward stderr when explicitly requested by the fresh-profile test.
 p = root / "chrome.py"
 s = p.read_text(encoding="utf-8")
+a = '            "--disable-background-networking",'
+b = a + '\n            "--disable-background-timer-throttling",\n            "--disable-renderer-backgrounding",\n            "--disable-backgrounding-occluded-windows",'
+if s.count(a) != 1:
+    raise SystemExit("Pinned Chrome background flags changed")
+s = s.replace(a,b)
 a = "            stdout=subprocess.DEVNULL,\n            stderr=subprocess.DEVNULL,"
 b = "            stdout=subprocess.DEVNULL,\n            stderr=None if __import__('os').environ.get('HITEL_STARTUP_DIAGNOSTICS') == '1' else subprocess.DEVNULL,"
 if s.count(a) != 1:

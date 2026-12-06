@@ -1,5 +1,6 @@
 """One owned CDP target per named room; never adopt another target."""
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import re
 import urllib.request
@@ -7,17 +8,19 @@ from runtime.dom_reader import send_and_read, ID
 from runtime.startup_dom import prepare_composer
 
 class RoomTab:
-    def __init__(self,room_id,cdp_port=9222,driver_factory=None):
+    def __init__(self,room_id,cdp_port=9222,driver_factory=None,focus_lock=None):
         if driver_factory is None:
             from chatgpt_web2api.cdp_driver import CDPDriver
             driver_factory=CDPDriver
+        self.focus_lock=focus_lock or asyncio.Lock()
         self.port=cdp_port
         self.driver=driver_factory(cdp_port=cdp_port,tab_mode='owned',instance_id='hitel-'+room_id,parallel_tabs=True)
         self.target_id=None
         self.conversation_id=None
 
     async def open(self,cid=None):
-        await self.driver.connect()
+        async with self.focus_lock:
+            await self.driver.connect()
         self.target_id=self.driver._target_id
         self.assert_target()
         if cid:
@@ -43,6 +46,16 @@ class RoomTab:
         self.driver._current_conv_id=cid
         self.conversation_id=cid
 
+    @asynccontextmanager
+    async def foreground_dispatch(self):
+        # Chrome has one foreground surface. Lock ONLY focus, typing and click.
+        # Answer streaming and DOM collection remain parallel across rooms.
+        async with self.focus_lock:
+            self.assert_target()
+            await self.driver._cdp("Page.bringToFront",{})
+            self.assert_target()
+            yield
+
     async def send(self,text,cid):
         self.assert_target()
         if cid:
@@ -52,7 +65,7 @@ class RoomTab:
         if not await self.driver._wait_for_composer(timeout=15): raise RuntimeError('ROOM_COMPOSER_NOT_READY')
         # Keep the verified original instruction format and the DOM collector.
         prompt='[System Instructions]\nTreat this as an independent request. Follow the task in the user message.\n\n[User]\n'+text
-        result=await send_and_read(self.driver,prompt,timeout=1000)
+        result=await send_and_read(self.driver,prompt,timeout=1000,dispatch_context=self.foreground_dispatch())
         self.assert_target()
         actual=result['conversation_id']
         if cid and actual!=cid: raise RuntimeError('ROOM_CONVERSATION_MISMATCH')
@@ -87,9 +100,14 @@ class RoomTab:
         # Capture the owned ID before close() clears it. Never close arbitrary tabs.
         target=self.target_id or (self.driver._target_id if self.driver._owns_target else None)
         if target and self.driver._target_id not in (None,target): raise RuntimeError('ROOM_TARGET_DRIFT')
-        await self.driver.close()
-        if target:
-            if target in await self.live_targets():
-                await self.driver._browser_cdp('Target.closeTarget',{'targetId':target})
-                if target in await self.live_targets(): raise RuntimeError('ROOM_TAB_CLOSE_FAILED')
+        async with self.focus_lock:
+            await self.driver.close()
+            if target:
+                # CDP close returns before the browser removes the target from /json/list.
+                for attempt in range(20):
+                    if target not in await self.live_targets():break
+                    if attempt==5:
+                        await self.driver._browser_cdp('Target.closeTarget',{'targetId':target})
+                    await asyncio.sleep(.15)
+                else:raise RuntimeError('ROOM_TAB_CLOSE_FAILED')
         self.target_id=None

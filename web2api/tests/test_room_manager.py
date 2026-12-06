@@ -193,3 +193,17 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bclaim['job']['job_id'],b['job_id'])
         await self.api('/worker/recover',{'task_id':TASK,'room_id':a['room_id']})
         self.assertEqual((await self.api(PREFIX+'/jobs/'+b['job_id']))['status'],'running')
+    async def test_four_rooms_hundred_jobs_fifo(self):
+        await self.start()
+        jobs=[]
+        for i in range(25):
+            jobs.extend(await asyncio.gather(*(self.submit('room-'+str(r),f'{r}:{i}') for r in range(4))))
+        async def done():
+            return (await self.api(ROOT+'/status'))['counts'].get('completed',0)==100
+        await self.until(done,timeout=25)
+        results=[await self.api(PREFIX+'/jobs/'+j['job_id']) for j in jobs]
+        for r in range(4):
+            self.assertEqual([p for p in self.tabs.sent if p.startswith(f'{r}:')],[f'{r}:{i}' for i in range(25)])
+            self.assertEqual(len({v['upstream_conversation_id'] for j,v in zip(jobs,results) if j['room_id']==jobs[r]['room_id']}),1)
+        self.assertEqual(len(set(self.tabs.sent)),100)
+        self.assertEqual(self.tabs.peak,4)

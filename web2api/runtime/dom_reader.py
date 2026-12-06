@@ -168,7 +168,7 @@ def diagnostic(state):
                         {"id_present":bool(m.get("id")),"chars":len(m.get("text",""))}
                         for m in state.get("messages",[])[-8:]]}
 
-async def send_and_read(driver, text, timeout):
+async def send_and_read(driver, text, timeout, dispatch_context=None):
     loop=asyncio.get_running_loop()
     start=loop.time()
     deadline=start+timeout
@@ -177,23 +177,25 @@ async def send_and_read(driver, text, timeout):
         if remaining<=0:
             raise TimeoutError("DOM_DEADLINE_EXCEEDED")
         return json.loads(await asyncio.wait_for(driver._js_strict(SNAPSHOT),timeout=min(remaining,10)))
-    before=await snapshot()
-    if not before.get("supported"):
-        LOG.error("DOM_TURN unsupported_before_send %s",json.dumps(diagnostic(before)))
-        raise RuntimeError("DOM_UNSUPPORTED_BEFORE_SEND")
-    previous_ids={m["id"] for m in before.get("messages",[]) if m.get("id")}
-    if any(not m.get("id") for m in before.get("messages",[])):
-        raise RuntimeError("DOM_BASELINE_MISSING_IDS")
-    if len(previous_ids)!=len(before.get("messages",[])):
-        raise RuntimeError("DOM_BASELINE_DUPLICATE_IDS")
-    expected_cid=before.get("conversation_id")
-    bound_cid=getattr(driver,"_current_conv_id",None)
-    if bound_cid and expected_cid!=bound_cid:
-        raise RuntimeError("DOM_ROOM_CONVERSATION_MISMATCH_BEFORE_SEND")
-    LOG.info("DOM_TURN route=dom-only layout=%s baseline_messages=%d",before.get("layout"),len(previous_ids))
-    await driver.type_message(text)
-    await driver.click_send()
-    LOG.info("DOM_TURN dispatched baseline_messages=%d",len(previous_ids))
+    from contextlib import nullcontext
+    async with (dispatch_context or nullcontext()):
+        before=await snapshot()
+        if not before.get("supported"):
+            LOG.error("DOM_TURN unsupported_before_send %s",json.dumps(diagnostic(before)))
+            raise RuntimeError("DOM_UNSUPPORTED_BEFORE_SEND")
+        previous_ids={m["id"] for m in before.get("messages",[]) if m.get("id")}
+        if any(not m.get("id") for m in before.get("messages",[])):
+            raise RuntimeError("DOM_BASELINE_MISSING_IDS")
+        if len(previous_ids)!=len(before.get("messages",[])):
+            raise RuntimeError("DOM_BASELINE_DUPLICATE_IDS")
+        expected_cid=before.get("conversation_id")
+        bound_cid=getattr(driver,"_current_conv_id",None)
+        if bound_cid and expected_cid!=bound_cid:
+            raise RuntimeError("DOM_ROOM_CONVERSATION_MISMATCH_BEFORE_SEND")
+        LOG.info("DOM_TURN route=dom-only layout=%s baseline_messages=%d",before.get("layout"),len(previous_ids))
+        await driver.type_message(text)
+        await driver.click_send()
+        LOG.info("DOM_TURN dispatched baseline_messages=%d",len(previous_ids))
     next_log=start
     candidate=None
     stable_since=None
