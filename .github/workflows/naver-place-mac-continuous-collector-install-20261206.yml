@@ -491,27 +491,6 @@ jobs:
                           v7.apply(c,expected,visible,http,detail_result)
                           emit("V10_DETAIL_ROOTS_SAVED",place_id=expected,roots=sorted(set(detail_saved)))
                           emit("V10_DETAIL_CLASSIFIED",place_id=expected,result=detail_result)
-                          visible=title in entry.locator("body").inner_text(timeout=2000)
-                          http=next((r["status"] for r in reversed(g.documents) if r["id"]==actual and r["path"].endswith("/home")),None)
-                          detail_result=v7.classify(expected,actual,visible,http,g.shapes)
-                          if detail_result["access"]!="VERIFIED":raise RuntimeError(detail_result["access"])
-                          detail_saved=[]
-                          for ev in g.events:
-                              if ev["phase"]!="detail" or ev["frame"]!="entryIframe" or ev["frame_id"]!=expected:continue
-                              if ev["root"]=="placeDetail":
-                                  json_id=w.pid(obj(ev["value"]).get("id") or obj(ev["value"]).get("placeId"))
-                                  if json_id!=expected:
-                                      emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=json_id,root=ev["root"])
-                                      continue
-                              if ev["root"]=="visitorReviewStats" and w.pid(obj(ev["value"]).get("id"))!=expected:
-                                  emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=w.pid(obj(ev["value"]).get("id")),root=ev["root"])
-                                  continue
-                              seq+=1
-                              saved=commit(c,sid,ev,seq,expected)
-                              if saved:detail_saved.append(ev["root"])
-                          v7.apply(c,expected,visible,http,detail_result)
-                          emit("V10_DETAIL_ROOTS_SAVED",place_id=expected,roots=sorted(set(detail_saved)))
-                          emit("V10_DETAIL_CLASSIFIED",place_id=expected,result=detail_result)
                   except AccessStop as e:
                       failure=str(e)
                       if not list_saved:
