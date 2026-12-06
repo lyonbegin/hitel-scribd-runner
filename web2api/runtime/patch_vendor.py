@@ -314,3 +314,26 @@ p=root/'cdp_driver.py';s=p.read_text(encoding='utf-8')
 s=replace_exact(s,'if "chatgpt.com" not in (parsed.netloc or "").lower():','if parsed.scheme != "https" or parsed.hostname != "chatgpt.com":',1)
 s=replace_exact(s,'parts[i] == "c" and parts[i + 1] == conversation_id','parts[i] in ("c", "uc") and parts[i + 1] == conversation_id',1)
 compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
+
+# Some background-to-foreground transitions retain a focused document but CDP
+# keyboard insertion still fails to populate its editor. Retry only before any
+# send click, with a target-local browser editing command and exact verification.
+p=root/'chatgpt_dom.py';s=p.read_text(encoding='utf-8')
+a='''            if not await d._verify_composer_text(verify_selector, text):
+                if d._breakers:'''
+b='''            if not await d._verify_composer_text(verify_selector, text):
+                editor_js = '''+json.dumps(_editor_expr)+'''
+                command = (
+                    "(()=>{const el="+editor_js+";if(!el)return false;"
+                    "el.focus();if(document.activeElement!==el)return false;"
+                    "if(el.tagName==='TEXTAREA'){el.select();}else{"
+                    "const sel=window.getSelection();sel.removeAllRanges();"
+                    "const r=document.createRange();r.selectNodeContents(el);sel.addRange(r);}"
+                    "return document.execCommand('insertText',false,"+__import__('json').dumps(text)+");})()"
+                )
+                await d._js_strict(command)
+                await asyncio.sleep(.25)
+            if not await d._verify_composer_text(verify_selector, text):
+                if d._breakers:'''
+s=replace_exact(s,a,b,1)
+compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
