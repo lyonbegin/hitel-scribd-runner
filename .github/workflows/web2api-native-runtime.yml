@@ -2,7 +2,7 @@ name: Web2API background CDP acceptance
 on:
   workflow_dispatch:
   push:
-    branches: [fix/web2-dom-live-20261201, fix/web2-room-manager-20261206, fix/web2-room-events-20261206, fix/web2-background-cdp-20261206]
+    branches: [fix/web2-dom-live-20261201, fix/web2-room-manager-20261206, fix/web2-room-events-20261206, fix/web2-background-cdp-20261206, fix/web2-room-bootstrap-20261206]
     paths:
       - '.github/workflows/web2api-native-runtime.yml'
       - 'web2api/runtime/**'
