@@ -114,10 +114,38 @@ async def trace_turns(task):
     else:raise RuntimeError("TRACE_ROOM_NOT_READY")
     target=next(t for t in call("http://127.0.0.1:9222","/json/list") if t["id"]==room["target_id"])
     emit("TRACE_TARGET",target_id=target["id"],room_id=rid)
+    def summarize_send_request(req,prompt):
+        headers=req.get("headers") or {}
+        safe={k.lower():v for k,v in headers.items() if k.lower() in ("content-type","accept")}
+        raw=req.get("postData")
+        schema=[]; prompt_paths=[]
+        def walk(value,path="$",depth=0):
+            if depth>8 or len(schema)>150:return
+            if isinstance(value,dict):
+                schema.append({"path":path,"type":"object"})
+                for k,v in value.items():
+                    if re.search(r"(?i)token|cookie|authorization|secret|signature|credential|password|proof",k):
+                        continue
+                    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,79}",k):continue
+                    walk(v,path+"."+k,depth+1)
+            elif isinstance(value,list):
+                schema.append({"path":path,"type":"array","count":len(value)})
+                for i,v in enumerate(value[:4]):walk(v,path+"["+str(i)+"]",depth+1)
+            else:
+                schema.append({"path":path,"type":type(value).__name__})
+                if isinstance(value,str) and prompt in value:prompt_paths.append(path)
+        try:
+            body=json.loads(raw) if isinstance(raw,str) else None
+            if isinstance(body,dict):walk(body)
+        except (ValueError,TypeError):pass
+        return {"header_names":sorted(k.lower() for k in headers),
+                "public_header_values":safe,"post_data_present":isinstance(raw,str),
+                "post_data_bytes":len(raw.encode()) if isinstance(raw,str) else None,
+                "json_schema":schema,"test_prompt_paths":prompt_paths}
     allowed={"XHR","Fetch","EventSource"}
     for label,prompt,expected in (("fresh","What is 17 + 25? Reply with only the number.","42"),("followup","What is 9 + 14? Reply with only the number.","23")):
         async with websockets.connect(target["webSocketDebuggerUrl"],max_size=8_000_000) as ws:
-            await ws.send(json.dumps({"id":1,"method":"Network.enable"}))
+            await ws.send(json.dumps({"id":1,"method":"Network.enable","params":{"maxPostDataSize":262144}}))
             requests={};seq=0;counts={};start=time.monotonic();ready=asyncio.Event()
             def record(m,p,extra):
                 nonlocal seq
@@ -136,6 +164,8 @@ async def trace_turns(task):
                     if m=="Network.requestWillBeSent" and p.get("type") in allowed:
                         req=p.get("request",{});info=endpoint(req.get("url",""))
                         requests[key]=info
+                        if info.get("host")=="chatgpt.com" and info.get("path") in ("/unauth-mweb/conversation/updates","/backend-api/f/conversation","/backend-api/conversation") and req.get("method")=="POST":
+                            emit("CDP_SEND_REQUEST_SHAPE",turn=label,request_id=key,**info,**summarize_send_request(req,prompt))
                         record(m,p,{"resource_type":p.get("type"),"method":req.get("method"),**info,
                                      "request_field_names":sorted(req.keys()),"initiator_type":p.get("initiator",{}).get("type")})
                     elif m=="Network.responseReceived" and p.get("type") in allowed:
