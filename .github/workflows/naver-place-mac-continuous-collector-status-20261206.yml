@@ -73,10 +73,18 @@ jobs:
               integrity=db.execute("PRAGMA quick_check").fetchone()[0]
               fk=len(db.execute("PRAGMA foreign_key_check").fetchall())
               nextrows=[dict(r) for r in db.execute("SELECT task_id,state,attempt_count,scope_json FROM collection_task WHERE kind='category_list_page_v6' AND state IN ('PENDING','PARTIAL','RUNNING') ORDER BY CASE state WHEN 'RUNNING' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,task_id LIMIT 5")]
+              category_queue=[dict(r) for r in db.execute("""SELECT json_extract(scope_json,'$.category') category,state,count(*) n FROM collection_task WHERE kind='category_list_page_v6' GROUP BY category,state ORDER BY category,state""")]
+              failed_list=[dict(r) for r in db.execute("""SELECT task_id,state,attempt_count,last_error,scope_json FROM collection_task WHERE kind='category_list_page_v6' AND state='FAILED' ORDER BY task_id LIMIT 30""")]
+              category_pages=[dict(r) for r in db.execute("""SELECT query_text,count(*) pages,sum(actual_rows) rows,min(start_offset) min_offset,max(start_offset) max_offset FROM search_page GROUP BY query_text ORDER BY query_text""")]
+              missing_category_pages=[r[0] for r in db.execute("""SELECT keyword FROM category_route r WHERE NOT EXISTS(SELECT 1 FROM search_page p WHERE p.query_text=?||' '||r.keyword) ORDER BY keyword""",("서울 강서구 등촌동",))]
+              detail_components=[dict(r) for r in db.execute("""SELECT root,state,count(*) n FROM v7_detail_component_state GROUP BY root,state ORDER BY root,state""")]
+              detail_access=[dict(r) for r in db.execute("""SELECT access_state,count(*) n FROM v7_detail_access GROUP BY access_state ORDER BY access_state""")]
+              detail_errors=[dict(r) for r in db.execute("""SELECT last_error,count(*) n FROM place_detail_task GROUP BY last_error ORDER BY n DESC LIMIT 15""")]
+              category_audit=[dict(r) for r in db.execute("""SELECT category,count(*) audits FROM category_detail_audit GROUP BY category ORDER BY category""")]
           def age(k):
               try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(c[k])).total_seconds(),2)
               except Exception:return None
-          print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
+          print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"category_queue":category_queue,"failed_list":failed_list,"category_pages":category_pages,"missing_category_pages":missing_category_pages,"detail_components":detail_components,"detail_access":detail_access,"detail_errors":detail_errors,"category_audit":category_audit,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
           STATUS
           echo "COLLECTOR_PROCESS"
           pgrep -fl '[c]ollector-v1.py --continuous' || true
