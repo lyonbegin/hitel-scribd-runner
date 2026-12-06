@@ -8,7 +8,7 @@ import codecs
 import json
 import logging
 import re
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qsl
 
 LOG = logging.getLogger('hitel.stream')
 LIMIT = 4_000_000
@@ -360,6 +360,58 @@ class NetworkTurn:
         self.pending.clear()
 
 
+def bootstrap_request_context(path, raw, mime):
+    """Project a DOM-created request onto non-secret, typed conversation metadata.
+
+    No raw body, headers, arbitrary client context, prompt text or credentials
+    are returned. An absent field stays absent, never guessed.
+    """
+    result={'path':path,'mime':mime,'body_observed':isinstance(raw,str) and bool(raw),'body_decoded':False}
+    if not result['body_observed'] or len(raw)>262144:
+        return result
+    try:
+        obj=json.loads(raw)
+    except (ValueError,TypeError):
+        try:
+            fields=parse_qsl(raw,keep_blank_values=True,max_num_fields=128)
+        except ValueError:
+            return result
+        obj={}
+        for key,value in fields:
+            if key in ('action','model','timezone','timezone_offset_min','conversation_id','parent_message_id'):
+                obj[key]=value
+            elif key in ('payload','request','body','conversation','data'):
+                try:
+                    nested=json.loads(value)
+                    if isinstance(nested,dict):obj.update(nested)
+                except ValueError:pass
+    if not isinstance(obj,dict) or not obj:return result
+    result['body_decoded']=True
+    for key in ('conversation_id','parent_message_id'):
+        value=obj.get(key)
+        if isinstance(value,str) and ID.fullmatch(value):
+            result['request_'+key]=value
+    messages=obj.get('messages')
+    if isinstance(messages,list) and len(messages)==1 and isinstance(messages[0],dict):
+        msg=messages[0]
+        if isinstance(msg.get('author'),dict) and msg['author'].get('role')=='user' and isinstance(msg.get('id'),str) and ID.fullmatch(msg['id']):
+            result['request_user_message_id']=msg['id']
+    for key,pattern in (('action',r'next|variant|continue'),('model',r'auto|gpt-[a-zA-Z0-9.\-]{1,40}|o[1-9][a-zA-Z0-9.\-]{0,30}'),('timezone',r'[A-Za-z_]+(?:/[A-Za-z_+0-9-]+){0,3}')):
+        value=obj.get(key)
+        if isinstance(value,str) and re.fullmatch(pattern,value):result[key]=value
+    val=obj.get('timezone_offset_min')
+    if isinstance(val,str) and re.fullmatch(r'-?\d{1,4}',val):val=int(val)
+    if type(val) is int and -840<=val<=840:result['timezone_offset_min']=val
+    if type(obj.get('is_do_not_remember')) is bool:result['is_do_not_remember']=obj['is_do_not_remember']
+    attribution=obj.get('turn_attribution')
+    if isinstance(attribution,dict) and attribution.get('turn_trigger')=='composer':result['turn_trigger']='composer'
+    if obj.get('client_prepare_state') in ('success','failure'):result['client_prepare_state']=obj['client_prepare_state']
+    encodings=obj.get('supported_encodings')
+    if isinstance(encodings,list) and encodings and len(encodings)<=8 and all(isinstance(e,str) and re.fullmatch(r'v[0-9]{1,3}',e) for e in encodings):
+        result['supported_encodings']=encodings
+    return result
+
+
 class BackgroundTurn:
     """Receive the browser's own completed response, solely through CDP.
 
@@ -371,9 +423,12 @@ class BackgroundTurn:
     EVENTS = ('Network.requestWillBeSent', 'Network.responseReceived',
               'Network.loadingFinished', 'Network.loadingFailed')
 
-    def __init__(self, driver, expected_cid=None):
+    def __init__(self, driver, expected_cid=None, capture_bootstrap=False):
         self.driver = driver
         self.expected_cid = expected_cid
+        self.capture_bootstrap = capture_bootstrap
+        self.request_path = None
+        self.request_body = None
         self.old = {}
         self.handlers = {}
         self.armed = False
@@ -403,6 +458,7 @@ class BackgroundTurn:
             enabled = await self.driver._cdp('Network.enable', {
                 'maxTotalBufferSize': 64_000_000,
                 'maxResourceBufferSize': LIMIT * 8,
+                **({'maxPostDataSize':262144} if self.capture_bootstrap else {}),
             }, timeout=10)
             if 'error' in enabled:
                 raise StreamError('CDP_NETWORK_ENABLE_FAILED')
@@ -445,6 +501,11 @@ class BackgroundTurn:
             if self.request_id is not None:
                 return self.fail('CDP_MULTIPLE_TURN_REQUESTS')
             self.request_id = rid
+            if self.capture_bootstrap:
+                self.request_path=url.path
+                raw=req.get('postData')
+                if isinstance(raw,str) and len(raw)<=262144:
+                    self.request_body=bootstrap_request_context(url.path,raw,None)
             self.admitted.set()
             LOG.info('CDP_TURN admitted target=%s request=%s path=%s',
                      getattr(self.driver, '_target_id', None), rid, url.path)
@@ -501,6 +562,17 @@ class BackgroundTurn:
         result = decode_completed_response(data, self.mime)
         if self.expected_cid and result['conversation_id'] != self.expected_cid:
             raise StreamError('CDP_ROOM_CONVERSATION_MISMATCH')
+        if self.capture_bootstrap:
+            context=self.request_body
+            if context is None:
+                # Read only the already dispatched request, not its headers.
+                try:
+                    post=await self.driver._cdp('Network.getRequestPostData',{'requestId':self.request_id},timeout=min(5,max(.1,deadline-asyncio.get_running_loop().time())))
+                    context=bootstrap_request_context(self.request_path,(post.get('result') or {}).get('postData'),self.mime)
+                except Exception:
+                    context=bootstrap_request_context(self.request_path,None,self.mime)
+            context['mime']=self.mime
+            result['bootstrap_request_context']=context
         LOG.info('CDP_TURN complete target=%s request=%s mime=%s bytes=%d answer_bytes=%d',
                  getattr(self.driver, '_target_id', None), self.request_id, self.mime,
                  len(data), len(result['text'].encode()))
@@ -528,11 +600,11 @@ def decode_completed_response(data, mime):
     return result
 
 
-async def send_and_read_network(driver, text, timeout, dispatch_context=None):
+async def send_and_read_network(driver, text, timeout, dispatch_context=None, capture_bootstrap=False):
     from contextlib import nullcontext
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
-    async with BackgroundTurn(driver, getattr(driver, '_current_conv_id', None)) as turn:
+    async with BackgroundTurn(driver, getattr(driver, '_current_conv_id', None), capture_bootstrap) as turn:
         async with (dispatch_context or nullcontext()):
             await driver.type_message(text)
             turn.armed = True
