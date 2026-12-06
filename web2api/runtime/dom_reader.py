@@ -27,11 +27,17 @@ SNAPSHOT = r"""(() => {
    messages=all(root,'[data-message-role]').map(e=>{
      const role=e.getAttribute('data-message-role');
      const content=e.querySelector(role==='user'?'[data-user-message-copy]':'[data-assistant-markdown-root]');
-     return {id:e.id,role,text:visible(content)?content.innerText:'',
-       complete:e.hasAttribute('data-message-complete'),
-       started:e.hasAttribute('data-assistant-content-started'),
-       busy:stopping||all(e,'[aria-busy="true"]').length>0,
-       actions:all(e,'[data-assistant-message-actions]').length>0};
+     const text=visible(content)?content.innerText:'';
+     const complete=e.hasAttribute('data-message-complete');
+     const actions=all(e,'[data-assistant-message-actions]').length>0;
+     // Background rendering can skip the transient animation-start attribute.
+     // A scoped, nonempty final markdown body plus completed actions is stronger
+     // evidence than that animation flag; the collector still checks UUIDs,
+     // prompt, no busy state, and a stable final snapshot.
+     return {id:e.id,role,text,complete,
+       started:e.hasAttribute('data-assistant-content-started')||
+         (role==='assistant'&&complete&&actions&&!!text.trim()),
+       busy:stopping||all(e,'[aria-busy="true"]').length>0,actions};
    });
  }else if(all(mains[0],'[data-rail-chat-transcript]').length){
    const rails=all(mains[0],'[data-rail-chat-transcript]');
@@ -213,6 +219,7 @@ async def send_and_read(driver, text, timeout, dispatch_context=None):
             # Switching focus before React commits the user turn can silently
             # strand the click. Release focus immediately on observed admission,
             # never wait for the assistant answer or replay an uncertain click.
+            admitted=before
             admit_deadline=min(deadline,loop.time()+12)
             while loop.time()<admit_deadline:
                 admitted=await snapshot()

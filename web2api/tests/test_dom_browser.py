@@ -100,6 +100,13 @@ class DOMBrowserTests(unittest.IsolatedAsyncioTestCase):
         await self.page.goto(self.base_url+'/uc/'+CID)
         state=await self.snapshot(f'<section data-conversation-id="{CID}"><ol data-conversation-transcript><li><div data-message-role="user" id="new-user-123"><div data-user-message-copy>{PROMPT}</div></div></li><li><div data-message-role="assistant" id="new-answer-123" data-message-complete data-assistant-content-started><div data-assistant-markdown-root>42</div><div data-assistant-message-actions><button>Copy</button></div></div></li></ol></section>')
         self.assertEqual(select_turn(state,set(),PROMPT)['text'],'42')
+    async def test_background_transcript_final_without_animation_flag(self):
+        await self.page.goto(self.base_url+'/uc/'+CID)
+        body=f'<section data-conversation-id="{CID}"><ol data-conversation-transcript><li><div data-message-role="user" id="new-user-123"><div data-user-message-copy>{PROMPT}</div></div></li><li><div data-message-role="assistant" id="new-answer-123" data-message-complete><div data-assistant-markdown-root>42</div><div data-assistant-message-actions><button>Copy</button></div></div></li></ol></section>'
+        state=await self.snapshot(body)
+        self.assertEqual(select_turn(state,set(),PROMPT)['text'],'42')
+        for broken in (body.replace('data-message-complete',''),body.replace('>42<','><'),body.replace('data-assistant-message-actions','data-unrelated-actions'),body.replace('data-message-complete','data-message-complete aria-busy="true"').replace('>42<','><span aria-busy="true">42</span><')):
+            self.assertIsNone(select_turn(await self.snapshot(broken),set(),PROMPT))
     async def test_empty_markdown_never_returns_thinking_label(self):
         state=await self.snapshot(user()+answer(text='').replace('<div class="markdown">','<span>Thinking...</span><div class="markdown">'))
         self.assertIsNone(select_turn(state,set(),PROMPT))
