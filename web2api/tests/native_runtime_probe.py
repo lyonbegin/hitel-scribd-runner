@@ -145,6 +145,7 @@ def main():
                     if label.endswith("1"):assert started[label]-accepted_at<4,"WARM_DISPATCH_TOO_SLOW"
             if status=="running":running.add(name)
             if status=="completed":
+                emit("CDP_RESULT_CHECK",case=label,public_answer=obj.get("result_text"),expected=expected,verified_live=obj["verified_live"])
                 assert obj["verified_live"] and obj.get("result_text","").strip()==expected,"DOM_RESULT_NOT_VERIFIED"
                 assert obj["upstream_conversation_id"] and obj["upstream_response_id"],"MISSING_PROOF"
                 assert view(rooms[name])["target_id"]==ids[name],"TARGET_CHANGED"

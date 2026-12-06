@@ -216,6 +216,11 @@ class NDJSONFinal:
             if m['status']!='complete' or m['text'] is None or not (mid in self.started or (self.started_without_id and len(self.messages)==1)):
                 continue
             text=m['text'] if m['text'].strip() else m.get('fallback')
+            # A standalone identifier can be Markdown-escaped in the public
+            # text representation. Return its literal rendered identifier;
+            # preserve formatting and code in all other responses.
+            if isinstance(text,str) and re.fullmatch(r'[A-Za-z0-9_-]*(?:\\[_-][A-Za-z0-9_-]*)+',text):
+                text=re.sub(r'\\([_-])',r'\1',text)
             if isinstance(text,str) and text.strip():
                 candidates.append((mid,text))
         if not candidates and any(m['status']=='complete' and m['text']=='' for m in self.messages.values()):
