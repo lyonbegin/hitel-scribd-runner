@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HITEL Web2API 관리</title>
+<style>
+:root{font:15px system-ui,sans-serif;color:#182431;background:#f5f7fa}*{box-sizing:border-box}body{max-width:820px;margin:28px auto;padding:0 16px}h1{font-size:24px;margin:0 0 8px}h2{font-size:17px;margin:0 0 12px}section{background:#fff;border:1px solid #dbe2e8;border-radius:10px;padding:16px;margin:12px 0}label{font-size:13px;font-weight:600;display:block;margin:0 0 5px}input,select,textarea,button{font:inherit;border:1px solid #bdc9d6;border-radius:6px;padding:9px;background:white;color:#182431}input,select,textarea{width:100%;min-width:0}textarea{min-height:110px;resize:vertical}button{cursor:pointer;white-space:nowrap}button:disabled{opacity:.45;cursor:not-allowed}button.primary{background:#245ca9;border-color:#245ca9;color:#fff}button.danger{color:#a22e2e}.grid{display:grid;grid-template-columns:2fr 1.3fr auto;gap:8px;align-items:end}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.row input{flex:1;min-width:125px}.muted{color:#56677b;font-size:13px}.room{display:flex;gap:8px;align-items:center;margin:7px 0}.room button{flex:1;text-align:left;overflow-wrap:anywhere;white-space:normal}.room button.selected{border:2px solid #245ca9;background:#edf4ff}.room strong{display:block}.room span{font-size:12px;color:#56677b}pre{white-space:pre-wrap;word-break:break-word;min-height:40px;background:#f4f6f9;padding:12px;border-radius:6px}#status{min-height:22px;color:#255b94}#status[data-error=true]{color:#a22e2e}#connection{font-size:13px;color:#56677b}@media(max-width:600px){.grid{grid-template-columns:1fr}body{margin-top:16px}}
+</style></head><body>
+<h1>HITEL Web2API</h1><p class="muted">대화방을 생성하거나 선택한 뒤 메시지를 보내십시오.</p>
+<section><div class="grid"><div><label for="server">서버 주소</label><input id="server" type="url" value="https://ai-unni-participant.fly.dev"></div><div><label for="task">서비스 ID</label><input id="task" value="artemis-web2-20261129"></div><button id="connect" class="primary">연결</button></div><p id="connection">미연결 — 연결 버튼을 눌러 주십시오.</p></section>
+<div id="status" role="status" aria-live="polite"></div>
+<section><div class="row"><h2 style="flex:1">현재 대화방 <span id="count" class="muted"></span></h2><button id="refresh" disabled>새로고침</button></div>
+<div class="row"><input id="name" aria-label="새 방 이름" placeholder="새 방 이름" maxlength="160" disabled><button id="create" class="primary" disabled>대화방 생성</button></div>
+<div id="rooms" aria-label="대화방 목록"></div><p class="muted"><label style="display:inline;font-weight:400"><input style="width:auto" type="checkbox" id="showClosed"> 종료된 방도 표시</label></p>
+<div class="row"><button id="close" class="danger" disabled>선택한 대화방 없애기</button><button id="reopen" disabled>기존 방 재개</button></div><p class="muted">없애기는 탭 종료이며 기존 대화 기록은 보존합니다.</p></section>
+<section><h2>질문하기</h2><p id="selected" class="muted">선택된 대화방 없음</p><label for="message">요청 내용</label><textarea id="message" placeholder="먼저 대화방을 선택하십시오." maxlength="24000" disabled></textarea><div class="row"><button id="send" class="primary" disabled>보내기</button><span id="job" class="muted"></span></div><pre id="answer" hidden></pre></section>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const prefix='/integrations/v1/public';
+let server='',task='',connected=false,busy=false,rooms=[],selectedId=null,epoch=0,polling=false,maxRooms=0;
+const jobs=new Map();
+const statuses={open:'열림',closed:'종료됨',closing:'종료 중',pending:'대기',opening:'초기화 중',ready:'준비 완료',running:'실행 중',error:'오류',complete:'완료',uncertain:'확인 필요',attempted:'초기화 중',queued:'대기',completed:'완료',failed:'실패',abandoned:'중단'};
+const display=x=>statuses[x]||x||'—';
+function notice(s,error=false){$('status').textContent=s;$('status').dataset.error=String(error)}
+function endpoint(){return server+prefix+'/isolated/tasks/'+encodeURIComponent(task)}
+function path(id){return endpoint()+'/rooms/'+encodeURIComponent(id)}
+function selectedRoom(){return rooms.find(r=>r.room_id===selectedId)}
+async function api(url,body){
+ const opt={cache:'no-store',credentials:'omit',signal:AbortSignal.timeout(15000)};
+ if(body!==undefined){opt.method='POST';opt.headers={'Content-Type':'application/json'};opt.body=JSON.stringify(body)}
+ let r;try{r=await fetch(url,opt)}catch(e){throw Error('서버 연결 실패: 서버 주소, CORS 및 배포 상태를 확인하십시오. ('+e.message+')')}
+ if(!r.ok){let detail;try{detail=(await r.json()).detail}catch{}throw Error('HTTP '+r.status+': '+(typeof detail==='string'?detail:'요청 실패'))}
+ return r.json()
+}
+function controls(){
+ const r=selectedRoom(),enabled=connected&&!busy;
+ $('server').disabled=busy;$('task').disabled=busy;$('connect').disabled=busy;
+ $('refresh').disabled=!enabled;$('name').disabled=!enabled;$('create').disabled=!enabled||!$('name').value.trim();
+ $('close').disabled=!enabled||!r||r.lifecycle!=='open';
+ $('reopen').disabled=!enabled||!r||r.lifecycle!=='closed'||r.bootstrap_state==='uncertain';
+ const sendable=enabled&&r&&r.lifecycle==='open'&&r.bootstrap_state!=='uncertain';
+ $('message').disabled=!sendable;$('send').disabled=!sendable||!$('message').value.trim();
+ $('rooms').querySelectorAll('button').forEach(b=>b.disabled=busy)
+}
+function render(){
+ const active=rooms.filter(r=>r.lifecycle!=='closed');
+ $('count').textContent=connected?'('+active.length+' / '+maxRooms+')':'';
+ const list=$('rooms');list.replaceChildren();
+ for(const r of rooms.filter(r=>$('showClosed').checked||r.lifecycle!=='closed')){
+ const wrap=document.createElement('div');wrap.className='room';
+ const b=document.createElement('button');b.type='button';b.className=r.room_id===selectedId?'selected':'';b.dataset.roomId=r.room_id;
+ b.setAttribute('aria-pressed',String(r.room_id===selectedId));
+ const name=document.createElement('strong');name.textContent=r.room_name;
+ const desc=document.createElement('span');desc.textContent=display(r.lifecycle)+' · '+display(r.runtime_state)+' · 대기 '+(r.counts.queued||0)+' / 실행 '+(r.counts.running||0);
+ b.append(name,desc);b.onclick=()=>{if(busy)return;selectedId=r.room_id;$('message').value='';render()};wrap.append(b);list.append(wrap)
+ }
+ if(!list.children.length){const p=document.createElement('p');p.className='muted';p.textContent=connected?'현재 열린 대화방이 없습니다.':'서버에 먼저 연결하십시오.';list.append(p)}
+ const r=selectedRoom();$('selected').textContent=r?'선택: '+r.room_name+' · '+display(r.runtime_state)+' · '+(r.conversation_id||'초기화 대기'):'선택된 대화방 없음';
+ const j=jobs.get(selectedId);$('job').textContent=j?display(j.status)+' · '+j.id:'';
+ $('answer').hidden=!j||(!j.result_ready&&!j.error);$('answer').textContent=j?(j.result_text??j.error??(j.result_ready?'긴 결과는 API에서 확인하십시오.':'')):'';
+ controls()
+}
+async function refresh(){
+ const current=++epoch;if(!connected)return;const base=endpoint();
+ const data=await api(base+'/rooms');if(current!==epoch)return;
+ rooms=data.rooms;maxRooms=data.max_open_rooms;
+ if(selectedId&&!rooms.some(r=>r.room_id===selectedId))selectedId=null;
+ render();
+ const j=jobs.get(selectedId);
+ if(j&&!['completed','failed','abandoned'].includes(j.status)){
+ const res=await api(server+prefix+'/requests/'+encodeURIComponent(j.id));if(current!==epoch)return;
+ Object.assign(j,res);render()
+ }
+}
+async function action(fn){if(busy)return;busy=true;epoch++;controls();try{await fn();if(connected)await refresh()}catch(e){if(!connected)$('connection').textContent='연결 실패';notice(e.message,true)}finally{busy=false;controls()}}
+$('connect').onclick=()=>action(async()=>{
+ connected=false;rooms=[];selectedId=null;jobs.clear();render();$('connection').textContent='연결 확인 중';
+ const u=new URL($('server').value.trim());if(!['https:','http:'].includes(u.protocol)||u.username||u.password||u.search||u.hash||u.pathname!=='/')throw Error('서버 주소는 HTTP(S) 기본 주소만 입력하십시오.');
+ server=u.origin;task=$('task').value.trim();if(!/^[a-z][a-z0-9-]{2,63}$/.test(task))throw Error('서비스 ID 형식 오류');
+ await api(endpoint()+'/status');const data=await api(endpoint()+'/rooms');
+ connected=true;rooms=data.rooms;maxRooms=data.max_open_rooms;$('connection').textContent='연결됨: '+server;notice('대화방 목록을 불러왔습니다.');render()
+});
+$('name').oninput=controls;$('message').oninput=controls;
+$('showClosed').onchange=()=>{if(!$('showClosed').checked&&selectedRoom()?.lifecycle==='closed'){selectedId=null;$('message').value=''}render()};
+$('refresh').onclick=()=>action(async()=>{notice('목록을 갱신합니다.')});
+$('create').onclick=()=>action(async()=>{const name=$('name').value.trim();if(!name)return;await api(endpoint()+'/rooms',{room_name:name,create_only:true});$('name').value='';notice('새 대화방 생성 요청 접수. 목록에서 선택하십시오.')});
+$('close').onclick=()=>{const room=selectedRoom();if(!room||busy)return;if(!confirm(room.room_name+' 대화방의 탭을 종료하시겠습니까? 기록은 유지됩니다.'))return;action(async()=>{await api(path(room.room_id)+'/close',{});selectedId=null;$('message').value='';notice('종료 요청 접수. 대기열 처리 후 해당 탭만 종료됩니다.')})};
+$('reopen').onclick=()=>action(async()=>{const room=selectedRoom();if(!room)return;await api(path(room.room_id)+'/reopen',{});notice('기존 대화방 재개 요청 접수')});
+$('send').onclick=()=>action(async()=>{const room=selectedRoom();const message=$('message').value.trim();if(!room||room.lifecycle!=='open'||!message)return;
+ const id='pages-'+crypto.randomUUID();const result=await api(endpoint()+'/chat',{request_id:id,room_name:room.room_name,room_id:room.room_id,text:message});jobs.set(room.room_id,{id,...result});$('message').value='';notice('선택한 방에 요청을 등록했습니다.');render()
+});
+setInterval(async()=>{if(!connected||busy||polling||document.hidden)return;polling=true;try{await refresh()}catch(e){notice(e.message,true)}finally{polling=false}},2000);
+render();
+</script></body></html>
