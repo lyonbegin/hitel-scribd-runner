@@ -53,6 +53,13 @@ class RoomTab:
         async with self.focus_lock:
             self.assert_target()
             await self.driver._cdp("Page.bringToFront",{})
+            # Chrome acknowledges activation before the renderer receives focus.
+            # Do not route keyboard input until the owned document confirms it.
+            deadline=asyncio.get_running_loop().time()+3
+            while not await self.driver._js_strict("document.hasFocus() && document.visibilityState === 'visible'"):
+                if asyncio.get_running_loop().time()>=deadline:
+                    raise RuntimeError('ROOM_FOREGROUND_NOT_READY')
+                await asyncio.sleep(.05)
             self.assert_target()
             yield
 
