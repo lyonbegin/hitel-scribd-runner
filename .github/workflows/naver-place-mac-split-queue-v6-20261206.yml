@@ -137,7 +137,7 @@ jobs:
                 category TEXT PRIMARY KEY REFERENCES category_route(keyword),
                 source_id INTEGER NOT NULL REFERENCES capture_source(source_id),
                 list_path TEXT NOT NULL,entry_path TEXT NOT NULL,
-                sample_place_id TEXT NOT NULL REFERENCES place_identity(place_id),
+                sample_place_id TEXT NOT NULL,
                 visible_name_match INTEGER NOT NULL CHECK(visible_name_match IN (0,1)),
                 audit_status TEXT NOT NULL,
                 roots_json TEXT NOT NULL CHECK(json_valid(roots_json)),
