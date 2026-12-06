@@ -7,7 +7,7 @@ import time
 import urllib.error
 from pathlib import Path
 from fastapi.testclient import TestClient
-from runtime.room_manager import RoomManager
+from runtime.room_manager import RoomManager, BOOTSTRAP_PROMPT
 from runtime.worker import save
 from server.app import create_app, PREFIX
 
@@ -17,7 +17,7 @@ ROOT=PREFIX+'/isolated/tasks/'+TASK
 class Tabs:
     def __init__(self):
         self.live={}; self.events=[]; self.gates={}; self.active=set(); self.peak=0
-        self.fail=set(); self.open_fail=set(); self.sent=[]
+        self.fail=set(); self.open_fail=set(); self.sent=[]; self.bootstraps=[]
     def factory(self,rid):
         pool=self
         class Tab:
@@ -38,7 +38,9 @@ class Tabs:
                 assert cid==self.cid
                 assert rid not in pool.active,'concurrent sends in same tab'
                 pool.active.add(rid);pool.peak=max(pool.peak,len(pool.active))
-                pool.sent.append(text);pool.events.append(('start',rid,text))
+                if text==BOOTSTRAP_PROMPT:pool.bootstraps.append(rid)
+                else:pool.sent.append(text)
+                pool.events.append(('start',rid,text))
                 try:
                     if text in pool.gates:await pool.gates[text].wait()
                     await asyncio.sleep(.035)
@@ -101,6 +103,38 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         return await self.until(check)
     async def room(self,j):
         return await self.api(ROOT+'/rooms/'+j['room_id'])
+    async def test_room_bootstraps_without_user_job_and_persists_parent(self):
+        await self.start()
+        created=await self.api(ROOT+'/rooms',{'room_name':'A'})
+        async def ready():
+            r=await self.room(created)
+            return r if r['runtime_state']=='ready' else None
+        initial=await self.until(ready)
+        self.assertEqual(initial['bootstrap_state'],'complete')
+        self.assertTrue(initial['conversation_id']);self.assertTrue(initial['last_message_id'])
+        self.assertEqual(initial['counts'],{})
+        self.assertEqual(self.tabs.bootstraps,[created['room_id']])
+        j=await self.submit('A','real question')
+        result=await self.result(j)
+        last=await self.room(created)
+        self.assertEqual(last['conversation_id'],initial['conversation_id'])
+        self.assertEqual(last['last_message_id'],result['upstream_response_id'].removeprefix('chatcmpl-'))
+        self.assertNotEqual(initial['last_message_id'],last['last_message_id'])
+        await self.stop()
+        await self.start()
+        await self.until(ready)
+        self.assertEqual(self.tabs.bootstraps,[created['room_id']])
+    async def test_uncertain_bootstrap_does_not_replay_or_send_queued_job(self):
+        self.tabs.fail.add(BOOTSTRAP_PROMPT)
+        j=await self.submit('A','real question')
+        await self.start()
+        result=await self.result(j,'failed')
+        self.assertEqual(result['error'],'ROOM_BOOTSTRAP_UNCERTAIN')
+        self.assertEqual(self.tabs.bootstraps,[j['room_id']])
+        self.assertNotIn('real question',self.tabs.sent)
+        await self.stop();await self.start()
+        await asyncio.sleep(.1)
+        self.assertEqual(self.tabs.bootstraps,[j['room_id']])
     async def test_three_rooms_parallel_fifo_and_warm_dispatch(self):
         await self.start()
         for t in ('A1','B1','C1'):self.tabs.gates[t]=asyncio.Event()
