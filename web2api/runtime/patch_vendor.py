@@ -302,3 +302,10 @@ s=replace_exact(s,'''                    # Explicit conversation_id from client 
                     self._driver._current_conv_id = conversation_id
 ''',1)
 compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')
+
+# Both observed DOM layouts accept /c/ and /uc/ conversation paths. Match
+# the exact ChatGPT origin before skipping a reload of a live room.
+p=root/'cdp_driver.py';s=p.read_text(encoding='utf-8')
+s=replace_exact(s,'if "chatgpt.com" not in (parsed.netloc or "").lower():','if parsed.scheme != "https" or parsed.hostname != "chatgpt.com":',1)
+s=replace_exact(s,'parts[i] == "c" and parts[i + 1] == conversation_id','parts[i] in ("c", "uc") and parts[i + 1] == conversation_id',1)
+compile(s,str(p),'exec');p.write_text(s,encoding='utf-8')

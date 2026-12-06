@@ -96,9 +96,11 @@ def main():
     cases=[("arithmetic","What is 17 + 25? Reply with only the number.","42"),
            ("nonce","Reply with exactly this string and nothing else: "+nonce,nonce),
            ("korean","다음 문구만 그대로 답변하세요. 다른 설명은 하지 마세요: 화면 응답 확인","화면 응답 확인")]
+    room_conversations={}
     for case_id,prompt,expected in cases:
         request_id="native-"+uuid.uuid4().hex
-        body={"request_id":request_id,"room_name":"native-dom-"+case_id,"text":prompt}
+        room_name="native-dom-shared" if case_id in ("arithmetic","nonce") else "native-dom-korean"
+        body={"request_id":request_id,"room_name":room_name,"text":prompt}
         try:
             accepted=call(LOCAL,PREFIX+"/isolated/tasks/"+task+"/chat",body,timeout=15)
         except Exception as e:
@@ -126,6 +128,14 @@ def main():
                     public_answer=text,conversation_id_present=bool(obj.get("upstream_conversation_id")),
                     response_id_present=bool(obj.get("upstream_response_id")),fresh_profile=True)
                 if not ok: raise SystemExit("DOM_API_RESULT_NOT_VERIFIED")
+                cid=obj.get("upstream_conversation_id")
+                previous=room_conversations.get(room_name)
+                if previous and cid!=previous:
+                    raise SystemExit("ROOM_CONVERSATION_NOT_REUSED")
+                if any(other!=room_name and old==cid for other,old in room_conversations.items()):
+                    raise SystemExit("ROOM_CONVERSATION_SHARED_ACROSS_ROOMS")
+                room_conversations[room_name]=cid
+                emit("ROOM_CONVERSATION_VERIFIED",case=case_id,reused=bool(previous))
                 break
             if status in ("stalled","abandoned","failed"):
                 raise SystemExit("DOM_API_JOB_FAILED")

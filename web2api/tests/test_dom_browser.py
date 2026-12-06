@@ -298,6 +298,15 @@ class RoomNavigationTests(unittest.IsolatedAsyncioTestCase):
         driver_module=ast.parse((root/'cdp_driver.py').read_text())
         ensure=next(n for n in ast.walk(driver_module) if isinstance(n,ast.AsyncFunctionDef) and n.name=='ensure_current_conversation')
         exec(ast.unparse(ensure),ns)
+        url_check=next(n for n in ast.walk(driver_module) if isinstance(n,ast.FunctionDef) and n.name=='_is_url_at_conversation')
+        import urllib.parse
+        ns['urllib']=urllib
+        exec(ast.unparse(url_check),ns)
+        check=ns['_is_url_at_conversation'].__func__
+        self.assertTrue(check('https://chatgpt.com/c/'+CID,CID))
+        self.assertTrue(check('https://chatgpt.com/uc/'+CID,CID))
+        self.assertFalse(check('https://chatgpt.com/c/another-conversation',CID))
+        self.assertFalse(check('https://chatgpt.com.example.org/c/'+CID,CID))
         class Driver:
             ensure_current_conversation=ns['ensure_current_conversation']
             _current_conv_id=CID
