@@ -29,7 +29,7 @@ jobs:
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
-          echo "STATUS_REVISION_20261206L_AFTER_OFFSET351_RELOAD"
+          echo "STATUS_REVISION_20261206M_LIVE_PAGEGROUP_AND_CONTRACTS"
           echo "LOCK_OWNER_DIAGNOSTIC"
           /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
           echo "OPS_LOCK_OWNER_DIAGNOSTIC"
@@ -86,13 +86,16 @@ jobs:
               detail_access=[dict(r) for r in db.execute("""SELECT access_state,count(*) n FROM v7_detail_access GROUP BY access_state ORDER BY access_state""")]
               detail_errors=[dict(r) for r in db.execute("""SELECT last_error,count(*) n FROM place_detail_task GROUP BY last_error ORDER BY n DESC LIMIT 15""")]
               category_audit=[dict(r) for r in db.execute("""SELECT category,count(*) audits FROM category_detail_audit GROUP BY category ORDER BY category""")]
+              category_contract_count=db.execute("SELECT count(*) FROM category_root_contract").fetchone()[0] if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='category_root_contract'").fetchone() else 0
+              category_contract_rows=[dict(r) for r in db.execute("SELECT category,list_path,entry_path,sample_place_id,audit_status,roots_json FROM category_root_contract ORDER BY category")] if category_contract_count else []
+              page_offsets=[dict(r) for r in db.execute("""SELECT json_extract(t.scope_json,'$.category') category,json_extract(t.scope_json,'$.start_offset') offset,t.state,t.attempt_count,t.last_error FROM collection_task t WHERE t.kind='category_list_page_v6' AND json_extract(t.scope_json,'$.start_offset')>=281 ORDER BY category,offset""")]
               category_audit_schema=[dict(r) for r in db.execute("PRAGMA table_info(category_detail_audit)")]
               category_audit_rows=[dict(r) for r in db.execute("SELECT * FROM category_detail_audit ORDER BY category LIMIT 20")]
               root_inventory=[dict(r) for r in db.execute("""SELECT cr.root,count(DISTINCT fi.json_path) paths,count(DISTINCT fi.response_id) responses FROM field_inventory fi JOIN capture_response cr ON cr.response_id=fi.response_id GROUP BY cr.root ORDER BY cr.root""")]
           def age(k):
               try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(c[k])).total_seconds(),2)
               except Exception:return None
-          print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"category_queue":category_queue,"failed_list":failed_list,"category_pages":category_pages,"missing_category_pages":missing_category_pages,"detail_components":detail_components,"detail_access":detail_access,"detail_errors":detail_errors,"category_audit":category_audit,"category_audit_schema":category_audit_schema,"category_audit_rows":category_audit_rows,"root_inventory":root_inventory,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
+          print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"category_queue":category_queue,"failed_list":failed_list,"category_pages":category_pages,"missing_category_pages":missing_category_pages,"detail_components":detail_components,"detail_access":detail_access,"detail_errors":detail_errors,"category_audit":category_audit,"category_contract_count":category_contract_count,"category_contract_rows":category_contract_rows,"page_offsets":page_offsets,"category_audit_schema":category_audit_schema,"category_audit_rows":category_audit_rows,"root_inventory":root_inventory,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
           STATUS
           echo "COLLECTOR_PROCESS"
           pgrep -fl '[c]ollector-v1.py --continuous' || true
