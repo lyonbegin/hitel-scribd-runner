@@ -421,6 +421,7 @@ class BackgroundTurn:
     PATHS = frozenset(('/unauth-mweb/conversation/updates',
                        '/backend-api/f/conversation', '/backend-api/conversation'))
     EVENTS = ('Network.requestWillBeSent', 'Network.responseReceived',
+              'Network.dataReceived', 'Network.eventSourceMessageReceived',
               'Network.loadingFinished', 'Network.loadingFailed')
 
     def __init__(self, driver, expected_cid=None, capture_bootstrap=False):
@@ -439,6 +440,13 @@ class BackgroundTurn:
         self.ws = None
         self.admitted = asyncio.Event()
         self.finished = asyncio.Event()
+        self.network_failed = False
+        self.raw_task = None
+        self.raw_chunks = []
+        self.raw_size = 0
+        self.raw_invalid = False
+        self.event_reader = FinalText()
+        self.event_invalid = False
 
     async def __aenter__(self):
         self.ws = self.driver._ws
@@ -471,6 +479,9 @@ class BackgroundTurn:
 
     async def __aexit__(self, *_):
         self.close()
+        if self.raw_task and not self.raw_task.done():
+            self.raw_task.cancel()
+            await asyncio.gather(self.raw_task, return_exceptions=True)
 
     def close(self):
         for key, handler in self.handlers.items():
@@ -516,12 +527,88 @@ class BackgroundTurn:
             response = p.get('response') or {}
             self.status = response.get('status')
             self.mime = str(response.get('mimeType', '')).lower()
+            LOG.info('CDP_TURN response target=%s request=%s status=%s mime=%s',
+                     getattr(self.driver, '_target_id', None), rid, self.status, self.mime)
             if self.status != 200 or not ('ndjson' in self.mime or 'event-stream' in self.mime):
                 self.fail('CDP_RESPONSE_HTTP_OR_MIME')
+            elif self.raw_task is None:
+                self.raw_task = asyncio.create_task(self.enable_raw())
+        elif event == 'Network.dataReceived' and p.get('data') and not self.raw_invalid:
+            try:
+                chunk = base64.b64decode(p['data'], validate=True)
+                self.raw_size += len(chunk)
+                if self.raw_size > LIMIT * 8:
+                    raise StreamError('CDP_RESPONSE_BYTE_LIMIT')
+                self.raw_chunks.append(chunk)
+            except Exception:
+                self.raw_invalid = True
+                self.raw_chunks.clear()
+        elif event == 'Network.eventSourceMessageReceived' and not self.event_invalid:
+            try:
+                if self.mime and 'event-stream' in self.mime:
+                    self.event_reader.feed(p.get('eventName', 'message'), p.get('data', ''))
+            except Exception:
+                self.event_invalid = True
         elif event == 'Network.loadingFailed':
-            self.fail('CDP_RESPONSE_NETWORK_FAILED')
+            # A browser can cancel a connection after all application-level
+            # terminal records arrived. Do not discard that verified answer.
+            # Conversely, never accept a partial answer or replay a send.
+            self.network_failed = True
+            reason = p.get('errorText')
+            blocked = p.get('blockedReason')
+            reason = reason if isinstance(reason, str) and re.fullmatch(r'net::ERR_[A-Z0-9_]{1,100}', reason) else 'unspecified'
+            blocked = blocked if isinstance(blocked, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', blocked) else 'none'
+            LOG.warning('CDP_TURN network_failed target=%s request=%s errorText=%s canceled=%s blockedReason=%s status=%s mime=%s captured_bytes=%d sse_events=%d',
+                        getattr(self.driver, '_target_id', None), rid, reason, p.get('canceled') is True,
+                        blocked, self.status, self.mime, self.raw_size, self.event_reader.events)
+            self.finished.set()
         elif event == 'Network.loadingFinished':
             self.finished.set()
+
+    async def enable_raw(self):
+        # Network.streamResourceContent returns earlier buffered bytes;
+        # any dataReceived callbacks racing the command response follow them.
+        try:
+            response = await self.driver._cdp('Network.streamResourceContent',
+                        {'requestId': self.request_id}, timeout=5)
+            self.check()
+            buffered = (response.get('result') or {}).get('bufferedData')
+            if not isinstance(buffered, str):
+                raise StreamError('CDP_STREAM_UNAVAILABLE')
+            initial = base64.b64decode(buffered, validate=True)
+            self.raw_size += len(initial)
+            if self.raw_size > LIMIT * 8 or self.raw_invalid:
+                raise StreamError('CDP_RESPONSE_BYTE_LIMIT')
+            self.raw_chunks.insert(0, initial)
+            return True
+        except Exception as exc:
+            self.raw_invalid = True
+            self.raw_chunks.clear()
+            LOG.info('CDP_TURN raw stream unavailable type=%s', type(exc).__name__)
+            return False
+
+    async def captured_result(self, deadline):
+        if self.raw_task and not self.raw_task.done():
+            remaining = min(5, max(0, deadline - asyncio.get_running_loop().time()))
+            if remaining:
+                try:
+                    await asyncio.wait_for(asyncio.shield(self.raw_task), remaining)
+                except TimeoutError:
+                    pass
+        if self.raw_task and self.raw_task.done() and not self.raw_task.cancelled() and self.raw_task.result() and not self.raw_invalid:
+            data = b''.join(self.raw_chunks)
+            try:
+                return decode_completed_response(data, self.mime), len(data)
+            except (StreamError, ValueError, UnicodeError):
+                pass
+        if self.mime and 'event-stream' in self.mime and not self.event_invalid:
+            try:
+                result = self.event_reader.result()
+                if result:
+                    return result, 0
+            except StreamError:
+                pass
+        return None, 0
 
     def check(self):
         if self.driver._ws is not self.ws:
@@ -542,24 +629,32 @@ class BackgroundTurn:
     async def result(self, deadline):
         await self.wait_event(self.finished, deadline, 'CDP_RESPONSE_TIMEOUT')
         if self.status != 200 or not self.mime:
-            raise StreamError('CDP_RESPONSE_UNCONFIRMED')
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0:
-            raise StreamError('CDP_RESPONSE_TIMEOUT')
-        body = await self.driver._cdp('Network.getResponseBody',
-                    {'requestId': self.request_id}, timeout=min(10, remaining))
+            raise StreamError('CDP_RESPONSE_NETWORK_FAILED' if self.network_failed else 'CDP_RESPONSE_UNCONFIRMED')
+        result, size = await self.captured_result(deadline)
         self.check()
-        if 'error' in body:
-            LOG.warning('CDP_TURN body command failed code=%s', (body.get('error') or {}).get('code'))
-            raise StreamError('CDP_RESPONSE_BODY_UNAVAILABLE')
-        body = body.get('result') or {}
-        raw = body.get('body')
-        if not isinstance(raw, str):
-            raise StreamError('CDP_RESPONSE_BODY_MISSING')
-        data = base64.b64decode(raw, validate=True) if body.get('base64Encoded') else raw.encode()
-        if len(data) > LIMIT * 8:
-            raise StreamError('CDP_RESPONSE_BYTE_LIMIT')
-        result = decode_completed_response(data, self.mime)
+        if self.network_failed:
+            if not result:
+                raise StreamError('CDP_RESPONSE_NETWORK_FAILED')
+            LOG.info('CDP_TURN recovered completed stream after network failure')
+        elif result is None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise StreamError('CDP_RESPONSE_TIMEOUT')
+            body = await self.driver._cdp('Network.getResponseBody',
+                        {'requestId': self.request_id}, timeout=min(10, remaining))
+            self.check()
+            if 'error' in body:
+                LOG.warning('CDP_TURN body command failed code=%s', (body.get('error') or {}).get('code'))
+                raise StreamError('CDP_RESPONSE_BODY_UNAVAILABLE')
+            body = body.get('result') or {}
+            raw = body.get('body')
+            if not isinstance(raw, str):
+                raise StreamError('CDP_RESPONSE_BODY_MISSING')
+            data = base64.b64decode(raw, validate=True) if body.get('base64Encoded') else raw.encode()
+            if len(data) > LIMIT * 8:
+                raise StreamError('CDP_RESPONSE_BYTE_LIMIT')
+            size = len(data)
+            result = decode_completed_response(data, self.mime)
         if self.expected_cid and result['conversation_id'] != self.expected_cid:
             raise StreamError('CDP_ROOM_CONVERSATION_MISMATCH')
         if self.capture_bootstrap:
@@ -575,7 +670,7 @@ class BackgroundTurn:
             result['bootstrap_request_context']=context
         LOG.info('CDP_TURN complete target=%s request=%s mime=%s bytes=%d answer_bytes=%d',
                  getattr(self.driver, '_target_id', None), self.request_id, self.mime,
-                 len(data), len(result['text'].encode()))
+                 size, len(result['text'].encode()))
         return result
 
 

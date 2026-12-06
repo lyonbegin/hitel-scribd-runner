@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import unittest
 from contextlib import asynccontextmanager
@@ -16,13 +17,18 @@ def payload(cid=CID, text='정답 42', complete=True):
     return '\n'.join(json.dumps(r,ensure_ascii=False) for r in rows)
 
 class Driver:
-    def __init__(self, *, cid=None, body=None, fail=None, delay=.02, post=None):
+    def __init__(self, *, cid=None, body=None, fail=None, delay=.02, post=None, stream=False):
         self._ws=object();self._current_conv_id=cid;self._target_id='owned-target'
         self._cdp_event_handlers={};self.calls=[];self.sends=0
         self.body=body if body is not None else payload()
-        self.fail=fail;self.delay=delay;self.post=post
+        self.fail=fail;self.delay=delay;self.post=post;self.stream=stream
     async def _cdp(self, method, params, timeout=10):
         self.calls.append(method)
+        if method=='Network.streamResourceContent' and self.stream:
+            data=self.body.encode()+b'\n'
+            # data callback can race the CDP command reply.
+            self.emit('dataReceived',requestId='actual',data=base64.b64encode(data[17:]).decode())
+            return {'result':{'bufferedData':base64.b64encode(data[:17]).decode()}}
         if method=='Network.getRequestPostData':return {'result':{'postData':self.post}}
         if method=='Network.getResponseBody':return {'result':{'body':self.body,'base64Encoded':False}}
         return {'result':{}}
@@ -41,7 +47,11 @@ class Driver:
             await asyncio.sleep(self.delay)
             self.emit('responseReceived',requestId='actual',response={'status':200,'mimeType':'application/vnd.openai.conversation-source+ndjson'})
             self.emit('loadingFinished',requestId='other')
-            self.emit('loadingFailed' if self.fail=='network' else 'loadingFinished',requestId='actual')
+            if self.fail=='network':
+                await asyncio.sleep(.01)
+                self.emit('loadingFailed',requestId='actual',errorText='net::ERR_ABORTED',canceled=True)
+            else:
+                self.emit('loadingFinished',requestId='actual')
         asyncio.create_task(done())
 
 class Tests(unittest.IsolatedAsyncioTestCase):
@@ -85,7 +95,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.done());self.assertFalse(held)
         result=await task
         self.assertEqual(result['text'],'정답 42')
-        self.assertEqual(d.calls,['Network.enable','Network.getResponseBody'])
+        self.assertEqual(d.calls,['Network.enable','Network.streamResourceContent','Network.getResponseBody'])
         self.assertEqual(d.sends,1);self.assertEqual(d._current_conv_id,CID)
         self.assertEqual(d._cdp_event_handlers,{})
     async def test_public_text_fallback_survives_empty_completion_append(self):
@@ -118,6 +128,45 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_failed(self):
         with self.assertRaisesRegex(StreamError,'CDP_RESPONSE_NETWORK_FAILED'):
             await send_and_read_network(Driver(fail='network'),'x',2)
+    async def test_completed_stream_survives_browser_cancel(self):
+        d=Driver(stream=True,fail='network')
+        with self.assertLogs('hitel.stream',level='INFO') as log:
+            result=await send_and_read_network(d,'x',2)
+        self.assertEqual(result['text'],'정답 42')
+        self.assertEqual(d.sends,1)
+        self.assertNotIn('Network.getResponseBody',d.calls)
+        self.assertTrue(any('errorText=net::ERR_ABORTED' in line for line in log.output))
+
+    async def test_sse_terminal_events_survive_browser_cancel(self):
+        class SSEDriver(Driver):
+            async def click_send(self):
+                self.sends+=1
+                self.emit('requestWillBeSent',requestId='actual',request={'method':'POST','url':'https://chatgpt.com/backend-api/f/conversation'})
+                self.emit('responseReceived',requestId='actual',response={'status':200,'mimeType':'text/event-stream'})
+                records=[
+                    {'conversation_id':CID,'message':{'id':MID,'author':{'role':'assistant'},'channel':'final','recipient':'all','content':{'content_type':'text','parts':['42']},'status':'finished_successfully','end_turn':True}},
+                    {'type':'message_stream_complete','conversation_id':CID},
+                ]
+                for record in records:
+                    self.emit('eventSourceMessageReceived',requestId='actual',eventName='message',data=json.dumps(record))
+                self.emit('eventSourceMessageReceived',requestId='actual',eventName='message',data='[DONE]')
+                self.emit('loadingFailed',requestId='actual',errorText='net::ERR_ABORTED',canceled=True)
+        d=SSEDriver()
+        self.assertEqual((await send_and_read_network(d,'x',2))['text'],'42')
+        self.assertEqual(d.sends,1)
+        self.assertNotIn('Network.getResponseBody',d.calls)
+
+    async def test_partial_stream_cancel_is_never_success(self):
+        d=Driver(stream=True,fail='network',body=payload(complete=False))
+        with self.assertRaisesRegex(StreamError,'CDP_RESPONSE_NETWORK_FAILED'):
+            await send_and_read_network(d,'x',2)
+        self.assertEqual(d.sends,1)
+
+    async def test_incremental_stream_preserves_buffer_order(self):
+        d=Driver(stream=True)
+        self.assertEqual((await send_and_read_network(d,'x',2))['text'],'정답 42')
+        self.assertNotIn('Network.getResponseBody',d.calls)
+
     async def test_no_send(self):
         with self.assertRaisesRegex(StreamError,'CDP_SEND_NOT_OBSERVED'):
             await send_and_read_network(Driver(fail='no_send'),'x',.03)
