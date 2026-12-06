@@ -425,9 +425,10 @@ jobs:
                               c.execute("UPDATE collection_attempt SET result='BLOCKED',error_code=?,finished_at=? WHERE attempt_id=?",(failure,utc(),aid))
                   except Exception as e:
                       failure=str(e) if type(e) is RuntimeError else type(e).__name__
+                      stage_traceback=traceback.format_exc()[-3000:]
                       if not list_saved:q.finish_failure(c,job,failure)
                   finally:
-                      emit("V10_STAGE_END",list_saved=list_saved,detail_result=detail_result,error=failure,response_errors=g.errors)
+                      emit("V10_STAGE_END",list_saved=list_saved,detail_result=detail_result,error=failure,response_errors=g.errors,stage_traceback=locals().get("stage_traceback"))
               q.verify(c);after=counts(c)
               emit("V10_RESULT",before=before,after=after,delta={k:after[k]-before[k] for k in before},queue=q.metrics(c),error=failure,integrity="ok",scope="one category sample")
               assert list_saved,"LIST_STAGE_NOT_CONFIRMED"
