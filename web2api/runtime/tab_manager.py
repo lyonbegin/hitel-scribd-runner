@@ -86,6 +86,35 @@ class RoomTab:
         if cid is None:proof['bootstrap_request_context']=result['bootstrap_request_context']
         return proof
 
+    async def delete_verified(self,cid):
+        """Delete only the bound conversation, and verify it is inaccessible."""
+        self.assert_target()
+        if cid!=self.conversation_id or not ID.fullmatch(cid):
+            raise RuntimeError('ROOM_DELETE_CONVERSATION_MISMATCH')
+        async def lookup():
+            self.assert_target()
+            token=await self.driver.ensure_token()
+            raw=await self.driver._js_with_data_strict(
+                """(async () => {
+                const r=await fetch('/backend-api/conversation/'+encodeURIComponent(__D.cid),{
+                    headers:{Authorization:'Bearer '+__D.token},cache:'no-store'});
+                let id=null;
+                if(r.ok){const j=await r.json();id=j.conversation_id||j.id||null;}
+                return JSON.stringify({status:r.status,id});
+                })()""",{'cid':cid,'token':token})
+            return json.loads(raw)
+        before=await lookup()
+        if before.get('status')!=200 or before.get('id')!=cid:
+            raise RuntimeError('ROOM_DELETE_PREFLIGHT_FAILED')
+        if not await self.driver.delete_conversation(cid):
+            raise RuntimeError('ROOM_DELETE_UPSTREAM_FAILED')
+        for attempt in range(3):
+            after=await lookup()
+            if after.get('status') in (404,410):return
+            if after.get('status')!=200:break
+            if attempt<2:await asyncio.sleep(.5)
+        raise RuntimeError('ROOM_DELETE_NOT_VERIFIED')
+
     async def live_targets(self):
         def live():
             with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/json/list',timeout=5) as response:

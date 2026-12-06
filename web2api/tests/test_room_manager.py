@@ -8,6 +8,7 @@ import urllib.error
 from pathlib import Path
 from fastapi.testclient import TestClient
 from runtime.room_manager import RoomManager, BOOTSTRAP_PROMPT
+from runtime.room_delete import issue
 from runtime.worker import save
 from server.app import create_app, PREFIX
 
@@ -17,7 +18,7 @@ ROOT=PREFIX+'/isolated/tasks/'+TASK
 class Tabs:
     def __init__(self):
         self.live={}; self.events=[]; self.gates={}; self.active=set(); self.peak=0
-        self.fail=set(); self.open_fail=set(); self.sent=[]; self.bootstraps=[]
+        self.fail=set(); self.open_fail=set(); self.sent=[]; self.bootstraps=[]; self.delete_fail=set()
     def factory(self,rid):
         pool=self
         class Tab:
@@ -52,7 +53,13 @@ class Tabs:
                             **({'bootstrap_request_context':{'path':'/backend-api/f/conversation','mime':'text/event-stream','body_observed':True,'body_decoded':True,'model':'gpt-6-2','request_user_message_id':uuid.uuid4().hex}} if text==BOOTSTRAP_PROMPT else {})}
                 finally:
                     pool.active.remove(rid);pool.events.append(('end',rid,text))
+            async def delete_verified(self,cid):
+                self.assert_target()
+                assert self.cid==cid
+                pool.events.append(('delete',rid,cid))
+                if rid in pool.delete_fail:raise RuntimeError('TEST_DELETE_UNVERIFIED')
             async def close(self):
+                pool.events.append(('close',rid,self.cid))
                 if pool.live.get(rid)==self.target_id:pool.live.pop(rid,None)
                 self.target_id=None
             async def close_existing(self):
@@ -72,7 +79,7 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         if r.status_code>=400:raise urllib.error.HTTPError(path,r.status_code,r.text,None,None)
         return r.json()
     async def start(self):
-        self.manager=RoomManager(self.path/'journal',self.call,self.tabs.factory,lambda:True)
+        self.manager=RoomManager(self.path/'journal',self.call,self.tabs.factory,lambda:True,db_path=self.path/'db')
         self.runner=asyncio.create_task(self.manager.run())
         await self.until(lambda: self.manager.revision)
     async def stop(self):
@@ -104,6 +111,44 @@ class ManagerTests(unittest.IsolatedAsyncioTestCase):
         return await self.until(check)
     async def room(self,j):
         return await self.api(ROOT+'/rooms/'+j['room_id'])
+    async def test_delete_requires_room_grant_and_verification(self):
+        await self.start()
+        a=await self.submit('delete-a','a');b=await self.submit('delete-b','b')
+        await self.result(a);await self.result(b)
+        room=await self.room(a);other=await self.room(b)
+        rid=room['room_id'];cid=room['conversation_id'];route=ROOT+'/rooms/'+rid+'/delete'
+        token=issue(self.path/'db',TASK,rid,cid)
+        self.assertEqual(self.client.post(route,json={'conversation_id':cid,'authorization':'x'*43}).status_code,403)
+        self.assertEqual(self.client.post(ROOT+'/rooms/'+other['room_id']+'/delete',json={'conversation_id':other['conversation_id'],'authorization':token}).status_code,403)
+        accepted=await self.api(route,{'conversation_id':cid,'authorization':token})
+        self.assertEqual(accepted['lifecycle'],'deleting')
+        async def done():
+            v=await self.room(a)
+            return v if v['lifecycle']=='deleted' else None
+        final=await self.until(done)
+        self.assertEqual(final['deletion_state'],'deleted')
+        self.assertIsNone(final['target_id'])
+        self.assertLess(self.tabs.events.index(('delete',rid,cid)),self.tabs.events.index(('close',rid,cid)))
+        self.assertIn(other['room_id'],self.tabs.live)
+        self.assertEqual(self.client.post(route,json={'conversation_id':cid,'authorization':token}).status_code,409)
+        self.assertEqual(self.client.post(ROOT+'/rooms/'+rid+'/reopen',json={}).status_code,409)
+    async def test_delete_uncertain_retains_tab_and_does_not_repeat(self):
+        await self.start()
+        a=await self.submit('uncertain-delete','a');await self.result(a)
+        room=await self.room(a);rid=room['room_id'];cid=room['conversation_id']
+        self.tabs.delete_fail.add(rid)
+        token=issue(self.path/'db',TASK,rid,cid)
+        await self.api(ROOT+'/rooms/'+rid+'/delete',{'conversation_id':cid,'authorization':token})
+        async def failed():
+            v=await self.room(a)
+            return v if v['deletion_state']=='uncertain' else None
+        await self.until(failed)
+        await self.api('/worker/manager/wake',{})
+        await asyncio.sleep(.15)
+        self.assertIn(rid,self.tabs.live)
+        self.assertEqual(self.tabs.events.count(('delete',rid,cid)),1)
+        self.assertNotIn(('close',rid,cid),self.tabs.events)
+
     async def test_room_bootstraps_without_user_job_and_persists_parent(self):
         await self.start()
         created=await self.api(ROOT+'/rooms',{'room_name':'A'})

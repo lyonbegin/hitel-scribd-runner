@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 from runtime.worker import Worker, call, LOCAL, save, single_worker, ready
 from runtime.tab_manager import RoomTab
+from runtime.room_delete import transition
 
 LOG=logging.getLogger('hitel.rooms')
 BOOTSTRAP_PROMPT='This is a room initialization check. Reply with exactly READY.'
@@ -23,8 +24,9 @@ class Slot:
     failures:int=0
 
 class RoomManager:
-    def __init__(self,root,call_fn=call,tab_factory=RoomTab,browser_ready=None):
+    def __init__(self,root,call_fn=call,tab_factory=RoomTab,browser_ready=None,db_path=None):
         self.root=Path(root);self.root.mkdir(mode=0o700,parents=True,exist_ok=True)
+        self.db_path=Path(db_path or os.environ.get("HITEL_DB","/data/hitel.sqlite3"))
         self.call=call_fn
         self.focus_lock=asyncio.Lock()
         self.tab_factory=(lambda rid:RoomTab(rid,focus_lock=self.focus_lock)) if tab_factory is RoomTab else tab_factory
@@ -63,7 +65,10 @@ class RoomManager:
             await asyncio.to_thread(journal.recover,slot.room_id)
             while not self.stopping:
                 current=await self.view(room)
-                if current['lifecycle']=='closed':return
+                if current['lifecycle']=='deleting':
+                    await self.delete_room(slot,current)
+                    return
+                if current['lifecycle'] in ('closed','deleted'):return
                 pending=current['counts'].get('queued',0)
                 if current['lifecycle']=='closing' and not pending and not current['counts'].get('running',0):
                     await self.report(room,'closing',slot.tab.target_id if slot.tab else None)
@@ -133,6 +138,43 @@ class RoomManager:
             try:await self.report(room,'error',slot.tab.target_id if slot.tab else None,kind)
             except Exception:LOG.warning('ROOM_REPORT_FAILED room=%s',slot.room_id)
 
+    async def delete_room(self,slot,room):
+        cid=room['conversation_id']
+        state=room['deletion_state']
+        async def change(old,new):
+            await asyncio.to_thread(transition,self.db_path,slot.room_id,cid,old,new)
+        if state=='queued':
+            try:
+                if slot.tab is None:
+                    if not await asyncio.to_thread(self.browser_ready):
+                        raise RuntimeError('BROWSER_NOT_READY')
+                    slot.tab=self.tab_factory(slot.room_id)
+                    await slot.tab.open(cid)
+                    await self.report(room,'opening',slot.tab.target_id)
+                slot.tab.assert_target()
+                await change('queued','attempted')
+                state='attempted'
+                await slot.tab.delete_verified(cid)
+                await change('attempted','upstream_deleted')
+                state='upstream_deleted'
+            except asyncio.CancelledError:raise
+            except Exception:
+                LOG.warning('ROOM_DELETE_UNCERTAIN room=%s',slot.room_id)
+                try:await change(state,'uncertain')
+                except Exception:LOG.warning('ROOM_DELETE_STATE_UPDATE_FAILED room=%s',slot.room_id)
+                return
+        if state=='upstream_deleted':
+            try:
+                if slot.tab is None:
+                    tab=self.tab_factory(slot.room_id)
+                    await tab.close_existing()
+                else:await self.retire_tab(slot)
+                await change('upstream_deleted','deleted')
+                LOG.info('ROOM_DELETE_VERIFIED room=%s',slot.room_id)
+            except Exception:
+                LOG.warning('ROOM_DELETE_CLOSE_RETRY room=%s',slot.room_id)
+                slot.retry_at=time.monotonic()+2
+
     async def execute(self,journal,slot,room,job):
         path=journal.path(job)
         if path.exists():raise RuntimeError('JOURNAL_CONFLICT')
@@ -171,6 +213,8 @@ class RoomManager:
             if room.get('bootstrap_state') in ('attempted','uncertain') and room['lifecycle']=='open':continue
             active=(room['lifecycle']=='closing' and (room.get('enabled',True) or not room['counts'].get('queued',0))) or (room.get('enabled',True) and
                     (slot.tab is None or room['counts'].get('queued',0)))
+            if room['lifecycle']=='deleting':
+                active=room.get('deletion_state') in ('queued','upstream_deleted')
             if active:
                 slot.actor=asyncio.create_task(self.run_room(slot,room))
                 slot.actor.add_done_callback(self.actor_done)

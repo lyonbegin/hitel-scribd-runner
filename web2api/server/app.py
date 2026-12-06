@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, HTMLResponse
 from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, ConfigDict
+from runtime.room_delete import schema as deletion_schema, consume as consume_delete
 
 PREFIX='/integrations/v1/public'
 TASK=re.compile(r'^[a-z][a-z0-9-]{2,63}$')
@@ -67,6 +68,7 @@ def create_app(db_path=None, allow_fixture=False):
             message_id TEXT, updated REAL NOT NULL);""")
         if "request_context" not in {r[1] for r in c.execute("PRAGMA table_info(room_bootstrap)")}:
             c.execute("ALTER TABLE room_bootstrap ADD COLUMN request_context TEXT")
+        deletion_schema(c)
         # History-only rooms remain closed until explicitly used. Preserve every
         # accepted pending job during migration and never pre-open old test tabs.
         c.execute("""INSERT OR IGNORE INTO rooms(room_id,task_id,room_name,lifecycle,runtime_state,updated)
@@ -76,7 +78,7 @@ def create_app(db_path=None, allow_fixture=False):
     # The static dashboard is hosted separately; only its room and request API
     # routes are eligible for CORS. Worker/admin endpoints are not exposed by it.
     dashboard_origins=[x.strip() for x in os.environ.get('HITEL_PAGES_ORIGINS','https://lyonbegin.github.io').split(',') if x.strip()]
-    dashboard_paths=re.compile(r'^/integrations/v1/public/(?:isolated/tasks/[a-z0-9-]+/(?:status|chat|rooms(?:/[A-Za-z0-9_-]+(?:/(?:queue|close|reopen))?)?)|requests/[A-Za-z0-9_-]+)$')
+    dashboard_paths=re.compile(r'^/integrations/v1/public/(?:isolated/tasks/[a-z0-9-]+/(?:status|chat|rooms(?:/[A-Za-z0-9_-]+(?:/(?:queue|close|reopen|delete))?)?)|requests/[A-Za-z0-9_-]+)$')
     class DashboardCORS:
         def __init__(self,app):
             self.app=app
@@ -133,16 +135,19 @@ def create_app(db_path=None, allow_fixture=False):
         out=dict(row)
         out['conversation_id'],out['last_message_id'],out['bootstrap_state']=room_transition(c,row)
         out['bootstrap_request_context']=bootstrap_context(c,row['room_id'])
+        out['deletion_state']=None
+        deletion=c.execute('SELECT state FROM room_deletions WHERE room_id=?',(row['room_id'],)).fetchone()
+        if deletion:out['deletion_state']=deletion[0]
         out['counts']={r[0]:r[1] for r in c.execute('SELECT status,count(*) FROM jobs WHERE task_id=? AND room_id=? GROUP BY status',(row['task_id'],row['room_id']))}
         return out
     def ensure_room(c,task,name):
         room=room_key(task,name)
         row=c.execute('SELECT * FROM rooms WHERE room_id=?',(room,)).fetchone()
-        if row and row['lifecycle']=='closing': raise HTTPException(409,'Room is closing')
+        if row and row['lifecycle'] in ('closing','deleting','deleted'): raise HTTPException(409,'Room is closing or deleted; use a new name')
         if row and room_transition(c,row)[2]=='uncertain':
             raise HTTPException(409,'Room bootstrap requires reconciliation')
         if not row or row['lifecycle']=='closed':
-            if c.execute("SELECT count(*) FROM rooms WHERE lifecycle!='closed'").fetchone()[0]>=max_rooms:
+            if c.execute("SELECT count(*) FROM rooms WHERE lifecycle NOT IN ('closed','deleted')").fetchone()[0]>=max_rooms:
                 raise HTTPException(429,'Room capacity reached; close an idle room first')
             c.execute("""INSERT INTO rooms(room_id,task_id,room_name,lifecycle,runtime_state,updated)
                 VALUES(?,?,?,'open','pending',?) ON CONFLICT(room_id) DO UPDATE SET
@@ -153,6 +158,10 @@ def create_app(db_path=None, allow_fixture=False):
         model_config=ConfigDict(extra='forbid')
         room_name:str=Field(min_length=1,max_length=160)
         create_only:bool=False
+    class DeleteRoom(BaseModel):
+        model_config=ConfigDict(extra='forbid')
+        conversation_id:str=Field(pattern=r'^[A-Za-z0-9_-]{8,128}$')
+        authorization:str=Field(min_length=40,max_length=80)
     class RoomUpdate(BaseModel):
         model_config=ConfigDict(extra='forbid')
         task_id:str
@@ -330,6 +339,22 @@ def create_app(db_path=None, allow_fixture=False):
             out=room_view(c,get_room(c,task,room))
         wake_worker()
         return out
+    @app.post(PREFIX+'/isolated/tasks/{task}/rooms/{room}/delete',status_code=202)
+    def delete_room(task:str,room:str,b:DeleteRoom):
+        task_id(task)
+        with db(True) as c:
+            row=get_room(c,task,room)
+            if (row['lifecycle'] not in ('open','closed') or room_conversation(c,row)!=b.conversation_id
+                    or conversation_owned_elsewhere(c,b.conversation_id,room)):
+                raise HTTPException(409,'Room or conversation changed')
+            if c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','running')",(room,)).fetchone():
+                raise HTTPException(409,'Room has active work')
+            if not consume_delete(c,room,b.conversation_id,b.authorization):
+                raise HTTPException(403,'Room deletion authorization invalid or expired')
+            c.execute("UPDATE rooms SET lifecycle='deleting',updated=? WHERE room_id=?",(time.time(),room))
+            out=room_view(c,get_room(c,task,room))
+        wake_worker()
+        return out
     @app.post('/worker/manager/snapshot')
     def manager_snapshot(after:str='',wait_seconds:float=Query(15,ge=0,le=20)):
         # The manager is the only browser owner; one long wait for all rooms.
@@ -341,7 +366,7 @@ def create_app(db_path=None, allow_fixture=False):
                 queue_changed.wait(max(0,deadline-time.monotonic()))
             with db() as c:
                 rows=c.execute("""SELECT r.*,t.enabled FROM rooms r JOIN tasks t ON t.id=r.task_id
-                    WHERE r.lifecycle!='closed' ORDER BY r.updated,r.room_id""").fetchall()
+                    WHERE r.lifecycle NOT IN ('closed','deleted') ORDER BY r.updated,r.room_id""").fetchall()
                 return {'revision':f'{epoch}:{revision}','rooms':[room_view(c,r) for r in rows]}
     @app.post('/worker/manager/room')
     def manager_room(b:RoomUpdate):
@@ -353,7 +378,7 @@ def create_app(db_path=None, allow_fixture=False):
                 if row['lifecycle']!='closing' or c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','running')",(b.room_id,)).fetchone():
                     raise HTTPException(409,'Cannot close room with active work')
                 c.execute("UPDATE rooms SET lifecycle='closed',runtime_state='closed',target_id=NULL,error=NULL,updated=? WHERE room_id=?",(time.time(),b.room_id))
-            elif row['lifecycle']!='closed':
+            elif row['lifecycle'] not in ('closed','deleted'):
                 try:
                     c.execute("UPDATE rooms SET runtime_state=?,target_id=?,error=?,updated=? WHERE room_id=?",
                         (b.runtime_state,b.target_id,b.error,time.time(),b.room_id))
@@ -425,7 +450,9 @@ def create_app(db_path=None, allow_fixture=False):
     def manager_reset():
         # On startup the driver registry, not stale SQLite target IDs, is the authority.
         with db(True) as c:
-            c.execute("UPDATE rooms SET target_id=NULL,runtime_state='pending',error=NULL WHERE lifecycle!='closed'")
+            c.execute("UPDATE rooms SET target_id=NULL,runtime_state='pending',error=NULL WHERE lifecycle NOT IN ('closed','deleted')")
+            c.execute("UPDATE room_deletions SET state='uncertain',updated=? WHERE state='attempted'",(time.time(),))
+            c.execute("UPDATE rooms SET runtime_state='error',error='ROOM_DELETE_UNCERTAIN' WHERE lifecycle='deleting' AND room_id IN (SELECT room_id FROM room_deletions WHERE state='uncertain')")
             c.execute("UPDATE room_bootstrap SET state='uncertain',updated=? WHERE state='attempted'",(time.time(),))
             c.execute("UPDATE jobs SET status='failed',error='ROOM_BOOTSTRAP_UNCERTAIN',updated=? WHERE status='queued' AND room_id IN (SELECT room_id FROM room_bootstrap WHERE state='uncertain')",(time.time(),))
             c.execute("UPDATE rooms SET runtime_state='error',error='ROOM_BOOTSTRAP_UNCERTAIN' WHERE lifecycle='open' AND room_id IN (SELECT room_id FROM room_bootstrap WHERE state='uncertain')")
@@ -474,7 +501,7 @@ def create_app(db_path=None, allow_fixture=False):
                 room=get_room(c,b.task_id,b.room_id)
                 if os.environ.get('HITEL_ROOM_MANAGER')=='1' and room_transition(c,room)[2]!='complete':
                     return {'job':None,'reason':'bootstrap_not_complete'}
-                if room['lifecycle']=='closed': return {'job':None,'reason':'room_closed'}
+                if room['lifecycle'] in ('closed','deleting','deleted'): return {'job':None,'reason':'room_closed'}
                 if c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='running' LIMIT 1",(b.room_id,)).fetchone(): return {'job':None,'reason':'active_room'}
                 r=c.execute("SELECT j.* FROM jobs j JOIN tasks t ON t.id=j.task_id WHERE j.status='queued' AND t.enabled=1 AND j.task_id=? AND j.room_id=? ORDER BY j.created,j.rowid LIMIT 1",(b.task_id,b.room_id)).fetchone()
             else:
