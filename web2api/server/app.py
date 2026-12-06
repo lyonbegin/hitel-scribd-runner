@@ -58,7 +58,11 @@ def create_app(db_path=None, allow_fixture=False):
           lifecycle TEXT NOT NULL, runtime_state TEXT NOT NULL, target_id TEXT,
           error TEXT, updated REAL NOT NULL, UNIQUE(task_id,room_name));
           CREATE UNIQUE INDEX IF NOT EXISTS room_target_unique ON rooms(target_id) WHERE target_id IS NOT NULL;
-          CREATE INDEX IF NOT EXISTS room_lifecycle ON rooms(lifecycle,task_id);""")
+          CREATE INDEX IF NOT EXISTS room_lifecycle ON rooms(lifecycle,task_id);
+          CREATE TABLE IF NOT EXISTS room_bootstrap(
+            room_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL,
+            state TEXT NOT NULL, conversation_id TEXT UNIQUE,
+            message_id TEXT, updated REAL NOT NULL);""")
         # History-only rooms remain closed until explicitly used. Preserve every
         # accepted pending job during migration and never pre-open old test tabs.
         c.execute("""INSERT OR IGNORE INTO rooms(room_id,task_id,room_name,lifecycle,runtime_state,updated)
@@ -80,15 +84,26 @@ def create_app(db_path=None, allow_fixture=False):
             obj.update(result_length_bytes=len(raw),result_sha256=hashlib.sha256(raw).hexdigest())
             if len(raw)<=65536: obj['result_text']=result
         return obj
-    def room_conversation(c,r):
-        # A successful, proved turn is the durable room binding. Never infer
-        # it from whichever conversation happens to be open in the browser.
-        old=c.execute("""SELECT upstream_conversation_id FROM jobs
+    def room_transition(c,r):
+        # The most recent proved user turn supersedes the verified startup turn.
+        old=c.execute("""SELECT upstream_conversation_id,upstream_response_id FROM jobs
           WHERE task_id=? AND room_id=? AND status='completed'
           AND source='authorized_web2' AND sent=1 AND observed=1
           AND upstream_conversation_id IS NOT NULL AND upstream_response_id IS NOT NULL
           ORDER BY created DESC,rowid DESC LIMIT 1""",(r['task_id'],r['room_id'])).fetchone()
-        return old[0] if old else None
+        if old:
+            return old[0],old[1].removeprefix('chatcmpl-'),'complete'
+        b=c.execute('SELECT * FROM room_bootstrap WHERE room_id=?',(r['room_id'],)).fetchone()
+        if b and b['state']=='complete':
+            return b['conversation_id'],b['message_id'],'complete'
+        return None,None,b['state'] if b else 'pending'
+    def room_conversation(c,r):
+        return room_transition(c,r)[0]
+    def conversation_owned_elsewhere(c,cid,room_id):
+        return bool(c.execute("""SELECT 1 FROM jobs WHERE status='completed'
+                  AND upstream_conversation_id=? AND room_id!=? LIMIT 1""",(cid,room_id)).fetchone()
+             or c.execute("""SELECT 1 FROM room_bootstrap WHERE state='complete'
+                  AND conversation_id=? AND room_id!=? LIMIT 1""",(cid,room_id)).fetchone())
     def room_key(task,name):
         return 'room_'+hashlib.sha256(json.dumps([task,name],ensure_ascii=False).encode()).hexdigest()[:32]
     def get_room(c,task,room):
@@ -97,13 +112,15 @@ def create_app(db_path=None, allow_fixture=False):
         return row
     def room_view(c,row):
         out=dict(row)
-        out['conversation_id']=room_conversation(c,row)
+        out['conversation_id'],out['last_message_id'],out['bootstrap_state']=room_transition(c,row)
         out['counts']={r[0]:r[1] for r in c.execute('SELECT status,count(*) FROM jobs WHERE task_id=? AND room_id=? GROUP BY status',(row['task_id'],row['room_id']))}
         return out
     def ensure_room(c,task,name):
         room=room_key(task,name)
         row=c.execute('SELECT * FROM rooms WHERE room_id=?',(room,)).fetchone()
         if row and row['lifecycle']=='closing': raise HTTPException(409,'Room is closing')
+        if row and room_transition(c,row)[2]=='uncertain':
+            raise HTTPException(409,'Room bootstrap requires reconciliation')
         if not row or row['lifecycle']=='closed':
             if c.execute("SELECT count(*) FROM rooms WHERE lifecycle!='closed'").fetchone()[0]>=max_rooms:
                 raise HTTPException(429,'Room capacity reached; close an idle room first')
@@ -122,6 +139,14 @@ def create_app(db_path=None, allow_fixture=False):
         runtime_state:str=Field(pattern=r'^(pending|opening|ready|running|error|closing|closed)$')
         target_id:str|None=None
         error:str|None=None
+    class Bootstrap(BaseModel):
+        model_config=ConfigDict(extra='forbid')
+        task_id:str
+        room_id:str
+        target_id:str
+        attempt_id:str
+        conversation_id:str|None=None
+        message_id:str|None=None
     class Submit(BaseModel):
         model_config=ConfigDict(extra='forbid')
         request_id:str=Field(min_length=8,max_length=128)
@@ -268,6 +293,53 @@ def create_app(db_path=None, allow_fixture=False):
             out=room_view(c,get_room(c,b.task_id,b.room_id))
         wake_worker()
         return out
+    @app.post('/worker/manager/bootstrap/start')
+    def bootstrap_start(b:Bootstrap):
+        if not RID.fullmatch(b.attempt_id):raise HTTPException(422,'Invalid bootstrap attempt')
+        with db(True) as c:
+            room=get_room(c,b.task_id,b.room_id)
+            if room['target_id']!=b.target_id or room['lifecycle']!='open':
+                raise HTTPException(409,'Bootstrap target mismatch')
+            cid,mid,state=room_transition(c,room)
+            if state!='pending':raise HTTPException(409,'Bootstrap already started')
+            if c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='running'",(b.room_id,)).fetchone():
+                raise HTTPException(409,'Active user job')
+            c.execute("INSERT INTO room_bootstrap VALUES(?,?,'attempted',NULL,NULL,?)",
+                      (b.room_id,b.attempt_id,time.time()))
+        return {'ok':True}
+    @app.post('/worker/manager/bootstrap/complete')
+    def bootstrap_complete(b:Bootstrap):
+        if not RID.fullmatch(b.conversation_id or '') or not RID.fullmatch(b.message_id or ''):
+            raise HTTPException(422,'Missing verified startup identities')
+        with db(True) as c:
+            room=get_room(c,b.task_id,b.room_id)
+            row=c.execute('SELECT * FROM room_bootstrap WHERE room_id=?',(b.room_id,)).fetchone()
+            if not row or row['attempt_id']!=b.attempt_id or room['target_id']!=b.target_id:
+                raise HTTPException(409,'Bootstrap identity mismatch')
+            if row['state']=='complete':
+                if row['conversation_id']!=b.conversation_id or row['message_id']!=b.message_id:
+                    raise HTTPException(409,'Immutable bootstrap mismatch')
+                return room_view(c,room)
+            if row['state']!='attempted' or conversation_owned_elsewhere(c,b.conversation_id,b.room_id):
+                raise HTTPException(409,'Bootstrap conversation ownership conflict')
+            c.execute("UPDATE room_bootstrap SET state='complete',conversation_id=?,message_id=?,updated=? WHERE room_id=?",
+                      (b.conversation_id,b.message_id,time.time(),b.room_id))
+            out=room_view(c,room)
+        wake_worker()
+        return out
+    @app.post('/worker/manager/bootstrap/fail')
+    def bootstrap_fail(b:Bootstrap):
+        with db(True) as c:
+            room=get_room(c,b.task_id,b.room_id)
+            row=c.execute('SELECT * FROM room_bootstrap WHERE room_id=?',(b.room_id,)).fetchone()
+            if not row or row['attempt_id']!=b.attempt_id:
+                raise HTTPException(409,'Bootstrap identity mismatch')
+            if row['state']=='attempted':
+                c.execute("UPDATE room_bootstrap SET state='uncertain',updated=? WHERE room_id=?",(time.time(),b.room_id))
+                c.execute("UPDATE jobs SET status='failed',error='ROOM_BOOTSTRAP_UNCERTAIN',updated=? WHERE room_id=? AND status='queued'",(time.time(),b.room_id))
+            out=room_view(c,room)
+        wake_worker()
+        return out
     @app.post('/worker/manager/wake')
     def manager_wake():
         wake_worker()
@@ -277,6 +349,9 @@ def create_app(db_path=None, allow_fixture=False):
         # On startup the driver registry, not stale SQLite target IDs, is the authority.
         with db(True) as c:
             c.execute("UPDATE rooms SET target_id=NULL,runtime_state='pending',error=NULL WHERE lifecycle!='closed'")
+            c.execute("UPDATE room_bootstrap SET state='uncertain',updated=? WHERE state='attempted'",(time.time(),))
+            c.execute("UPDATE jobs SET status='failed',error='ROOM_BOOTSTRAP_UNCERTAIN',updated=? WHERE status='queued' AND room_id IN (SELECT room_id FROM room_bootstrap WHERE state='uncertain')",(time.time(),))
+            c.execute("UPDATE rooms SET runtime_state='error',error='ROOM_BOOTSTRAP_UNCERTAIN' WHERE lifecycle='open' AND room_id IN (SELECT room_id FROM room_bootstrap WHERE state='uncertain')")
         wake_worker()
         return {'ok':True}
     @app.get(PREFIX+'/requests/{req}')
@@ -320,6 +395,8 @@ def create_app(db_path=None, allow_fixture=False):
             c.execute("UPDATE jobs SET status='failed',error='CLAIM_TIMEOUT',updated=? WHERE status='running' AND updated<?",(now,now-1200))
             if b.room_id:
                 room=get_room(c,b.task_id,b.room_id)
+                if os.environ.get('HITEL_ROOM_MANAGER')=='1' and room_transition(c,room)[2]!='complete':
+                    return {'job':None,'reason':'bootstrap_not_complete'}
                 if room['lifecycle']=='closed': return {'job':None,'reason':'room_closed'}
                 if c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='running' LIMIT 1",(b.room_id,)).fetchone(): return {'job':None,'reason':'active_room'}
                 r=c.execute("SELECT j.* FROM jobs j JOIN tasks t ON t.id=j.task_id WHERE j.status='queued' AND t.enabled=1 AND j.task_id=? AND j.room_id=? ORDER BY j.created,j.rowid LIMIT 1",(b.task_id,b.room_id)).fetchone()
@@ -331,7 +408,7 @@ def create_app(db_path=None, allow_fixture=False):
             if not r: return {'job':None}
             cid=uuid.uuid4().hex
             c.execute("UPDATE jobs SET status='running',claim_id=?,updated=? WHERE job_id=?",(cid,now,r['job_id']))
-            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid,'upstream_conversation_id':room_conversation(c,r),'queue_wait_ms':max(0,round((now-r['created'])*1000))}}
+            return {'job':{k:r[k] for k in ('job_id','request_id','task_id','room_id','room_name','text')}|{'claim_id':cid,'upstream_conversation_id':room_conversation(c,r),'parent_message_id':room_transition(c,r)[1],'queue_wait_ms':max(0,round((now-r['created'])*1000))}}
     @app.post('/worker/recover')
     def recover(b:Claim):
         """Called by the single worker between attempts, never during a POST.
@@ -364,9 +441,7 @@ def create_app(db_path=None, allow_fixture=False):
                 expected=room_conversation(c,r)
                 if expected and b.upstream_conversation_id!=expected:
                     raise HTTPException(409,'Room conversation identity mismatch')
-                if c.execute("""SELECT 1 FROM jobs WHERE status='completed'
-                    AND upstream_conversation_id=? AND (task_id!=? OR room_id!=?) LIMIT 1""",
-                    (b.upstream_conversation_id,r['task_id'],r['room_id'])).fetchone():
+                if conversation_owned_elsewhere(c,b.upstream_conversation_id,r['room_id']):
                     raise HTTPException(409,'Conversation belongs to another room')
             c.execute("UPDATE jobs SET status='completed',result=?,source=?,upstream_conversation_id=?,upstream_response_id=?,sent=1,observed=1,error=NULL,updated=? WHERE job_id=?",(b.result_text,b.source,b.upstream_conversation_id,b.upstream_response_id,time.time(),job))
             reply=proof(fetch(c,'job_id',job))
