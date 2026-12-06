@@ -29,7 +29,7 @@ jobs:
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
-          echo "STATUS_REVISION_20261206H_VERIFY_PAGINATION_PATCH"
+          echo "STATUS_REVISION_20261206I_FRESH_LIVE_STATE"
           echo "LOCK_OWNER_DIAGNOSTIC"
           /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
           echo "OPS_LOCK_OWNER_DIAGNOSTIC"
