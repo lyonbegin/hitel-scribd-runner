@@ -210,8 +210,14 @@ jobs:
                       for i,e in enumerate(raw if isinstance(raw,list) else [raw]):
                           if not isinstance(e,dict):continue
                           op=obj(ops[i]) if i<len(ops) else {}
-                          inp=obj(obj(op.get("variables")).get("input"))
-                          meta={k:inp[k] for k in ("query","start","display") if type(inp.get(k)) in (str,int)}
+                          variables=obj(op.get("variables"))
+                          inp=obj(variables.get("input")) or variables
+                          meta={}
+                          for field,aliases in (("query",("query","keyword","searchQuery","q","text")),("start",("start","offset","pageOffset")),("display",("display","count","size"))):
+                              for alias in aliases:
+                                  value=inp.get(alias)
+                                  if type(value) in (str,int):
+                                      meta[field]=value;break
                           for k,v in obj(e.get("data")).items():
                               # Store only narrow business-level fields, no reviewer/user/account payload.
                               if self.phase=="detail" and k in w.ROOTS:
@@ -293,46 +299,76 @@ jobs:
                   if len(pages)!=1:
                       emit("COLLECTOR_WAITING_MAP_TAB",count=len(pages));return False
               return True
-          def wait_for_list_event(g,query,offset,start_index,timeout=20):
+          def wait_for_list_event(g,query,offset,start_index,timeout=20,allow_missing_meta=False):
               deadline=time.monotonic()+timeout
               roots=("placeList","restaurants","openingRestaurants")
               while time.monotonic()<deadline:
                   g.check()
-                  matches=[e for e in g.events[start_index:] if e["phase"]=="search" and e["root"] in roots and e["meta"].get("query")==query and e["meta"].get("start")==offset and isinstance(obj(obj(e["value"]).get("businesses")).get("items"),list)]
+                  matches=[]
+                  for e in g.events[start_index:]:
+                      if e["phase"]!="search" or e["root"] not in roots:continue
+                      meta=e["meta"]
+                      if meta.get("query") not in (query,None):continue
+                      if meta.get("start")!=offset and not (allow_missing_meta and meta.get("start") is None):continue
+                      if not isinstance(obj(obj(e["value"]).get("businesses")).get("items"),list):continue
+                      matches.append(e)
                   if matches:return matches
                   g.page.wait_for_timeout(250)
               return []
           def click_page_control(frame,page_no):
-              matches=frame.get_by_role("button",name=str(page_no),exact=True).all()
-              eligible=[];diagnostics=[]
-              for loc in matches:
-                  try:
-                      try:loc.scroll_into_view_if_needed(timeout=4000)
+              def state_of(loc):
+                  state=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {tag:el.tagName,text:(el.innerText||'').trim(),ariaLabel:el.getAttribute('aria-label'),title:el.getAttribute('title'),className:String(el.className||''),href:el.getAttribute('href'),rect:{x:r.x,y:r.y,width:r.width,height:r.height},display:s.display,visibility:s.visibility,opacity:s.opacity,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled,html:(el.innerHTML||'').slice(0,180)}}""")
+                  state["visible"]=loc.is_visible();state["enabled"]=loc.is_enabled()
+                  return state
+              def clickable(state):
+                  return state["visible"] and state["enabled"] and state["rect"]["width"]>0 and state["rect"]["height"]>0 and state["display"]!="none" and state["visibility"]!="hidden" and state["ariaDisabled"]!="true" and not state["disabled"]
+              def click_checked(loc,state,kind):
+                  try:loc.click(timeout=10000)
+                  except Exception as click_error:
+                      current=state_of(loc)
+                      if not clickable(current):
+                          raise RuntimeError("PAGE_CONTROL_CLICK_FAILED:"+type(click_error).__name__+":"+json.dumps({"page":page_no,"kind":kind,"state":current},ensure_ascii=False))
+                      loc.evaluate("(el)=>el.click()")
+                      kind="native_dom_click_after_visibility_check"
+                  emit("V10_PAGE_CONTROL_CLICK",page=page_no,method=kind,state=state)
+              diagnostics=[]
+              for hop in range(8):
+                  matches=frame.get_by_role("button",name=str(page_no),exact=True).all()
+                  eligible=[]
+                  for loc in matches:
+                      try:
+                          try:loc.scroll_into_view_if_needed(timeout=2500)
+                          except Exception:pass
+                          state=state_of(loc);diagnostics.append(state)
+                          if clickable(state):eligible.append((loc,state))
+                      except Exception as e:diagnostics.append({"error":type(e).__name__,"detail":str(e)[:250]})
+                  if eligible:
+                      eligible.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
+                      loc,state=eligible[0]
+                      click_checked(loc,state,"playwright")
+                      return
+                  controls=frame.locator("a.mBN2s,button,a[aria-label],button[aria-label]").all()
+                  next_controls=[]
+                  for loc in controls:
+                      try:
+                          state=state_of(loc)
+                          label=" ".join(str(state.get(k) or "") for k in ("text","ariaLabel","title","className","html")).lower()
+                          if clickable(state) and re.search(r"next|다음|이후|pagination-next|page-next|chevron-right|arrow-right|›|»",label) and not re.search(r"prev|이전|chevron-left|arrow-left",label):
+                              next_controls.append((loc,state))
+                      except Exception as e:diagnostics.append({"next_error":type(e).__name__,"detail":str(e)[:200]})
+                  if not next_controls:
+                      html=[]
+                      try:
+                          for loc in frame.locator("a.mBN2s,button").all()[:20]:
+                              z=state_of(loc)
+                              html.append({k:z.get(k) for k in ("text","ariaLabel","title","className","visible","enabled","rect","html")})
                       except Exception:pass
-                      state=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {tag:el.tagName,text:(el.innerText||'').trim(),className:String(el.className||''),href:el.getAttribute('href'),rect:{x:r.x,y:r.y,width:r.width,height:r.height},display:s.display,visibility:s.visibility,opacity:s.opacity,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
-                      state["visible"]=loc.is_visible();state["enabled"]=loc.is_enabled()
-                      diagnostics.append(state)
-                      if state["visible"] and state["enabled"] and state["rect"]["width"]>0 and state["rect"]["height"]>0 and state["display"]!="none" and state["visibility"]!="hidden" and state["ariaDisabled"]!="true" and not state["disabled"]:
-                          eligible.append((loc,state))
-                  except Exception as e:
-                      diagnostics.append({"error":type(e).__name__,"detail":str(e)[:250]})
-              if not eligible:
-                  raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"+json.dumps({"page":page_no,"matches":len(matches),"eligible":0,"diagnostics":diagnostics},ensure_ascii=False))
-              # Naver can render both top and bottom pagination bars. Both are valid;
-              # choose the uppermost visible enabled control rather than requiring one DOM match.
-              eligible.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
-              loc,state=eligible[0];method="playwright"
-              try:
-                  loc.click(timeout=10000)
-              except Exception as click_error:
-                  # A visible, enabled pagination anchor can remain in CSS transition.
-                  # Use its native click only after rechecking that it is still on-screen and enabled.
-                  current=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {width:r.width,height:r.height,display:s.display,visibility:s.visibility,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
-                  if not (loc.is_visible() and loc.is_enabled() and current["width"]>0 and current["height"]>0 and current["display"]!="none" and current["visibility"]!="hidden" and current["ariaDisabled"]!="true" and not current["disabled"]):
-                      raise RuntimeError("PAGE_CONTROL_CLICK_FAILED:"+type(click_error).__name__+":"+json.dumps({"page":page_no,"state":current},ensure_ascii=False))
-                  loc.evaluate("(el)=>el.click()")
-                  method="native_dom_click_after_visibility_check"
-              emit("V10_PAGE_CONTROL_CLICK",page=page_no,method=method,state=state)
+                      raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"+json.dumps({"page":page_no,"matches":len(matches),"hop":hop,"diagnostics":diagnostics[-20:],"pagination_controls":html},ensure_ascii=False))
+                  next_controls.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
+                  loc,state=next_controls[0]
+                  click_checked(loc,state,"next_page_group")
+                  frame.page.wait_for_timeout(500)
+              raise RuntimeError("PAGE_CONTROL_GROUP_LIMIT:"+json.dumps({"page":page_no,"diagnostics":diagnostics[-20:]},ensure_ascii=False))
           def click_detail_result(loc):
               try:loc.scroll_into_view_if_needed(timeout=4000)
               except Exception:pass
@@ -397,20 +433,22 @@ jobs:
                       f=None
                       for _ in range(14):
                           g.wait(.5);frame=page.frame(name="searchIframe")
-                          if frame and urlsplit(frame.url).hostname=="pcmap.place.naver.com" and frame.locator(selector).count():f=frame;break
+                          if frame and urlsplit(frame.url).hostname=="pcmap.place.naver.com":f=frame;break
                       if not f:raise RuntimeError("LIST_FRAME_NOT_FOUND")
                       if OFFSET>1:
                           page_no=((OFFSET-1)//70)+1
                           click_start=len(g.events)
                           click_page_control(f,page_no)
-                          candidate_events=wait_for_list_event(g,query,OFFSET,click_start)
+                          active_page=f.locator("a.mBN2s.qxokY").first.inner_text(timeout=2500).strip()
+                          if active_page!=str(page_no):raise RuntimeError("PAGE_ACTIVE_NUMBER_NOT_CONFIRMED:"+json.dumps({"expected":page_no,"active":active_page}))
+                          candidate_events=wait_for_list_event(g,query,OFFSET,click_start,allow_missing_meta=True)
                           if not candidate_events:
                               emit("LIST_PAGE_RESPONSE_TIMEOUT",task=key,expected_offset=OFFSET,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start")} for e in g.events[click_start:] if e["phase"]=="search"])
                               raise RuntimeError("LIST_JSON_NOT_CONFIRMED")
                       else:
                           # Prefer the page-1 response already captured on initial load.
                           # Only use a 2 -> 1 roundtrip when the initial document emitted no matching list JSON.
-                          candidate_events=wait_for_list_event(g,query,OFFSET,0,timeout=3)
+                          candidate_events=wait_for_list_event(g,query,OFFSET,0,timeout=3,allow_missing_meta=True)
                           if candidate_events:
                               emit("V10_PAGE1_INITIAL_CAPTURE",task=key,responses=len(candidate_events))
                           else:
