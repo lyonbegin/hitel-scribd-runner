@@ -103,7 +103,8 @@ class RoomManager:
                             if not msg.startswith('chatcmpl-'):
                                 raise RuntimeError('ROOM_BOOTSTRAP_MESSAGE_INVALID')
                             await self.local('/worker/manager/bootstrap/complete',
-                                attempt|{'conversation_id':cid,'message_id':msg.removeprefix('chatcmpl-')})
+                                attempt|{'conversation_id':cid,'message_id':msg.removeprefix('chatcmpl-'),
+                                         'request_context':proof['bootstrap_request_context']})
                         except BaseException:
                             try:await self.local('/worker/manager/bootstrap/fail',attempt)
                             except Exception:LOG.warning('ROOM_BOOTSTRAP_FAILURE_REPORT_FAILED')
