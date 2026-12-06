@@ -1,4 +1,4 @@
-# pagination group navigation and category response metadata 20261206L
+# pagination group navigation and category response metadata 20261206M
 # verified Mac collector install 20261206H empty-page-and-detail-id
 name: HITEL Place continuous local list collector and watchdog install
 on:
@@ -364,7 +364,12 @@ jobs:
                               z=state_of(loc)
                               html.append({k:z.get(k) for k in ("text","ariaLabel","title","className","visible","enabled","rect","html")})
                       except Exception:pass
-                      raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"+json.dumps({"page":page_no,"matches":len(matches),"hop":hop,"diagnostics":diagnostics[-20:],"pagination_controls":html},ensure_ascii=False))
+                      pagination_html=""
+                      try:
+                          first=frame.locator("a.mBN2s").first
+                          pagination_html=first.evaluate("""el=>{let p=el;for(let i=0;i<5&&p.parentElement;i++)p=p.parentElement;return p.outerHTML.slice(0,12000)}""")
+                      except Exception as e:pagination_html="HTML_DIAGNOSTIC:"+type(e).__name__
+                      raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"+json.dumps({"page":page_no,"matches":len(matches),"hop":hop,"diagnostics":diagnostics[-20:],"pagination_controls":html,"pagination_html":pagination_html},ensure_ascii=False))
                   next_controls.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
                   loc,state=next_controls[0]
                   click_checked(loc,state,"next_page_group")
