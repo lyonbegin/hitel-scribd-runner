@@ -148,6 +148,20 @@ jobs:
                   (SELECT MAX(e.member_rows) FROM v6_list_page_evidence e WHERE e.task_id=t.task_id) AS stored_rows
                 FROM collection_task t WHERE t.kind='category_list_page_v6';
               """)
+              # Earlier diagnostic attempt added an unnecessary FK from audit sample IDs
+              # to place_identity. Some audited samples are not in the local list snapshot.
+              fk_cols={r[3] for r in c.execute("PRAGMA foreign_key_list(category_root_contract)")}
+              if "sample_place_id" in fk_cols:
+                  saved=c.execute("SELECT * FROM category_root_contract").fetchall()
+                  c.execute("DROP TABLE category_root_contract")
+                  c.execute("""CREATE TABLE category_root_contract(
+                    category TEXT PRIMARY KEY REFERENCES category_route(keyword),
+                    source_id INTEGER NOT NULL REFERENCES capture_source(source_id),
+                    list_path TEXT NOT NULL,entry_path TEXT NOT NULL,sample_place_id TEXT NOT NULL,
+                    visible_name_match INTEGER NOT NULL CHECK(visible_name_match IN (0,1)),
+                    audit_status TEXT NOT NULL,roots_json TEXT NOT NULL CHECK(json_valid(roots_json)),
+                    verified_at TEXT NOT NULL)""")
+                  c.executemany("INSERT OR REPLACE INTO category_root_contract VALUES(?,?,?,?,?,?,?,?,?)",saved)
           def metrics(c):
               return {"list_pages":dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind=? GROUP BY state",(KIND,))),
                 "detail_tasks":dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state")),
