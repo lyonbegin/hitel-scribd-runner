@@ -37,7 +37,17 @@ jobs:
           launchctl print "$DOMAIN/com.hitel.naverplace.local-operations" 2>&1 | head -n 35 || true
           echo "WATCHDOG_PROCESSES"
           pgrep -fl "[p]rogress_watchdog.py" || true
-          echo "COLLECTOR_PROCESSES"
+          LOCK_PID="$(/usr/sbin/lsof -t "$DIR/place-db-writer.lock" 2>/dev/null | head -n 1 || true)"
+if [ -n "$LOCK_PID" ]; then
+  echo "PLACE_DB_LOCK_PROCESS"
+  ps -p "$LOCK_PID" -o pid=,ppid=,stat=,lstart=,command= || true
+fi
+echo "LAUNCHD_COLLECTOR_DETAIL"
+launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" 2>&1 | head -n 45 || true
+echo "SOURCE_FINGERPRINT"
+shasum -a 256 "$DIR/collector-v1.py" "$DIR/split-queue-v6.py" "$DIR/detail-state-v7.py" || true
+stat -f '%N %Sm %z bytes' "$DIR/collector-v1.py" "$DIR/place-research-v1.sqlite3" || true
+echo "COLLECTOR_PROCESSES"
           pgrep -fl "[c]ollector-v1.py" || true
           echo "LAUNCHD_COLLECTOR"
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" | head -n 35 || true
