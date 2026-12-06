@@ -23,8 +23,8 @@ class Driver:
         self.fail=fail;self.delay=delay
     async def _cdp(self, method, params, timeout=10):
         self.calls.append(method)
-        if method=='Network.getResponseBody':return {'body':self.body,'base64Encoded':False}
-        return {}
+        if method=='Network.getResponseBody':return {'result':{'body':self.body,'base64Encoded':False}}
+        return {'result':{}}
     def emit(self,key,**p):
         h=self._cdp_event_handlers.get('Network.'+key)
         if h:h({'params':p})

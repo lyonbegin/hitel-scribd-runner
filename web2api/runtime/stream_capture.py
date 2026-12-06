@@ -376,10 +376,12 @@ class BackgroundTurn:
             self.handlers[event] = handler
             self.driver._cdp_event_handlers[event] = handler
         try:
-            await self.driver._cdp('Network.enable', {
+            enabled = await self.driver._cdp('Network.enable', {
                 'maxTotalBufferSize': 64_000_000,
                 'maxResourceBufferSize': LIMIT * 8,
             }, timeout=10)
+            if 'error' in enabled:
+                raise StreamError('CDP_NETWORK_ENABLE_FAILED')
             if self.driver._ws is not self.ws:
                 raise StreamError('CDP_CONNECTION_CHANGED')
             return self
@@ -462,6 +464,10 @@ class BackgroundTurn:
         body = await self.driver._cdp('Network.getResponseBody',
                     {'requestId': self.request_id}, timeout=min(10, remaining))
         self.check()
+        if 'error' in body:
+            LOG.warning('CDP_TURN body command failed code=%s', (body.get('error') or {}).get('code'))
+            raise StreamError('CDP_RESPONSE_BODY_UNAVAILABLE')
+        body = body.get('result') or {}
         raw = body.get('body')
         if not isinstance(raw, str):
             raise StreamError('CDP_RESPONSE_BODY_MISSING')
