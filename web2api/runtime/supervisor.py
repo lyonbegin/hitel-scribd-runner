@@ -1,4 +1,4 @@
-"""Start one API, one X display, one upstream adapter, one queue worker."""
+"""Start one API, one X display, one browser bootstrap adapter, one central room manager."""
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 from runtime.worker import call, LOCAL
@@ -27,6 +27,7 @@ def main():
     data=Path(os.environ.get('HITEL_DATA_DIR','/data')).resolve()
     data.mkdir(mode=0o700,parents=True,exist_ok=True)
     (data/'chrome-profile').mkdir(mode=0o700,exist_ok=True)
+    os.environ['HITEL_ROOM_MANAGER']='1'
     os.environ.setdefault('HITEL_DB',str(data/'hitel.sqlite3'))
     os.environ.setdefault('HITEL_WORKER_STATE',str(data/'worker-journal'))
     # The local adapter is loopback-only and has no configured API key.
@@ -57,7 +58,7 @@ def main():
         'request_timeout':1000,'detector_hard_timeout_seconds':900}
     path=data/'upstream.json';path.write_text(json.dumps(config),encoding='utf-8');path.chmod(0o600)
     adapter=launch(['chatgpt-web2api','start','--config',str(path)],name='adapter')
-    worker=launch([sys.executable,'-m','runtime.worker'],name='worker')
+    worker=launch([sys.executable,'-m','runtime.room_manager'],name='worker')
     notified=False
     while not stopping:
         for process in (api,xv,worker):

@@ -17,8 +17,14 @@ def create_app(db_path=None, allow_fixture=False):
     path.parent.mkdir(parents=True,exist_ok=True)
     # Single API process: SQLite is the durable queue; condition signals committed changes.
     queue_changed=Condition()
+    epoch=uuid.uuid4().hex
+    revision=0
+    max_rooms=max(1,int(os.environ.get('HITEL_MAX_ROOM_TABS','4')))
     def wake_worker():
-        with queue_changed: queue_changed.notify_all()
+        nonlocal revision
+        with queue_changed:
+            revision+=1
+            queue_changed.notify_all()
     @contextmanager
     def db(write=False):
         c=sqlite3.connect(path,timeout=10,isolation_level=None)
@@ -47,6 +53,17 @@ def create_app(db_path=None, allow_fixture=False):
         # Historical stalled rows are finished failures, not active queue entries.
         c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'LEGACY_STALLED'),updated=? WHERE status='stalled'",(time.time(),))
         c.execute("CREATE INDEX IF NOT EXISTS job_room_history ON jobs(task_id,room_id,status,created)")
+        c.executescript("""CREATE TABLE IF NOT EXISTS rooms(
+          room_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, room_name TEXT NOT NULL,
+          lifecycle TEXT NOT NULL, runtime_state TEXT NOT NULL, target_id TEXT,
+          error TEXT, updated REAL NOT NULL, UNIQUE(task_id,room_name));
+          CREATE UNIQUE INDEX IF NOT EXISTS room_target_unique ON rooms(target_id) WHERE target_id IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS room_lifecycle ON rooms(lifecycle,task_id);""")
+        # History-only rooms remain closed until explicitly used. Preserve every
+        # accepted pending job during migration and never pre-open old test tabs.
+        c.execute("""INSERT OR IGNORE INTO rooms(room_id,task_id,room_name,lifecycle,runtime_state,updated)
+            SELECT room_id,task_id,room_name,CASE WHEN SUM(status IN ('queued','running'))>0
+              THEN 'open' ELSE 'closed' END, 'pending',? FROM jobs GROUP BY room_id""",(time.time(),))
     app=FastAPI(title='HITEL Web2 HTTP API reconstruction',version='3.0.0',docs_url=None,redoc_url=None,openapi_url=None)
     def task_id(t):
         if not TASK.fullmatch(t): raise HTTPException(422,'Invalid task ID')
@@ -70,8 +87,41 @@ def create_app(db_path=None, allow_fixture=False):
           WHERE task_id=? AND room_id=? AND status='completed'
           AND source='authorized_web2' AND sent=1 AND observed=1
           AND upstream_conversation_id IS NOT NULL AND upstream_response_id IS NOT NULL
-          ORDER BY created DESC,job_id DESC LIMIT 1""",(r['task_id'],r['room_id'])).fetchone()
+          ORDER BY created DESC,rowid DESC LIMIT 1""",(r['task_id'],r['room_id'])).fetchone()
         return old[0] if old else None
+    def room_key(task,name):
+        return 'room_'+hashlib.sha256(json.dumps([task,name],ensure_ascii=False).encode()).hexdigest()[:32]
+    def get_room(c,task,room):
+        row=c.execute('SELECT * FROM rooms WHERE task_id=? AND room_id=?',(task,room)).fetchone()
+        if row is None: raise HTTPException(404,'Room not found')
+        return row
+    def room_view(c,row):
+        out=dict(row)
+        out['conversation_id']=room_conversation(c,row)
+        out['counts']={r[0]:r[1] for r in c.execute('SELECT status,count(*) FROM jobs WHERE task_id=? AND room_id=? GROUP BY status',(row['task_id'],row['room_id']))}
+        return out
+    def ensure_room(c,task,name):
+        room=room_key(task,name)
+        row=c.execute('SELECT * FROM rooms WHERE room_id=?',(room,)).fetchone()
+        if row and row['lifecycle']=='closing': raise HTTPException(409,'Room is closing')
+        if not row or row['lifecycle']=='closed':
+            if c.execute("SELECT count(*) FROM rooms WHERE lifecycle!='closed'").fetchone()[0]>=max_rooms:
+                raise HTTPException(429,'Room capacity reached; close an idle room first')
+            c.execute("""INSERT INTO rooms(room_id,task_id,room_name,lifecycle,runtime_state,updated)
+                VALUES(?,?,?,'open','pending',?) ON CONFLICT(room_id) DO UPDATE SET
+                lifecycle='open',runtime_state='pending',target_id=NULL,error=NULL,updated=excluded.updated""",
+                (room,task,name,time.time()))
+        return room
+    class RoomName(BaseModel):
+        model_config=ConfigDict(extra='forbid')
+        room_name:str=Field(min_length=1,max_length=160)
+    class RoomUpdate(BaseModel):
+        model_config=ConfigDict(extra='forbid')
+        task_id:str
+        room_id:str
+        runtime_state:str=Field(pattern=r'^(pending|opening|ready|running|error|closing|closed)$')
+        target_id:str|None=None
+        error:str|None=None
     class Submit(BaseModel):
         model_config=ConfigDict(extra='forbid')
         request_id:str=Field(min_length=8,max_length=128)
@@ -83,6 +133,7 @@ def create_app(db_path=None, allow_fixture=False):
     class Claim(BaseModel):
         model_config=ConfigDict(extra='forbid')
         task_id:str
+        room_id:str|None=None
     class Result(BaseModel):
         model_config=ConfigDict(extra='forbid')
         claim_id:str
@@ -140,13 +191,94 @@ def create_app(db_path=None, allow_fixture=False):
                 if existing['fingerprint']!=fp: raise HTTPException(409,'Request ID reused with different input')
                 return {'accepted':True,**proof(existing)}
             if c.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]>=1000: raise HTTPException(429,'Queue full')
-            room='room_'+hashlib.sha256(json.dumps([task,b.room_name],ensure_ascii=False).encode()).hexdigest()[:32]
+            room=ensure_room(c,task,b.room_name)
             job='job_'+uuid.uuid4().hex; now=time.time()
             c.execute('INSERT INTO jobs(job_id,request_id,task_id,room_id,room_name,text,fingerprint,status,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)',(job,b.request_id,task,room,b.room_name,b.text,fp,'queued',now,now))
             reply={'accepted':True,**proof(fetch(c,'job_id',job))}
         # Do not notify before the transaction commits.
         wake_worker()
         return reply
+    @app.get(PREFIX+'/isolated/tasks/{task}/rooms')
+    def list_rooms(task:str):
+        task_id(task)
+        with db() as c:
+            if not c.execute('SELECT 1 FROM tasks WHERE id=?',(task,)).fetchone(): raise HTTPException(404,'Task not registered')
+            return {'rooms':[room_view(c,r) for r in c.execute('SELECT * FROM rooms WHERE task_id=? ORDER BY room_name',(task,))],'max_open_rooms':max_rooms}
+    @app.post(PREFIX+'/isolated/tasks/{task}/rooms',status_code=202)
+    def open_room(task:str,b:RoomName):
+        task_id(task)
+        if not b.room_name.strip(): raise HTTPException(422,'Invalid room name')
+        with db(True) as c:
+            t=c.execute('SELECT enabled FROM tasks WHERE id=?',(task,)).fetchone()
+            if not t or not t[0]: raise HTTPException(403,'Task not enabled')
+            room=ensure_room(c,task,b.room_name)
+            out=room_view(c,get_room(c,task,room))
+        wake_worker()
+        return out
+    @app.get(PREFIX+'/isolated/tasks/{task}/rooms/{room}')
+    def room_status(task:str,room:str):
+        task_id(task)
+        with db() as c: return room_view(c,get_room(c,task,room))
+    @app.get(PREFIX+'/isolated/tasks/{task}/rooms/{room}/queue')
+    def room_queue(task:str,room:str):
+        task_id(task)
+        with db() as c:
+            get_room(c,task,room)
+            return {'jobs':[proof(r) for r in c.execute("SELECT * FROM jobs WHERE task_id=? AND room_id=? AND status IN ('queued','running') ORDER BY created,rowid",(task,room))]}
+    @app.post(PREFIX+'/isolated/tasks/{task}/rooms/{room}/close',status_code=202)
+    def close_room(task:str,room:str):
+        task_id(task)
+        with db(True) as c:
+            row=get_room(c,task,room)
+            if row['lifecycle']=='open':
+                if not c.execute('SELECT enabled FROM tasks WHERE id=?',(task,)).fetchone()[0] and c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','running')",(room,)).fetchone():
+                    raise HTTPException(409,'Enable the task before draining pending requests')
+                c.execute("UPDATE rooms SET lifecycle='closing',updated=? WHERE room_id=?",(time.time(),room))
+            out=room_view(c,get_room(c,task,room))
+        wake_worker()
+        return out
+    @app.post('/worker/manager/snapshot')
+    def manager_snapshot(after:str='',wait_seconds:float=Query(15,ge=0,le=20)):
+        # The manager is the only browser owner; one long wait for all rooms.
+        with db(True) as c:
+            c.execute('INSERT INTO worker_state VALUES(1,?) ON CONFLICT(id) DO UPDATE SET heartbeat=excluded.heartbeat',(time.time(),))
+        deadline=time.monotonic()+wait_seconds
+        with queue_changed:
+            while after==f'{epoch}:{revision}' and deadline>time.monotonic():
+                queue_changed.wait(max(0,deadline-time.monotonic()))
+            with db() as c:
+                rows=c.execute("""SELECT r.*,t.enabled FROM rooms r JOIN tasks t ON t.id=r.task_id
+                    WHERE r.lifecycle!='closed' ORDER BY r.updated,r.room_id""").fetchall()
+                return {'revision':f'{epoch}:{revision}','rooms':[room_view(c,r) for r in rows]}
+    @app.post('/worker/manager/room')
+    def manager_room(b:RoomUpdate):
+        task_id(b.task_id)
+        if b.target_id and not re.fullmatch(r'[A-Za-z0-9_-]{8,128}',b.target_id): raise HTTPException(422,'Invalid target')
+        with db(True) as c:
+            row=get_room(c,b.task_id,b.room_id)
+            if b.runtime_state=='closed':
+                if row['lifecycle']!='closing' or c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status IN ('queued','running')",(b.room_id,)).fetchone():
+                    raise HTTPException(409,'Cannot close room with active work')
+                c.execute("UPDATE rooms SET lifecycle='closed',runtime_state='closed',target_id=NULL,error=NULL,updated=? WHERE room_id=?",(time.time(),b.room_id))
+            elif row['lifecycle']!='closed':
+                try:
+                    c.execute("UPDATE rooms SET runtime_state=?,target_id=?,error=?,updated=? WHERE room_id=?",
+                        (b.runtime_state,b.target_id,b.error,time.time(),b.room_id))
+                except sqlite3.IntegrityError: raise HTTPException(409,'Target already owned by another room')
+            out=room_view(c,get_room(c,b.task_id,b.room_id))
+        wake_worker()
+        return out
+    @app.post('/worker/manager/wake')
+    def manager_wake():
+        wake_worker()
+        return {'ok':True}
+    @app.post('/worker/manager/reset')
+    def manager_reset():
+        # On startup the driver registry, not stale SQLite target IDs, is the authority.
+        with db(True) as c:
+            c.execute("UPDATE rooms SET target_id=NULL,runtime_state='pending',error=NULL WHERE lifecycle!='closed'")
+        wake_worker()
+        return {'ok':True}
     @app.get(PREFIX+'/requests/{req}')
     def request(req:str):
         with db() as c: return proof(fetch(c,'request_id',req))
@@ -186,8 +318,16 @@ def create_app(db_path=None, allow_fixture=False):
             # Only a currently executing job reserves the single browser slot.
             c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'LEGACY_STALLED'),updated=? WHERE status='stalled'",(now,))
             c.execute("UPDATE jobs SET status='failed',error='CLAIM_TIMEOUT',updated=? WHERE status='running' AND updated<?",(now,now-1200))
-            if c.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone(): return {'job':None,'reason':'active_job'}
-            r=c.execute("SELECT j.* FROM jobs j JOIN tasks t ON t.id=j.task_id WHERE j.status='queued' AND t.enabled=1 AND j.task_id=? ORDER BY j.created LIMIT 1",(b.task_id,)).fetchone()
+            if b.room_id:
+                room=get_room(c,b.task_id,b.room_id)
+                if room['lifecycle']=='closed': return {'job':None,'reason':'room_closed'}
+                if c.execute("SELECT 1 FROM jobs WHERE room_id=? AND status='running' LIMIT 1",(b.room_id,)).fetchone(): return {'job':None,'reason':'active_room'}
+                r=c.execute("SELECT j.* FROM jobs j JOIN tasks t ON t.id=j.task_id WHERE j.status='queued' AND t.enabled=1 AND j.task_id=? AND j.room_id=? ORDER BY j.created,j.rowid LIMIT 1",(b.task_id,b.room_id)).fetchone()
+            else:
+                # Legacy single-worker test/client compatibility. Production manager always claims by room.
+                if os.environ.get('HITEL_ROOM_MANAGER')=='1': raise HTTPException(422,'Room required')
+                if c.execute("SELECT 1 FROM jobs WHERE status='running' LIMIT 1").fetchone(): return {'job':None,'reason':'active_job'}
+                r=c.execute("SELECT j.* FROM jobs j JOIN tasks t ON t.id=j.task_id WHERE j.status='queued' AND t.enabled=1 AND j.task_id=? ORDER BY j.created,j.rowid LIMIT 1",(b.task_id,)).fetchone()
             if not r: return {'job':None}
             cid=uuid.uuid4().hex
             c.execute("UPDATE jobs SET status='running',claim_id=?,updated=? WHERE job_id=?",(cid,now,r['job_id']))
@@ -201,9 +341,14 @@ def create_app(db_path=None, allow_fixture=False):
         """
         task_id(b.task_id)
         with db(True) as c:
-            rows=c.execute("SELECT job_id FROM jobs WHERE task_id=? AND status IN ('running','stalled')",(b.task_id,)).fetchall()
-            c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'WORKER_RECOVERY_FAILED'),updated=? WHERE task_id=? AND status IN ('running','stalled')",(time.time(),b.task_id))
-            return {'failed_jobs':[r['job_id'] for r in rows]}
+            where="task_id=? AND status IN ('running','stalled')"
+            args=(b.task_id,)
+            if b.room_id: where+=" AND room_id=?";args+=(b.room_id,)
+            rows=c.execute("SELECT job_id FROM jobs WHERE "+where,args).fetchall()
+            c.execute("UPDATE jobs SET status='failed',error=COALESCE(error,'WORKER_RECOVERY_FAILED'),updated=? WHERE "+where,(time.time(),)+args)
+            result={'failed_jobs':[r['job_id'] for r in rows]}
+        if rows: wake_worker()
+        return result
     @app.post('/worker/jobs/{job}/complete')
     def complete(job:str,b:Result):
         if b.source!='authorized_web2' and not (allow_fixture and b.source=='fixture'): raise HTTPException(422,'Unapproved result source')

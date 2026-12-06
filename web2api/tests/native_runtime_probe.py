@@ -92,65 +92,77 @@ def main():
              actual_question_submitted=False)
         raise SystemExit("NATIVE_REQUEST_NOT_READY")
     emit("NATIVE_RUNTIME_READY",fresh_profile=True,request_admission_ready=True,browser_ready=b.get("request_ready") is True)
+    root=PREFIX+"/isolated/tasks/"+task
+    def api(path,body=None):return call(LOCAL,path,body,timeout=15)
+    def until(fn,seconds=90):
+        end=time.monotonic()+seconds
+        while time.monotonic()<end:
+            v=fn()
+            if v:return v
+            time.sleep(.2)
+        raise SystemExit("ROOM_CONDITION_TIMEOUT")
+    def view(r):return api(root+"/rooms/"+r)
+    def targets():return {x["id"] for x in call("http://127.0.0.1:9222","/json/list") if x.get("type")=="page"}
+    rooms={name:api(root+"/rooms",{"room_name":name})["room_id"] for name in ("native-A","native-B")}
+    def ready_rooms():
+        views={n:view(r) for n,r in rooms.items()}
+        return views if all(v["runtime_state"]=="ready" and v["target_id"] for v in views.values()) else None
+    views=until(ready_rooms)
+    ids={n:v["target_id"] for n,v in views.items()}
+    assert len(set(ids.values()))==2 and set(ids.values())<=targets(),"ROOM_TARGET_ISOLATION"
+    emit("ROOM_TABS_READY",targets=ids)
     nonce="DOM_"+uuid.uuid4().hex[:12]
-    cases=[("arithmetic","What is 17 + 25? Reply with only the number.","42"),
-           ("nonce","Reply with exactly this string and nothing else: "+nonce,nonce),
-           ("korean","다음 문구만 그대로 답변하세요. 다른 설명은 하지 마세요: 화면 응답 확인","화면 응답 확인")]
-    room_conversations={}
-    for case_id,prompt,expected in cases:
-        if room_conversations: time.sleep(.35)  # Ensure the idle worker has entered its wait.
-        request_id="native-"+uuid.uuid4().hex
-        room_name="native-dom-shared" if case_id in ("arithmetic","nonce") else "native-dom-korean"
-        body={"request_id":request_id,"room_name":room_name,"text":prompt}
-        try:
-            accepted=call(LOCAL,PREFIX+"/isolated/tasks/"+task+"/chat",body,timeout=15)
-        except Exception as e:
-            emit("SUBMIT_UNCERTAIN",error=type(e).__name__,request_id=request_id)
-            raise SystemExit("NO_REPLAY")
-        accepted_at=time.monotonic()
-        started_at=None
-        emit("JOB_ACCEPTED",request_id=request_id,status=accepted.get("status"),accepted=accepted.get("accepted"))
-        if not accepted.get("accepted"):
-            raise SystemExit("JOB_NOT_ACCEPTED")
-        deadline=time.monotonic()+180
-        while time.monotonic()<deadline:
-            try:
-                obj=call(LOCAL,PREFIX+"/requests/"+request_id,timeout=8)
-            except Exception as e:
-                emit("POLL_ERROR",error=type(e).__name__)
-                time.sleep(2)
-                continue
-            status=obj.get("status")
-            if status in ("running","completed") and started_at is None:
-                started_at=time.monotonic()
-                observed_wait=started_at-accepted_at
-                emit("QUEUE_DISPATCH_OBSERVED",case=case_id,seconds=round(observed_wait,3))
-                if observed_wait>4: raise SystemExit("QUEUE_DISPATCH_TOO_SLOW")
-            emit("JOB_STATUS",request_id=request_id,status=status,error=obj.get("error"),
-                sent=obj.get("chatgpt_send_confirmed"),reply=obj.get("assistant_reply_observed"),
-                live=obj.get("verified_live"),elapsed=round(time.monotonic()-begin,1))
+    cases=[("native-A","A1","What is 17 + 25? Reply with only the number.","42"),
+           ("native-A","A2","Reply with exactly this string and nothing else: "+nonce,nonce),
+           ("native-B","B1","다음 문구만 그대로 답변하세요. 다른 설명은 하지 마세요: 화면 응답 확인","화면 응답 확인"),
+           ("native-B","B2","What is 9 + 14? Reply with only the number.","23")]
+    requests={}
+    for name,label,prompt,expected in cases:
+        req="native-"+uuid.uuid4().hex
+        accepted=api(root+"/chat",{"request_id":req,"room_name":name,"text":prompt})
+        assert accepted["accepted"] and accepted["room_id"]==rooms[name]
+        requests[label]=(name,req,expected,time.monotonic())
+        emit("JOB_ACCEPTED",case=label,room=name,request_id=req)
+    complete={};started={};max_parallel=0;last={}
+    deadline=time.monotonic()+180
+    while time.monotonic()<deadline and len(complete)<len(cases):
+        running=set()
+        for label,(name,req,expected,accepted_at) in requests.items():
+            if label in complete:continue
+            obj=api(PREFIX+"/requests/"+req)
+            status=obj["status"]
+            if status!=last.get(label):
+                emit("JOB_STATUS",case=label,status=status,error=obj.get("error"),elapsed=round(time.monotonic()-accepted_at,3))
+                last[label]=status
+            if status in ("running","completed"):
+                if label.endswith("2") and label[0]+"1" not in complete:
+                    # A sequential poll might have missed the preceding completion.
+                    first=api(PREFIX+"/requests/"+requests[label[0]+"1"][1])
+                    assert first["status"]=="completed","ROOM_FIFO_VIOLATION"
+                if label not in started:
+                    started[label]=time.monotonic()
+                    emit("QUEUE_DISPATCH_OBSERVED",case=label,seconds=round(started[label]-accepted_at,3))
+                    if label.endswith("1"):assert started[label]-accepted_at<4,"WARM_DISPATCH_TOO_SLOW"
+            if status=="running":running.add(name)
             if status=="completed":
-                text=obj.get("result_text")
-                ok=(isinstance(text,str) and text.strip()==expected and obj.get("verified_live") is True)
-                emit("DOM_API_RESULT",case=case_id,expected=expected,exact_match=ok,
-                    public_answer=text,conversation_id_present=bool(obj.get("upstream_conversation_id")),
-                    response_id_present=bool(obj.get("upstream_response_id")),fresh_profile=True)
-                if not ok: raise SystemExit("DOM_API_RESULT_NOT_VERIFIED")
-                cid=obj.get("upstream_conversation_id")
-                previous=room_conversations.get(room_name)
-                if previous and cid!=previous:
-                    raise SystemExit("ROOM_CONVERSATION_NOT_REUSED")
-                if any(other!=room_name and old==cid for other,old in room_conversations.items()):
-                    raise SystemExit("ROOM_CONVERSATION_SHARED_ACROSS_ROOMS")
-                room_conversations[room_name]=cid
-                emit("ROOM_CONVERSATION_VERIFIED",case=case_id,reused=bool(previous),elapsed_seconds=round(time.monotonic()-accepted_at,3))
-                break
-            if status in ("stalled","abandoned","failed"):
-                raise SystemExit("DOM_API_JOB_FAILED")
-            time.sleep(.25)
-        else:
-            raise SystemExit("DOM_API_RESULT_TIMEOUT_NO_REPLAY")
-
+                assert obj["verified_live"] and obj.get("result_text","").strip()==expected,"DOM_RESULT_NOT_VERIFIED"
+                assert obj["upstream_conversation_id"] and obj["upstream_response_id"],"MISSING_PROOF"
+                assert view(rooms[name])["target_id"]==ids[name],"TARGET_CHANGED"
+                complete[label]=obj
+                emit("DOM_API_RESULT",case=label,public_answer=obj["result_text"],exact_match=True,elapsed=round(time.monotonic()-accepted_at,3))
+            if status in ("failed","abandoned","stalled"):raise SystemExit("DOM_API_JOB_FAILED:"+label+":"+str(obj.get("error")))
+        max_parallel=max(max_parallel,len(running))
+        time.sleep(.15)
+    assert len(complete)==len(cases),"ROOM_RESULTS_TIMEOUT"
+    assert max_parallel==2,"NO_OBSERVED_PARALLEL_EXECUTION"
+    assert complete["A1"]["upstream_conversation_id"]==complete["A2"]["upstream_conversation_id"]
+    assert complete["B1"]["upstream_conversation_id"]==complete["B2"]["upstream_conversation_id"]
+    assert complete["A1"]["upstream_conversation_id"]!=complete["B1"]["upstream_conversation_id"]
+    emit("ROOM_PARALLEL_FIFO_VERIFIED",max_parallel=max_parallel,completed=len(complete),same_room_reuse=True,cross_room_isolation=True)
+    api(root+"/rooms/"+rooms["native-A"]+"/close",{})
+    until(lambda:view(rooms["native-A"])["lifecycle"]=="closed")
+    assert ids["native-A"] not in targets() and ids["native-B"] in targets(),"ROOM_CLOSE_ISOLATION"
+    emit("ROOM_CLOSE_VERIFIED",closed_target_absent=True,other_target_present=True)
     emit("DOM_ACCEPTANCE_SUMMARY",passed=len(cases),total=len(cases),fresh_profile=True)
 
 if __name__=="__main__":

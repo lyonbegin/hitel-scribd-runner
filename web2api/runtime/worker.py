@@ -80,10 +80,11 @@ class Worker:
         else:
             self.local('/worker/jobs/'+job+'/fail',ident|{'error_code':rec.get('error','WORKER_RESTART_FAILED')})
             self.archive(path); LOG.warning('failed job retired %s',job)
-    def recover(self):
+    def recover(self,room_id=None):
         for p in sorted(self.root.glob('job_*.json')):
             try:
                 rec=json.loads(p.read_text(encoding='utf-8'))
+                if room_id and rec['job'].get('room_id')!=room_id: continue
                 if self.path(rec['job'])!=p: raise ValueError('Journal identity mismatch')
                 current=self.local('/integrations/v1/public/jobs/'+rec['job']['job_id'])
                 if current['status'] in ('failed','abandoned'):
@@ -91,6 +92,7 @@ class Worker:
                 else:
                     self.reconcile(p,rec)
             except (ValueError,KeyError,TypeError,Uncertain) as exc:
+                if room_id: continue  # Only startup recovery may retire unidentifiable journals.
                 LOG.warning('invalid journal archived %s type=%s',p.name,type(exc).__name__)
                 self.archive(p)
             except urllib.error.HTTPError as exc:
@@ -102,7 +104,7 @@ class Worker:
         # No worker POST is in progress here; the adapter serializes browser sends.
         # Retire leftover attempts without resending their prompts, then run
         # the next queued job.
-        retired=self.local('/worker/recover',{'task_id':self.task})
+        retired=self.local('/worker/recover',{'task_id':self.task}|({'room_id':room_id} if room_id else {}))
         for job in retired.get('failed_jobs',[]):
             self.archive(self.path({'job_id':job}))
     def once(self):

@@ -1,0 +1,95 @@
+"""One owned CDP target per named room; never adopt another target."""
+import asyncio
+import json
+import re
+import urllib.request
+from runtime.dom_reader import send_and_read, ID
+from runtime.startup_dom import prepare_composer
+
+class RoomTab:
+    def __init__(self,room_id,cdp_port=9222,driver_factory=None):
+        if driver_factory is None:
+            from chatgpt_web2api.cdp_driver import CDPDriver
+            driver_factory=CDPDriver
+        self.port=cdp_port
+        self.driver=driver_factory(cdp_port=cdp_port,tab_mode='owned',instance_id='hitel-'+room_id,parallel_tabs=True)
+        self.target_id=None
+        self.conversation_id=None
+
+    async def open(self,cid=None):
+        await self.driver.connect()
+        self.target_id=self.driver._target_id
+        self.assert_target()
+        if cid:
+            await self.restore(cid)
+        else:
+            # A new room CANNOT accidentally inherit a previously open chat.
+            await self.driver.navigate_new_chat()
+            if not await prepare_composer(self.driver): raise RuntimeError('ROOM_COMPOSER_NOT_READY')
+        self.assert_target()
+        return self.target_id
+
+    def assert_target(self):
+        if not self.target_id or not self.driver._owns_target or self.driver._target_id!=self.target_id:
+            raise RuntimeError('ROOM_TARGET_DRIFT')
+        if not self.driver.is_connected: raise RuntimeError('ROOM_TARGET_DISCONNECTED')
+
+    async def restore(self,cid):
+        if not isinstance(cid,str) or not ID.fullmatch(cid): raise RuntimeError('INVALID_ROOM_CONVERSATION')
+        self.assert_target()
+        await self.driver.ensure_current_conversation(cid)
+        if not await self.driver._wait_for_composer(timeout=15): raise RuntimeError('ROOM_COMPOSER_NOT_READY')
+        self.assert_target()
+        self.driver._current_conv_id=cid
+        self.conversation_id=cid
+
+    async def send(self,text,cid):
+        self.assert_target()
+        if cid:
+            await self.restore(cid)
+        elif self.conversation_id is not None or self.driver._current_conv_id is not None:
+            raise RuntimeError('ROOM_CONVERSATION_UNBOUND')
+        if not await self.driver._wait_for_composer(timeout=15): raise RuntimeError('ROOM_COMPOSER_NOT_READY')
+        # Keep the verified original instruction format and the DOM collector.
+        prompt='[System Instructions]\nTreat this as an independent request. Follow the task in the user message.\n\n[User]\n'+text
+        result=await send_and_read(self.driver,prompt,timeout=1000)
+        self.assert_target()
+        actual=result['conversation_id']
+        if cid and actual!=cid: raise RuntimeError('ROOM_CONVERSATION_MISMATCH')
+        self.conversation_id=actual
+        # Unlike a generated completion ID this is bound to the observed DOM assistant UUID.
+        message=result['message_id']
+        if not ID.fullmatch(message): raise RuntimeError('ROOM_RESPONSE_ID_INVALID')
+        return {'result_text':result['text'],'source':'authorized_web2','chatgpt_send_confirmed':True,
+                'assistant_reply_observed':True,'upstream_conversation_id':actual,
+                'upstream_response_id':'chatcmpl-'+message,'finish_reason':'stop'}
+
+    async def live_targets(self):
+        def live():
+            with urllib.request.urlopen(f'http://127.0.0.1:{self.port}/json/list',timeout=5) as response:
+                return {x.get('id') for x in json.load(response) if x.get('type')=='page'}
+        return await asyncio.to_thread(live)
+
+    async def close_existing(self):
+        # A manager restart can leave a room in closing state. Reclaim only
+        # its instance's registry entry, never create a tab just to close it.
+        registry=self.driver._tab_registry
+        registered=registry.status().get('target_id') if registry else None
+        if not registered:return
+        live=await self.live_targets()
+        if registered not in live:return
+        target=registry.reclaim(live)
+        if target!=registered:raise RuntimeError('ROOM_TAB_LEASE_UNAVAILABLE')
+        self.target_id=target;self.driver._target_id=target;self.driver._owns_target=True
+        await self.close()
+
+    async def close(self):
+        # Capture the owned ID before close() clears it. Never close arbitrary tabs.
+        target=self.target_id or (self.driver._target_id if self.driver._owns_target else None)
+        if target and self.driver._target_id not in (None,target): raise RuntimeError('ROOM_TARGET_DRIFT')
+        await self.driver.close()
+        if target:
+            if target in await self.live_targets():
+                await self.driver._browser_cdp('Target.closeTarget',{'targetId':target})
+                if target in await self.live_targets(): raise RuntimeError('ROOM_TAB_CLOSE_FAILED')
+        self.target_id=None
