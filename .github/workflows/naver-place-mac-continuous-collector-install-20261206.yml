@@ -297,7 +297,7 @@ jobs:
               roots=("placeList","restaurants","openingRestaurants")
               while time.monotonic()<deadline:
                   g.check()
-                  matches=[e for e in g.events[start_index:] if e["phase"]=="search" and e["root"] in roots and e["meta"].get("query")==query and e["meta"].get("start")==offset and arr(obj(obj(e["value"]).get("businesses")).get("items"))]
+                  matches=[e for e in g.events[start_index:] if e["phase"]=="search" and e["root"] in roots and e["meta"].get("query")==query and e["meta"].get("start")==offset and isinstance(obj(obj(e["value"]).get("businesses")).get("items"),list)]
                   if matches:return matches
                   g.page.wait_for_timeout(250)
               return []
@@ -437,76 +437,79 @@ jobs:
                       assert list_saved
                       with c:c.execute("UPDATE collection_attempt SET result='COMPLETED',response_id=?,finished_at=? WHERE attempt_id=?",(rid,utc(),aid))
                       emit("V10_LIST_COMMITTED",task=key,response_id=rid)
-                      # A detail check is separate from the already committed list task.
-                      links=[x for x in f.locator(selector).all()[:12] if x.is_visible()]
-                      if not links:raise RuntimeError("NO_VISIBLE_TITLE")
-                      link=links[0]
-                      title=(link.locator(child).first.inner_text(timeout=1500) if child and link.locator(child).count() else link.inner_text(timeout=1500)).splitlines()[0].strip()
-                      # Resolve duplicate display names from the actual detail frame URL.
-                      # The list response is the allowlist: never accept an ID absent from it.
-                      href=link.get_attribute("href") or ""
+                      # Empty result arrays are valid category evidence; they are not a failed page.
                       response_items=arr(obj(obj(evs[0]["value"]).get("businesses")).get("items"))
-                      response_matches=[x for x in response_items if str(x.get("name") or "").strip()==title and w.pid(x.get("id") or x.get("placeId"))]
-                      candidate_ids=list(dict.fromkeys(w.pid(x.get("id") or x.get("placeId")) for x in response_matches))
-                      if not candidate_ids:
-                          emit("DETAIL_ID_NOT_IN_LIST_RESPONSE",title=title,href=href[:300],response_item_count=len(response_items))
-                          raise RuntimeError("DETAIL_ID_NOT_IN_LIST_RESPONSE")
-                      expected=candidate_ids[0] if len(candidate_ids)==1 else None
-                      if expected:
-                          saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
-                          identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
-                          if saved_ids!={expected} or not identity:
-                              emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
-                              raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
-                      emit("DETAIL_ID_CANDIDATES_FROM_LIST",candidate_ids=candidate_ids,response_id=rid,title=title,href=href[:300])
-                      prior=c.execute("SELECT access_state FROM v7_detail_access WHERE place_id=?",(expected,)).fetchone() if expected else None
-                      if prior and prior[0]=="VERIFIED":
-                          emit("V10_DETAIL_SKIPPED_VERIFIED",place_id=expected)
+                      if not response_items:
+                          emit("V10_EMPTY_LIST_CONFIRMED",task=key,category=CAT,offset=OFFSET,response_id=rid)
                       else:
-                          g.phase="detail";g.events.clear();g.shapes.clear();g.documents.clear()
-                          click_detail_result(link)
-                          entry=None
-                          for _ in range(20):
-                              g.wait(.5);e=page.frame(name="entryIframe")
-                              if e and path_id(urlsplit(e.url).path):
-                                  entry=e
-                                  if any(set(x["roots"]) & {"placeDetail","visitorReviewStats","bizItems","bookingItems","menu","restaurantSchedules"} for x in g.shapes):break
-                          if not entry:raise RuntimeError("DETAIL_NOT_OPENED")
-                          g.wait(2);actual=path_id(urlsplit(entry.url).path)
-                          if actual not in candidate_ids:
-                              emit("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE",actual=actual,candidate_ids=candidate_ids,response_id=rid,title=title,frame_url=entry.url[:500])
-                              raise RuntimeError("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE")
-                          if expected and actual!=expected:
-                              emit("DETAIL_CLICK_ID_MISMATCH",expected=expected,actual=actual,candidate_ids=candidate_ids)
-                              raise RuntimeError("DETAIL_CLICK_ID_MISMATCH")
-                          expected=actual
-                          saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
-                          identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
-                          if saved_ids!={expected} or not identity:
-                              emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
-                              raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
-                          emit("DETAIL_ID_FROM_CLICKED_FRAME",place_id=expected,response_id=rid,title=title,matching_names=len(candidate_ids),frame_url=entry.url[:500])
-                          visible=title in entry.locator("body").inner_text(timeout=2000)
-                          http=next((r["status"] for r in reversed(g.documents) if r["id"]==actual and r["path"].endswith("/home")),None)
-                          detail_result=v7.classify(expected,actual,visible,http,g.shapes)
-                          if detail_result["access"]!="VERIFIED":raise RuntimeError(detail_result["access"])
-                          detail_saved=[]
-                          for ev in g.events:
-                              if ev["phase"]!="detail" or ev["frame"]!="entryIframe" or ev["frame_id"]!=expected:continue
-                              if ev["root"]=="placeDetail":
-                                  json_id=w.pid(obj(ev["value"]).get("id") or obj(ev["value"]).get("placeId"))
-                                  if json_id!=expected:
-                                      emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=json_id,root=ev["root"])
+                          links=[x for x in f.locator(selector).all()[:12] if x.is_visible()]
+                          if not links:raise RuntimeError("NO_VISIBLE_TITLE")
+                          link=links[0]
+                          title=(link.locator(child).first.inner_text(timeout=1500) if child and link.locator(child).count() else link.inner_text(timeout=1500)).splitlines()[0].strip()
+                          # Resolve duplicate display names from the actual detail frame URL.
+                          # The list response is the allowlist: never accept an ID absent from it.
+                          href=link.get_attribute("href") or ""
+                          response_matches=[x for x in response_items if str(x.get("name") or "").strip()==title and w.pid(x.get("id") or x.get("placeId"))]
+                          candidate_ids=list(dict.fromkeys(w.pid(x.get("id") or x.get("placeId")) for x in response_matches))
+                          if not candidate_ids:
+                              emit("DETAIL_ID_NOT_IN_LIST_RESPONSE",title=title,href=href[:300],response_item_count=len(response_items))
+                              raise RuntimeError("DETAIL_ID_NOT_IN_LIST_RESPONSE")
+                          expected=candidate_ids[0] if len(candidate_ids)==1 else None
+                          if expected:
+                              saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
+                              identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
+                              if saved_ids!={expected} or not identity:
+                                  emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
+                                  raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
+                          emit("DETAIL_ID_CANDIDATES_FROM_LIST",candidate_ids=candidate_ids,response_id=rid,title=title,href=href[:300])
+                          prior=c.execute("SELECT access_state FROM v7_detail_access WHERE place_id=?",(expected,)).fetchone() if expected else None
+                          if prior and prior[0]=="VERIFIED":
+                              emit("V10_DETAIL_SKIPPED_VERIFIED",place_id=expected)
+                          else:
+                              g.phase="detail";g.events.clear();g.shapes.clear();g.documents.clear()
+                              click_detail_result(link)
+                              entry=None
+                              for _ in range(20):
+                                  g.wait(.5);e=page.frame(name="entryIframe")
+                                  if e and path_id(urlsplit(e.url).path):
+                                      entry=e
+                                      if any(set(x["roots"]) & {"placeDetail","visitorReviewStats","bizItems","bookingItems","menu","restaurantSchedules"} for x in g.shapes):break
+                              if not entry:raise RuntimeError("DETAIL_NOT_OPENED")
+                              g.wait(2);actual=path_id(urlsplit(entry.url).path)
+                              if actual not in candidate_ids:
+                                  emit("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE",actual=actual,candidate_ids=candidate_ids,response_id=rid,title=title,frame_url=entry.url[:500])
+                                  raise RuntimeError("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE")
+                              if expected and actual!=expected:
+                                  emit("DETAIL_CLICK_ID_MISMATCH",expected=expected,actual=actual,candidate_ids=candidate_ids)
+                                  raise RuntimeError("DETAIL_CLICK_ID_MISMATCH")
+                              expected=actual
+                              saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
+                              identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
+                              if saved_ids!={expected} or not identity:
+                                  emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
+                                  raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
+                              emit("DETAIL_ID_FROM_CLICKED_FRAME",place_id=expected,response_id=rid,title=title,matching_names=len(candidate_ids),frame_url=entry.url[:500])
+                              visible=title in entry.locator("body").inner_text(timeout=2000)
+                              http=next((r["status"] for r in reversed(g.documents) if r["id"]==actual and r["path"].endswith("/home")),None)
+                              detail_result=v7.classify(expected,actual,visible,http,g.shapes)
+                              if detail_result["access"]!="VERIFIED":raise RuntimeError(detail_result["access"])
+                              detail_saved=[]
+                              for ev in g.events:
+                                  if ev["phase"]!="detail" or ev["frame"]!="entryIframe" or ev["frame_id"]!=expected:continue
+                                  if ev["root"]=="placeDetail":
+                                      json_id=w.pid(obj(ev["value"]).get("id") or obj(ev["value"]).get("placeId"))
+                                      if json_id!=expected:
+                                          emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=json_id,root=ev["root"])
+                                          continue
+                                  if ev["root"]=="visitorReviewStats" and w.pid(obj(ev["value"]).get("id"))!=expected:
+                                      emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=w.pid(obj(ev["value"]).get("id")),root=ev["root"])
                                       continue
-                              if ev["root"]=="visitorReviewStats" and w.pid(obj(ev["value"]).get("id"))!=expected:
-                                  emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=w.pid(obj(ev["value"]).get("id")),root=ev["root"])
-                                  continue
-                              seq+=1
-                              saved=commit(c,sid,ev,seq,expected)
-                              if saved:detail_saved.append(ev["root"])
-                          v7.apply(c,expected,visible,http,detail_result)
-                          emit("V10_DETAIL_ROOTS_SAVED",place_id=expected,roots=sorted(set(detail_saved)))
-                          emit("V10_DETAIL_CLASSIFIED",place_id=expected,result=detail_result)
+                                  seq+=1
+                                  saved=commit(c,sid,ev,seq,expected)
+                                  if saved:detail_saved.append(ev["root"])
+                              v7.apply(c,expected,visible,http,detail_result)
+                              emit("V10_DETAIL_ROOTS_SAVED",place_id=expected,roots=sorted(set(detail_saved)))
+                              emit("V10_DETAIL_CLASSIFIED",place_id=expected,result=detail_result)
                   except AccessStop as e:
                       failure=str(e)
                       if not list_saved:
