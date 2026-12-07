@@ -1,0 +1,67 @@
+name: LH public housing search browser probe
+on:
+  push:
+    branches: [probe/lh-jeonse-search-20261208]
+    paths: ['.github/workflows/lh-jeonse-search-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Inspect public search form
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import pathlib, urllib.robotparser
+          from urllib.request import urlopen, Request
+          out=pathlib.Path('lh-probe'); out.mkdir(exist_ok=True)
+          urls={'bank':'https://jeonse.lh.or.kr/jw/rs/search/selectRthousList.do?mi=2871','landlord':'https://jeonse.lh.or.kr/jw/rs/search/selectDdRthousList.do'}
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              page=browser.new_page(locale='ko-KR',viewport={'width':1440,'height':1000})
+              for name,url in urls.items():
+                  robots=page.request.get('https://jeonse.lh.or.kr/robots.txt',timeout=20000)
+                  print('ROBOTS',robots.status,robots.text()[:4000],flush=True)
+                  if robots.status==200:
+                      rp=urllib.robotparser.RobotFileParser()
+                      rp.parse(robots.text().splitlines())
+                      if not rp.can_fetch('*',url):
+                          print('STOP: robots disallows path',flush=True)
+                          continue
+                  elif robots.status not in (404,410):
+                      raise RuntimeError('Unable to verify robots policy: '+str(robots.status))
+                  response=page.goto(url,wait_until='domcontentloaded',timeout=60000)
+                  print('PAGE',name,response.status if response else None,page.url,flush=True)
+                  if not response or response.status>=400:
+                      raise RuntimeError('Public page access failed')
+                  page.locator('body').wait_for()
+                  page.wait_for_timeout(1500)
+                  page.screenshot(path=str(out/(name+'.png')))
+                  (out/(name+'.html')).write_text(page.content(),encoding='utf-8')
+                  print('CONTROLS',page.locator('input,select,button').evaluate_all("""els=>els.filter(e=>e.getBoundingClientRect().width>0&&e.getBoundingClientRect().height>0).map(e=>({tag:e.tagName,id:e.id,name:e.name,type:e.type,placeholder:e.placeholder,text:(e.innerText||'').slice(0,120),options:e.tagName==='SELECT'?[...e.options].map(o=>[o.value,o.text]):undefined,outer:e.outerHTML.slice(0,500)}))"""),flush=True)
+                  region=page.get_by_placeholder('검색할 지역명을 입력하세요')
+                  if region.count()==1:
+                      region.fill('서울 강서구')
+                      page.wait_for_timeout(1500)
+                      print('REGION SUGGESTIONS',page.locator('body').inner_text()[:10000],flush=True)
+                      page.screenshot(path=str(out/(name+'-region.png')))
+                      (out/(name+'-region.html')).write_text(page.content(),encoding='utf-8')
+                  else:
+                      print('Region input not uniquely located',flush=True)
+              browser.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lh-public-form-probe
+          path: lh-probe/
+          retention-days: 1
