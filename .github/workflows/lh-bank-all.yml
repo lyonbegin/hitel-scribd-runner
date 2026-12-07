@@ -37,7 +37,20 @@ jobs:
                   if r.status==200 and not rp.can_fetch('*',path): raise RuntimeError('robots disallows')
               def data(resp):
                   if resp.status!=200: raise RuntimeError('HTTP '+str(resp.status))
-                  return json.loads(resp.body().decode('utf-8'))
+                  raw=resp.body()
+                  obj=json.loads(raw.decode('utf-8'))
+                  def repair(v):
+                      if isinstance(v,str):
+                          try:
+                              t=v.encode('cp1252').decode('utf-8')
+                              return t if any('가'<=c<='힣' for c in t) else v
+                          except UnicodeError:
+                              try: return bytes(ord(c) if ord(c)<256 else c.encode('cp1252')[0] for c in v).decode('utf-8')
+                              except (UnicodeError,ValueError): return v
+                      if isinstance(v,list): return [repair(x) for x in v]
+                      if isinstance(v,dict): return {k:repair(x) for k,x in v.items()}
+                      return v
+                  return repair(obj)
               def search():
                   with page.expect_response(lambda r:'reSearchRthousList.do' in r.url,timeout=20000) as q:
                       page.locator('a.btnSearch[onclick="rthousSearch()"]').click()
@@ -50,7 +63,10 @@ jobs:
                   with page.expect_response(lambda r:'getAdministzone.do' in r.url) as q:
                       page.locator('#searchAddr').press('Enter')
                   zones=data(q.value)['administZoneList']
-                  names=list(dict.fromkeys(z['mergeNm'] for z in zones if '서울특별시 '+district in z['mergeNm']))
+                  page.locator('#addrList li.addr-list').first.wait_for(timeout=10000)
+                  names=list(dict.fromkeys(t.strip() for t in page.locator('#addrList li.addr-list').all_inner_texts() if '서울특별시 '+district in t))
+                  print('REGION_JSON_COUNT',len(zones),'DOM_MATCH',len(names),flush=True)
+                  assert names, 'No matching region; abort'
                   print('ZONES',district,len(names),flush=True)
                   for name in names:
                       page.locator('#searchAddr').fill(district)
@@ -101,6 +117,7 @@ jobs:
               for c in s[1]:c.font=Font(bold=True,color='FFFFFF');c.fill=PatternFill('solid',fgColor='234567')
               for col in s.columns:s.column_dimensions[get_column_letter(col[0].column)].width=min(45,max(13,max(len(str(c.value or '')) for c in col)+2))
           wb.save('LH-bank-all.xlsx')
+          assert rows, 'No listings collected; abort'
           print('FINAL UNIQUE',len(rows),flush=True)
           PY
       - uses: actions/upload-artifact@v4
