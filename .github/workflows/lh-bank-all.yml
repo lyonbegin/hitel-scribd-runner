@@ -1,0 +1,109 @@
+name: LH bank all types district collection
+on:
+  push:
+    branches: [probe/lh-jeonse-search-20261208]
+    paths: ['.github/workflows/lh-bank-all.yml']
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright openpyxl
+          playwright install --with-deps chromium
+      - run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import urllib.robotparser,json,re,time
+          from openpyxl import Workbook
+          from openpyxl.styles import Font,PatternFill
+          from openpyxl.utils import get_column_letter
+          base='https://jeonse.lh.or.kr'
+          url=base+'/jw/rs/search/selectRthousList.do?mi=2871'
+          rows={}; audit=[]
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              page=b.new_page(locale='ko-KR',viewport={'width':1440,'height':1000})
+              r=page.request.get(base+'/robots.txt')
+              rp=urllib.robotparser.RobotFileParser()
+              if r.status==200: rp.parse(r.text().splitlines())
+              elif r.status not in (404,410): raise RuntimeError('robots unavailable')
+              for path in [url,base+'/jw/rs/search/getAdministzone.do',base+'/jw/rs/search/reSearchRthousList.do']:
+                  if r.status==200 and not rp.can_fetch('*',path): raise RuntimeError('robots disallows')
+              def data(resp):
+                  if resp.status!=200: raise RuntimeError('HTTP '+str(resp.status))
+                  return json.loads(resp.body().decode('utf-8'))
+              def search():
+                  with page.expect_response(lambda r:'reSearchRthousList.do' in r.url,timeout=20000) as q:
+                      page.locator('a.btnSearch[onclick="rthousSearch()"]').click()
+                  return data(q.value)
+              for district in ['강서구','양천구']:
+                  page.goto(url,wait_until='domcontentloaded')
+                  page.locator('#searchAddr').wait_for()
+                  page.wait_for_timeout(1800)
+                  page.locator('#searchAddr').fill(district)
+                  with page.expect_response(lambda r:'getAdministzone.do' in r.url) as q:
+                      page.locator('#searchAddr').press('Enter')
+                  zones=data(q.value)['administZoneList']
+                  names=list(dict.fromkeys(z['mergeNm'] for z in zones if '서울특별시 '+district in z['mergeNm']))
+                  print('ZONES',district,len(names),flush=True)
+                  for name in names:
+                      page.locator('#searchAddr').fill(district)
+                      with page.expect_response(lambda r:'getAdministzone.do' in r.url):
+                          page.locator('#searchAddr').press('Enter')
+                      loc=page.locator('#addrList li.addr-list').filter(has_text=name)
+                      loc.first.click(timeout=10000)
+                      page.wait_for_timeout(1600)
+                      d=search()
+                      paging=d.get('rthousListPaging') or {}
+                      total=int(paging.get('totalPage') or 1)
+                      count=0
+                      for n in range(1,total+1):
+                          if n>1:
+                              link=page.locator('.pagination a').filter(has_text=re.compile('^'+str(n)+'$'))
+                              if not link.count(): raise RuntimeError('Pagination link missing '+str(n))
+                              with page.expect_response(lambda r:'reSearchRthousList.do' in r.url) as q:
+                                  link.first.click()
+                              d=data(q.value)
+                          for x in d.get('rthousList',[]):
+                              count+=1
+                              addr=x.get('rthousRdnmadr','')+' '+x.get('rthousLnmAdres','')
+                              if any('서울 '+k in addr or '서울특별시 '+k in addr for k in ['강서구','양천구']):
+                                  rows[x['rthousId']]=x
+                          page.wait_for_timeout(500)
+                      audit.append([district,name,total,count,paging.get('totalCoComma')])
+                      print('PROGRESS',district,name,total,count,'unique',len(rows),flush=True)
+              b.close()
+          wb=Workbook(); wb.remove(wb.active)
+          keys=['rthousId','rthousNm','rthousRdnmadr','rthousLnmAdres','rthousBdtyp','rthousRentStle','rthousGtn','rthousMtht','rthousManagect','rthousHppr','rthousExclAr','rthousFloor','rthousRoomCo','rthousRgsde','brkrNm']
+          heads=['매물번호','제목','도로명주소','지번주소','주택유형','임대유형','보증금(만원)','월세(만원)','관리비(만원)','공급면적','전용면적','층','방','등록일','중개업소','출처']
+          types=['아파트','단독','다가구','연립','다세대','오피스텔','근생주택','빌라','도시형생활주택']
+          rents={1:'전세',2:'월세',3:'반전세'}
+          for name in ['전체','강서구','양천구']:
+              s=wb.create_sheet(name);s.append(heads)
+              for x in rows.values():
+                  if name!='전체' and name not in x.get('rthousRdnmadr','')+' '+x.get('rthousLnmAdres',''):continue
+                  vals=[x.get(k) for k in keys]
+                  vals[4]=types[vals[4]] if isinstance(vals[4],int) and 0<=vals[4]<len(types) else vals[4]
+                  vals[5]=rents.get(vals[5],vals[5])
+                  s.append(vals+[url])
+              s.auto_filter.ref=s.dimensions;s.freeze_panes='A2'
+          s=wb.create_sheet('수집검증');s.append(['구','검색지역','페이지','수신건수','서버표시건수'])
+          for a in audit:s.append(a)
+          s=wb.create_sheet('유형별집계');s.append(['임대유형','건수'])
+          for i,t in enumerate(rents.values(),2):s.append([t,'=COUNTIF(전체!F:F,A'+str(i)+')'])
+          for s in wb:
+              for c in s[1]:c.font=Font(bold=True,color='FFFFFF');c.fill=PatternFill('solid',fgColor='234567')
+              for col in s.columns:s.column_dimensions[get_column_letter(col[0].column)].width=min(45,max(13,max(len(str(c.value or '')) for c in col)+2))
+          wb.save('LH-bank-all.xlsx')
+          print('FINAL UNIQUE',len(rows),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LH-bank-all
+          path: LH-bank-all.xlsx
