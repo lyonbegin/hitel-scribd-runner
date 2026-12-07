@@ -1,0 +1,46 @@
+name: LH bank search source inspection
+on:
+  push:
+    branches: [probe/lh-jeonse-search-20261208]
+    paths: ['.github/workflows/lh-bank-source.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright
+          playwright install --with-deps chromium
+      - run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import urllib.robotparser
+          url='https://jeonse.lh.or.kr/jw/rs/search/selectRthousList.do?mi=2871'
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              page=b.new_page(locale='ko-KR')
+              r=page.request.get('https://jeonse.lh.or.kr/robots.txt')
+              rp=urllib.robotparser.RobotFileParser()
+              if r.status==200: rp.parse(r.text().splitlines())
+              elif r.status not in (404,410): raise RuntimeError('robots unavailable')
+              if r.status==200 and not rp.can_fetch('*',url): raise RuntimeError('robots disallows')
+              page.on('response',lambda r: print('RESPONSE',r.status,r.url,flush=True) if r.request.resource_type in ('xhr','fetch') else None)
+              page.on('pageerror',lambda e: print('PAGEERROR',e,flush=True))
+              resp=page.goto(url,wait_until='domcontentloaded')
+              assert resp.status==200
+              page.locator('#searchAddr').wait_for()
+              print('FUNCTIONS',page.evaluate("""()=>Object.fromEntries(['checkKeyword','searchAddr','setSearchInfo'].map(k=>[k,typeof window[k]==='function'?window[k].toString():null]))"""),flush=True)
+              print('SEARCH MARKUP',page.locator('#searchAddr').evaluate('e=>e.parentElement.parentElement.parentElement.outerHTML')[:35000],flush=True)
+              print('CLICKABLES',page.locator('a[onclick],button[onclick],input,select').evaluate_all("""es=>es.map(e=>e.outerHTML.slice(0,700)).filter(s=>/search|price|rent|page|addr|금액|가격|검색/i.test(s))"""),flush=True)
+              page.locator('select[name="rthousRentStle"]').select_option('1')
+              page.locator('#searchAddr').press_sequentially('서울 강서구',delay=120)
+              page.wait_for_timeout(2000)
+              print('REGION DOM',page.locator('#searchAddr').evaluate('e=>e.parentElement.parentElement.outerHTML')[:20000],flush=True)
+              print('VISIBLE TEXT',page.locator('body').inner_text()[:12000],flush=True)
+              b.close()
+          PY
