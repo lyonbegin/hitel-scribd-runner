@@ -75,11 +75,12 @@ jobs:
                       page.locator('a.btnSearch[onclick="rthousSearch()"]').click()
                   page.wait_for_timeout(1200)
                   print('LIST_DETAIL_ELEMENTS',page.locator('#rthousResult').evaluate("e=>Array.from(e.querySelectorAll('a,button,[onclick]')).slice(0,30).map(x=>({tag:x.tagName,cls:x.className,onclick:x.getAttribute('onclick'),text:x.innerText.slice(0,80)}))"),flush=True)
-                  target=page.locator('#rthousResult .result_detail').first
+                  target=page.locator('#rthousResult a[onclick="showDetail(this)"]').first
                   if not target.count(): raise RuntimeError('detail element missing')
                   done.clear()
+                  print('DETAIL_FUNCTION',page.evaluate('showDetail.toString()'),flush=True)
                   target.click()
-                  page.wait_for_timeout(1800)
+                  page.wait_for_timeout(3000)
                   for i in list(done):
                       try:
                           body=cdp.send('Network.getResponseBody',{'requestId':i})['body']
