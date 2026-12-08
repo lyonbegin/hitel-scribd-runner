@@ -1,0 +1,96 @@
+name: LH bank detail click probe
+on:
+  push:
+    branches: [probe/lh-jeonse-search-20261208]
+    paths: ['.github/workflows/lh-bank-detail.yml']
+permissions:
+  contents: read
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          pip install playwright
+          playwright install --with-deps chromium
+      - run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import urllib.robotparser,json
+          base='https://jeonse.lh.or.kr'
+          url=base+'/jw/rs/search/selectRthousList.do?mi=2871'
+          with sync_playwright() as p:
+              b=p.chromium.launch()
+              page=b.new_page(locale='ko-KR',viewport={'width':1440,'height':1000})
+              r=page.request.get(base+'/robots.txt')
+              rp=urllib.robotparser.RobotFileParser()
+              if r.status==200: rp.parse(r.text().splitlines())
+              elif r.status not in (404,410): raise RuntimeError('robots unavailable')
+              for path in [url,base+'/jw/rs/search/getAdministzone.do',base+'/jw/rs/search/reSearchRthousList.do']:
+                  if r.status==200 and not rp.can_fetch('*',path): raise RuntimeError('robots disallows '+path)
+              cdp=page.context.new_cdp_session(page)
+              cdp.send('Network.enable')
+              requests={}; responses={}; done=[]
+              def req(e):
+                  q=e['request']
+                  if q['url'].startswith(base) and e.get('type') in ('XHR','Fetch'):
+                      requests[e['requestId']]={'url':q['url'],'method':q['method'],'postData':q.get('postData')}
+              def res(e):
+                  if e['requestId'] in requests:
+                      q=e['response']; responses[e['requestId']]={'status':q['status'],'mime':q['mimeType']}
+              cdp.on('Network.requestWillBeSent',req)
+              cdp.on('Network.responseReceived',res)
+              cdp.on('Network.loadingFinished',lambda e:done.append(e['requestId']) if e['requestId'] in requests else None)
+              def dump():
+                  for i in list(done):
+                      done.remove(i)
+                      try:
+                          body=cdp.send('Network.getResponseBody',{'requestId':i})['body']
+                          print('CDP',json.dumps({'request':requests[i],'response':responses.get(i),'body':body[:100000]},ensure_ascii=False),flush=True)
+                      except Exception as e: print('BODY_ERROR',str(e),flush=True)
+              for district in ['강서구','양천구']:
+                  page.goto(url,wait_until='domcontentloaded')
+                  page.locator('#searchAddr').wait_for()
+                  page.wait_for_timeout(1500)
+                  page.locator('select[name="rthousRentStle"]').select_option('1')
+                  page.locator('#priceTitle').click()
+                  for selector,value in [('#rthousGtnF','9000'),('#rthousGtnT','14000')]:
+                      page.locator(selector).fill(value)
+                      page.locator(selector).press('End')
+                  page.locator('#priceTitle').click()
+                  page.locator('#searchAddr').fill(district)
+                  with page.expect_response(lambda r:'getAdministzone.do' in r.url,timeout=15000):
+                      page.locator('#searchAddr').press('Enter')
+                  page.wait_for_timeout(700)
+                  print('REGION',district,page.locator('#addrList').inner_text(),flush=True)
+                  matches=page.locator('#addrList li.addr-list').filter(has_text='서울특별시 '+district)
+                  if matches.count():
+                      matches.first.click()
+                      page.wait_for_timeout(1500)
+                  print('FORM',district,page.locator('#searchInfo').evaluate('e=>Array.from(new FormData(e).entries())'),flush=True)
+                  with page.expect_response(lambda r:'reSearchRthousList.do' in r.url,timeout=20000):
+                      page.locator('a.btnSearch[onclick="rthousSearch()"]').click()
+                  page.wait_for_timeout(1200)
+                  print('LIST_DETAIL_ELEMENTS',page.locator('#rthousResult').evaluate("e=>Array.from(e.querySelectorAll('a,button,[onclick]')).slice(0,30).map(x=>({tag:x.tagName,cls:x.className,onclick:x.getAttribute('onclick'),text:x.innerText.slice(0,80)}))"),flush=True)
+                  target=page.locator('#rthousResult .result_detail').first
+                  if not target.count(): raise RuntimeError('detail element missing')
+                  done.clear()
+                  target.click()
+                  page.wait_for_timeout(1800)
+                  for i in list(done):
+                      try:
+                          body=cdp.send('Network.getResponseBody',{'requestId':i})['body']
+                          obj=json.loads(body)
+                          def shape(v):
+                              if isinstance(v,dict): return {k:shape(x) for k,x in v.items()}
+                              if isinstance(v,list): return [shape(v[0])] if v else []
+                              return type(v).__name__
+                          print('DETAIL_RESPONSE',requests[i]['url'],responses.get(i),json.dumps(shape(obj),ensure_ascii=False),flush=True)
+                      except Exception as e: print('DETAIL_NON_JSON',requests[i]['url'],str(e)[:150],flush=True)
+                  print('DETAIL_DOM_LENGTH',len(page.locator('body').inner_text()),flush=True)
+                  print('RESULT',district,page.locator('#rthousResult').inner_text(),flush=True)
+              b.close()
+          PY
