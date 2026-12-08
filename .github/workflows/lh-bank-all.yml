@@ -25,7 +25,7 @@ jobs:
           from openpyxl.utils import get_column_letter
           base='https://jeonse.lh.or.kr'
           url=base+'/jw/rs/search/selectRthousList.do?mi=2871'
-          rows={}; audit=[]
+          rows={}; audit=[]; details={}
           with sync_playwright() as p:
               b=p.chromium.launch()
               page=b.new_page(locale='ko-KR',viewport={'width':1440,'height':1000})
@@ -81,17 +81,29 @@ jobs:
                       count=0
                       for n in range(1,total+1):
                           if n>1:
-                          page.wait_for_function("typeof goPaging === 'function'")
-                          with page.expect_response(lambda r:'reSearchRthousList.do' in r.url and ('currPage='+str(n)) in r.url) as q:
-                              page.evaluate('(n)=>goPaging(n)',n)
-                          d=data(q.value)
-                          assert int((d.get('rthousListPaging') or {}).get('currPage',0))==n, 'Page mismatch'
-                          print('PAGE',name,n,total,flush=True)
+                              page.wait_for_function("typeof goPaging === 'function'")
+                              with page.expect_response(lambda r:'reSearchRthousList.do' in r.url and ('currPage='+str(n)) in r.url) as q:
+                                  page.evaluate('(n)=>goPaging(n)',n)
+                              d=data(q.value)
+                              assert int((d.get('rthousListPaging') or {}).get('currPage',0))==n, 'Page mismatch'
+                              print('PAGE',name,n,total,flush=True)
                           for x in d.get('rthousList',[]):
                               count+=1
                               addr=x.get('rthousRdnmadr','')+' '+x.get('rthousLnmAdres','')
                               if any('서울 '+k in addr or '서울특별시 '+k in addr for k in ['강서구','양천구']):
-                                  rows[x['rthousId']]=x
+                                  rid=x['rthousId']
+                                  rows[rid]=x
+                                  if rid not in details:
+                                      anchor=page.locator('#rthousResult .result_detail').filter(has=page.locator('input[value="'+str(rid)+'"]')).locator('a[onclick="showDetail(this)"]')
+                                      if not anchor.count(): raise RuntimeError('Detail anchor missing')
+                                      with page.expect_popup(timeout=15000) as pop:
+                                          anchor.first.click()
+                                      detail=pop.value
+                                      detail.wait_for_url('**/selectRthousInfo.do*',timeout=20000)
+                                      detail.wait_for_load_state('domcontentloaded')
+                                      details[rid]=detail.locator('body').inner_text()
+                                      detail.close()
+                                      print('DETAIL_OK',len(details),flush=True)
                           page.wait_for_timeout(500)
                       audit.append([district,name,total,count,paging.get('totalCoComma')])
                       print('PROGRESS',district,name,total,count,'unique',len(rows),flush=True)
@@ -117,6 +129,9 @@ jobs:
           for s in wb:
               for c in s[1]:c.font=Font(bold=True,color='FFFFFF');c.fill=PatternFill('solid',fgColor='234567')
               for col in s.columns:s.column_dimensions[get_column_letter(col[0].column)].width=min(45,max(13,max(len(str(c.value or '')) for c in col)+2))
+          s=wb.create_sheet('상세정보');s.append(['매물번호','상세 화면 전체 텍스트'])
+          for rid,t in details.items():s.append([rid,t[:32767]])
+          assert len(details)==len(rows), 'Detail coverage mismatch'
           wb.save('LH-bank-all.xlsx')
           assert rows, 'No listings collected; abort'
           print('FINAL UNIQUE',len(rows),flush=True)
