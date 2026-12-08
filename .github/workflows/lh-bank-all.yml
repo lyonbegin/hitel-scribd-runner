@@ -19,13 +19,24 @@ jobs:
       - run: |
           python - <<'PY'
           from playwright.sync_api import sync_playwright
-          import urllib.robotparser,json,re,time
+          import urllib.robotparser,json,re,time,os
+          from pathlib import Path
+          from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
           from openpyxl import Workbook
           from openpyxl.styles import Font,PatternFill
           from openpyxl.utils import get_column_letter
           base='https://jeonse.lh.or.kr'
           url=base+'/jw/rs/search/selectRthousList.do?mi=2871'
           rows={}; audit=[]; details={}
+          out=Path('lh-checkpoints'); out.mkdir(exist_ok=True)
+          def append_jsonl(name,record):
+              with (out/name).open('a',encoding='utf-8') as fh:
+                  fh.write(json.dumps(record,ensure_ascii=False)+'\n'); fh.flush(); os.fsync(fh.fileno())
+          def save_json(name,record):
+              dest=out/name; temp=dest.with_suffix('.tmp')
+              with temp.open('w',encoding='utf-8') as fh:
+                  json.dump(record,fh,ensure_ascii=False); fh.flush(); os.fsync(fh.fileno())
+              temp.replace(dest)
           with sync_playwright() as p:
               b=p.chromium.launch()
               page=b.new_page(locale='ko-KR',viewport={'width':1440,'height':1000})
@@ -38,7 +49,7 @@ jobs:
               def data(resp):
                   if resp.status!=200: raise RuntimeError('HTTP '+str(resp.status))
                   raw=resp.body()
-                  obj=json.loads(raw.decode('utf-8'))
+                  obj=json.loads(raw.decode('utf-8-sig'),strict=False)
                   def repair(v):
                       if isinstance(v,str):
                           try:
@@ -73,33 +84,64 @@ jobs:
                       paging=d.get('rthousListPaging') or {}
                       total=int(paging.get('totalPage') or 1)
                       print('SERVER_TOTAL',paging.get('totalCoComma'),'PAGES',total,flush=True)
+                      save_json('search-meta.json',{'bounds':bounds,'total':paging.get('totalCoComma'),'pages':total})
                       count=0
+                      failed_pages=[]
+                      failed_details=[]
                       for n in range(1,total+1):
                           if n>1:
-                              page.wait_for_function("typeof goPaging === 'function'")
-                              with page.expect_response(lambda r:'reSearchRthousList.do' in r.url and ('currPage='+str(n)) in r.url) as q:
-                                  page.evaluate('(n)=>goPaging(n)',n)
-                              d=data(q.value)
-                              assert int((d.get('rthousListPaging') or {}).get('currPage',0))==n, 'Page mismatch'
-                              print('PAGE',name,n,total,flush=True)
-                          for x in d.get('rthousList',[]):
+                              for attempt in range(3):
+                                  try:
+                                      page.wait_for_function("typeof goPaging === 'function'")
+                                      with page.expect_response(lambda r:'reSearchRthousList.do' in r.url and re.search(r'[?&]currPage='+str(n)+r'(&|$)',r.url),timeout=20000) as q:
+                                          page.evaluate('(n)=>goPaging(n)',n)
+                                      d=data(q.value)
+                                      assert int((d.get('rthousListPaging') or {}).get('currPage',0))==n, 'Page mismatch'
+                                      break
+                                  except Exception as e:
+                                      append_jsonl('errors.jsonl',{'phase':'list','page':n,'attempt':attempt+1,'error':str(e)[:400]})
+                                      if attempt==2: failed_pages.append(n)
+                              if n in failed_pages: continue
+                          page_rows=d.get('rthousList',[])
+                          save_json('page-%04d.json'%n,{'page':n,'list':page_rows,'total':(d.get('rthousListPaging') or {}).get('totalCoComma')})
+                          for x in page_rows:
                               count+=1
+                              append_jsonl('listings.jsonl',{'page':n,'listing':x})
                               addr=str(x.get('rthousRdnmadr') or '')+' '+str(x.get('rthousLnmAdres') or '')
                               if any('서울 '+k in addr or '서울특별시 '+k in addr for k in ['강서구','양천구']):
-                                  rid=x['rthousId']
-                                  rows[rid]=x
-                                  if rid not in details:
-                                      anchor=page.locator('#rthousResult .result_detail').filter(has=page.locator('input[value="'+str(rid)+'"]')).locator('a[onclick="showDetail(this)"]')
-                                      if not anchor.count(): raise RuntimeError('Detail anchor missing')
-                                      with page.expect_popup(timeout=15000) as pop:
+                                  rid=str(x['rthousId'])
+                                  if rid not in rows:
+                                      rows[rid]=x
+                                      append_jsonl('target-listings.jsonl',x)
+                          print('PAGE_SAVED',n,total,'received',count,'target_unique',len(rows),flush=True)
+                          for x in page_rows:
+                              rid=str(x.get('rthousId'))
+                              if rid not in rows or rid in details: continue
+                              detail=None
+                              try:
+                                  page.wait_for_function("(id)=>Array.from(document.querySelectorAll('#rthousResult .result_detail')).some(e=>Array.from(e.children).some(c=>c.tagName==='INPUT'&&String(c.value)===id))",arg=rid,timeout=5000)
+                                  anchor=page.locator('#rthousResult .result_detail').filter(has=page.locator('input[value="'+rid+'"]')).locator('a[onclick="showDetail(this)"]')
+                                  with page.expect_popup(timeout=15000) as pop:
+                                      if anchor.count():
                                           anchor.first.click()
-                                      detail=pop.value
-                                      detail.wait_for_url('**/selectRthousInfo.do*',timeout=20000)
-                                      detail.wait_for_load_state('domcontentloaded')
-                                      details[rid]=(detail.locator('body').inner_text(), '\\n'.join(detail.locator('img').evaluate_all("els=>els.map(e=>e.currentSrc||e.src).filter(Boolean)")))
-                                      detail.close()
-                                      print('DETAIL_OK',len(details),flush=True)
+                                      else:
+                                          page.evaluate("(id)=>{const e=Array.from(document.querySelectorAll('#rthousResult .result_detail')).find(e=>Array.from(e.children).some(c=>c.tagName==='INPUT'&&String(c.value)===id)); e.querySelector('a[onclick]').click()}",rid)
+                                  detail=pop.value
+                                  detail.wait_for_url('**/selectRthousInfo.do*',timeout=20000)
+                                  detail.wait_for_load_state('domcontentloaded')
+                                  payload=detail.evaluate("()=>({text:document.body.innerText,images:Array.from(document.images).map(e=>e.currentSrc||e.src).filter(Boolean),tables:Array.from(document.querySelectorAll('table')).map(t=>Array.from(t.rows).map(r=>Array.from(r.cells).map(c=>c.innerText)))})")
+                                  assert payload['text'].strip(), 'Empty detail'
+                                  append_jsonl('details.jsonl',{'rthousId':rid,**payload})
+                                  details[rid]=(payload['text'],'\\n'.join(payload['images']))
+                                  print('DETAIL_SAVED',len(details),'target',len(rows),flush=True)
+                              except Exception as e:
+                                  failed_details.append(rid)
+                                  append_jsonl('errors.jsonl',{'phase':'detail','page':n,'rthousId':rid,'error':str(e)[:400]})
+                                  print('DETAIL_FAILED',rid,flush=True)
+                              finally:
+                                  if detail: detail.close()
                           page.wait_for_timeout(500)
+                      save_json('progress.json',{'pages_expected':total,'failed_pages':failed_pages,'list_rows':count,'target_unique':len(rows),'details_saved':len(details),'missing_details':sorted(set(rows)-set(details))})
                       audit.append([district,name,total,count,paging.get('totalCoComma')])
                       print('PROGRESS',district,name,total,count,'unique',len(rows),flush=True)
               b.close()
@@ -111,11 +153,11 @@ jobs:
           for name in ['전체','강서구','양천구']:
               s=wb.create_sheet(name);s.append(heads)
               for x in rows.values():
-                  if name!='전체' and name not in x.get('rthousRdnmadr','')+' '+x.get('rthousLnmAdres',''):continue
+                  if name!='전체' and name not in str(x.get('rthousRdnmadr') or '')+' '+str(x.get('rthousLnmAdres') or ''):continue
                   vals=[x.get(k) for k in keys]
                   vals[4]=types[vals[4]] if isinstance(vals[4],int) and 0<=vals[4]<len(types) else vals[4]
                   vals[5]=rents.get(vals[5],vals[5])
-                  s.append(vals+[url])
+                  s.append([ILLEGAL_CHARACTERS_RE.sub('',v) if isinstance(v,str) else v for v in vals]+[url])
               s.auto_filter.ref=s.dimensions;s.freeze_panes='A2'
           s=wb.create_sheet('수집검증');s.append(['구','검색지역','페이지','수신건수','서버표시건수'])
           for a in audit:s.append(a)
@@ -125,13 +167,16 @@ jobs:
               for c in s[1]:c.font=Font(bold=True,color='FFFFFF');c.fill=PatternFill('solid',fgColor='234567')
               for col in s.columns:s.column_dimensions[get_column_letter(col[0].column)].width=min(45,max(13,max(len(str(c.value or '')) for c in col)+2))
           s=wb.create_sheet('상세정보');s.append(['매물번호','상세 화면 전체 텍스트','이미지 URL'])
-          for rid,t in details.items():s.append([rid,t[0][:32767],t[1][:32767]])
-          assert len(details)==len(rows), 'Detail coverage mismatch'
+          for rid,t in details.items():s.append([rid,ILLEGAL_CHARACTERS_RE.sub('',t[0])[:32767],ILLEGAL_CHARACTERS_RE.sub('',t[1])[:32767]])
           wb.save('LH-bank-all.xlsx')
-          assert rows, 'No listings collected; abort'
+          assert rows and not failed_pages and len(details)==len(rows), 'Partial data; see checkpoints'
           print('FINAL UNIQUE',len(rows),flush=True)
           PY
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: LH-bank-all
-          path: LH-bank-all.xlsx
+          name: LH-bank-checkpoints
+          path: |
+            lh-checkpoints/
+            LH-bank-all.xlsx
+          retention-days: 7
