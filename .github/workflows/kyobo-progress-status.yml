@@ -16,7 +16,7 @@ jobs:
       - name: Read current V3 collector and SQL maintenance without site requests
         shell: bash
         run: |
-          # Post-resume live verification of Kyobo V4 collector and independent DuckDuckGo worker
+          # Read-only current status refresh 2026-12-09 KST; no worker restarts.
           set -euo pipefail
           test "$RUNNER_NAME" = HITEL-Kyobo-Mac
           ROOT="$HOME/HITEL-Kyobo-mac"
@@ -48,7 +48,8 @@ jobs:
                       counts["failed"]=db.execute("SELECT job_id,last_error FROM jobs WHERE status IN ('failed','blocked','partial') ORDER BY updated_at DESC LIMIT 20").fetchall()
                   if name=="scribd":
                       counts["errors"]=db.execute("SELECT query,last_error FROM jobs WHERE status IN ('failed','blocked','partial') ORDER BY updated_at DESC LIMIT 10").fetchall()
-                      counts["sample_candidates"]=db.execute("SELECT query_key,result_rank,title,reader_url FROM candidates ORDER BY rowid DESC LIMIT 10").fetchall()
+                      counts["unique_document_ids"]=db.execute("SELECT count(DISTINCT document_id) FROM candidates").fetchone()[0]
+                      counts["last_job_update"]=db.execute("SELECT max(updated_at) FROM jobs").fetchone()[0]
                   print("SQL_"+name.upper(),json.dumps(counts,ensure_ascii=False))
           for name in ("collector-events.jsonl","collector-v4.stderr.log","collector-v4.stdout.log","maintenance-events.jsonl","ddg-search.stdout.log","ddg-search.stderr.log","scribd-ranked-ingest.stdout.log"):
               p=dbroot/name
@@ -59,22 +60,3 @@ jobs:
           echo KYOBO_CDP_TABS
           curl -fsS --max-time 5 http://127.0.0.1:9888/json/list | "$ROOT/.venv/bin/python" -c 'import sys,json;from urllib.parse import urlsplit;print(json.dumps([{"type":x.get("type"),"host":urlsplit(x.get("url","")).hostname,"path":urlsplit(x.get("url","")).path,"title":x.get("title")} for x in json.load(sys.stdin) if x.get("type")=="page"],ensure_ascii=False))'
 
-          echo DDG_CONFIRMED_QUERY_LIST
-          "$ROOT/.venv/bin/python" - "$ROOT/domestic-db/scribd.sqlite3" <<'PY'
-          import json,sqlite3,sys
-          path=sys.argv[1]
-          with sqlite3.connect("file:"+path+"?mode=ro",uri=True,timeout=5) as db:
-              rows=db.execute("""
-                  SELECT j.query,COUNT(c.document_id) AS saved,
-                         GROUP_CONCAT(c.title,' || ') AS result_titles
-                  FROM jobs j
-                  JOIN candidates c ON c.query_key=j.query_key
-                  WHERE j.status='candidates_ready'
-                  GROUP BY j.query_key,j.query
-                  ORDER BY j.rowid
-              """).fetchall()
-          print("DDG_CONFIRMED_QUERY_COUNT",len(rows),flush=True)
-          for i,(query,saved,titles) in enumerate(rows,1):
-              print("DDG_CONFIRMED_QUERY",json.dumps({"no":i,"query":query,"saved":saved,"result_titles":(titles or "").split(" || ")},ensure_ascii=False),flush=True)
-          PY
-# Read-only live status refresh requested 2026-12-06.
