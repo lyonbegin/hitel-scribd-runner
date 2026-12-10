@@ -29,7 +29,7 @@ jobs:
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
-          echo "STATUS_REVISION_20261206N_CAPTURE_PAGE6_FAILURE_HTML"
+          echo "STATUS_REVISION_20261210_POST_BOOT_QUEUE_AUDIT"
           echo "LOCK_OWNER_DIAGNOSTIC"
           /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
           echo "OPS_LOCK_OWNER_DIAGNOSTIC"
@@ -102,6 +102,17 @@ jobs:
           echo "COLLECTOR_STDOUT_TAIL"
           tail -n 30 "$DIR/collector.stdout.log" || true
           echo "COLLECTOR_EVENTS_TAIL"
-          tail -n 80 "$DIR/collector-events.jsonl" || true
+          "$PY" - "$DIR" <<'EVENTS'
+          import json,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])/"collector-events.jsonl"
+          if p.exists():
+              events=[]
+              for line in p.read_text(errors="replace").splitlines():
+                  try: e=json.loads(line)
+                  except Exception: continue
+                  if e.get("event") in ("V10_TASK_CLAIMED","V10_STAGE_END","V10_RESULT","COLLECTOR_RETRY","LIST_PAGE_RESPONSE_TIMEOUT"): events.append({k:e[k] for k in ("event","time","task","error","expected_offset","list_saved","response_errors","delta","stage_traceback") if k in e})
+              print("RECENT_TASK_EVENTS "+json.dumps(events[-40:],ensure_ascii=False))
+          EVENTS
           echo "COLLECTOR_STDERR_TAIL"
           tail -n 30 "$DIR/collector.stderr.log" || true
