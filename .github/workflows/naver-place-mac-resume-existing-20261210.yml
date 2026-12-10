@@ -1,0 +1,89 @@
+name: HITEL Place resume existing Mac collector
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-resume-existing-20261210.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  resume:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Resume existing service without replacing source or changing queue
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          export DIR DOMAIN
+          LABEL=com.hitel.naverplace.live-collector
+          test -s "$DIR/collector-v1.py"
+          test -s "$DIR/place-research-v1.sqlite3"
+          snapshot() {
+            "$PY" - "$DIR" "$1" <<'PYCODE'
+          import datetime,json,sqlite3,sys,os
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          def read(name):
+              try:return json.loads((p/name).read_text())
+              except Exception:return {}
+          def age(h,key):
+              try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(h[key])).total_seconds(),2)
+              except Exception:return None
+          h=read("collector-heartbeat.json");w=read("progress-watchdog.json")
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+              c.execute("PRAGMA query_only=ON")
+              c.execute("BEGIN")
+              counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","search_page","search_page_member","place_detail_section","review_summary","capture_response")}
+              listq=dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state"))
+              detailq=dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state"))
+              integrity=c.execute("PRAGMA quick_check").fetchone()[0]
+              fk=len(c.execute("PRAGMA foreign_key_check").fetchall())
+          print("RESUME_SNAPSHOT "+json.dumps({"stage":sys.argv[2],"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"counts":counts,"list_queue":listq,"detail_queue":detailq,"integrity":integrity,"foreign_key_errors":fk,"heartbeat":{k:h.get(k) for k in ("time","pid","state","current_task","last_event","error")},"heartbeat_age":age(h,"time"),"watchdog_age":age(w,"heartbeat_utc"),"stop_marker":(p/"site-probe-stop.json").exists()},ensure_ascii=False),flush=True)
+          if integrity!="ok" or fk:sys.exit(3)
+          PYCODE
+          }
+          snapshot before
+          if [ -e "$DIR/site-probe-stop.json" ]; then
+            echo "RESUME_BLOCKED_EXISTING_ACCESS_STOP"
+            exit 0
+          fi
+          if ! curl --fail --silent --max-time 4 http://127.0.0.1:9555/json/version >/dev/null; then
+            echo "RESUME_BLOCKED_CHROME_9555_NOT_READY"
+            exit 0
+          fi
+          echo "CHROME_9555_READY"
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+            launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code =' || true
+            if launchctl print "$DOMAIN/$LABEL" | grep -q 'state = running'; then
+              echo "RESUME_ALREADY_RUNNING_NO_INTERRUPT"
+            else
+              launchctl kickstart "$DOMAIN/$LABEL"
+              echo "RESUME_KICKSTART_REQUESTED"
+            fi
+          else
+            test -s "$HOME/Library/LaunchAgents/$LABEL.plist"
+            launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist"
+            echo "RESUME_BOOTSTRAP_REQUESTED"
+          fi
+          for MON in com.hitel.naverplace.progress-watchdog com.hitel.naverplace.local-operations; do
+            if [ "$MON" = com.hitel.naverplace.local-operations ] && [ -e "$DIR/ops-stop.json" ]; then echo "OPS_STOP_PRESERVED"; continue; fi
+            if launchctl print "$DOMAIN/$MON" >/dev/null 2>&1; then
+              if ! launchctl print "$DOMAIN/$MON" | grep -q 'state = running'; then launchctl kickstart "$DOMAIN/$MON" || true; fi
+            elif [ -s "$HOME/Library/LaunchAgents/$MON.plist" ]; then
+              launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$MON.plist" || true
+            fi
+          done
+          sleep 12
+          snapshot after
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code =' || true
+          echo "RECENT_COLLECTOR_ERRORS"
+          tail -n 8 "$DIR/collector.stderr.log" || true
+          echo "RESUME_CHECK_COMPLETE"
