@@ -83,16 +83,13 @@ jobs:
               for node in ast.walk(ast.parse(oldc)):
                   if isinstance(node,ast.FunctionDef) and ("region" in node.name or "pagination" in node.name):
                       print("ACTUAL_SOURCE",node.name,ast.get_source_segment(oldc,node),flush=True)
-              newc=edit(oldc,'            if eligible:\n                has_next=True\n                next_offset=last+1','''            if eligible:
-                          has_next=True
-                          next_offset=last+1
-                      else:
-                          # Do not confuse an enabled page-group navigation button with the end.
-                          candidates=frame.get_by_role("button",name=re.compile(r"^(다음|다음 페이지|다음 페이지 목록|Next|Next page)$",re.I)).all()
-                          active=[]
-                          for loc in candidates:
-                              if loc.is_visible() and loc.is_enabled() and loc.get_attribute("aria-disabled")!="true":active.append(loc)
-                          has_next=True if active else False''')
+              newc=edit(oldc,'        if eligible:\n            has_next=True\n            next_offset=last+1','''        if eligible:
+                      has_next=True
+                      next_offset=last+1
+                  else:
+                      candidates=frame.get_by_role("button",name=re.compile(r"^(다음|다음 페이지|다음 페이지 목록|Next|Next page)$",re.I)).all()
+                      active=[loc for loc in candidates if loc.is_visible() and loc.is_enabled() and loc.get_attribute("aria-disabled")!="true"]
+                      has_next=True if active else False''')
               # Ensure regex dependency is explicit, retaining module docstring and future imports.
               tree=ast.parse(newc)
               if not any(isinstance(n,ast.Import) and any(a.name=="re" for a in n.names) for n in tree.body):
