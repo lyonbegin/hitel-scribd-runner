@@ -1,4 +1,4 @@
-name: HITEL Place resume existing Mac collector
+name: HITEL Place restart existing idle Mac collector
 on:
   push:
     branches: [probe/naverland-mac-9777-once-20261203]
@@ -51,6 +51,7 @@ jobs:
           PYCODE
           }
           snapshot before
+          shasum -a 256 "$DIR/collector-v1.py"
           if [ -e "$DIR/site-probe-stop.json" ]; then
             echo "RESUME_BLOCKED_EXISTING_ACCESS_STOP"
             exit 0
@@ -63,7 +64,21 @@ jobs:
           if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
             launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code =' || true
             if launchctl print "$DOMAIN/$LABEL" | grep -q 'state = running'; then
-              echo "RESUME_ALREADY_RUNNING_NO_INTERRUPT"
+              # Restart only an idle, healthy existing collector; never interrupt a claimed job.
+              "$PY" - "$DIR" <<'CHECK_IDLE'
+          import datetime,json,sqlite3,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          h=json.loads((p/"collector-heartbeat.json").read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(h["time"])).total_seconds()
+          assert 0<=age<=45 and h["state"]=="WAITING_QUEUE" and not h.get("current_task"),("NOT_IDLE",h.get("state"),age)
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+              assert c.execute("SELECT count(*) FROM collection_task WHERE state='RUNNING'").fetchone()[0]==0,"TASK_IN_PROGRESS"
+          print("RESTART_IDLE_VERIFIED old_pid="+str(h["pid"]),flush=True)
+          CHECK_IDLE
+              test ! -e "$DIR/site-probe-stop.json"
+              launchctl kickstart -k "$DOMAIN/$LABEL"
+              echo "RESTART_KICKSTART_EXECUTED"
             else
               launchctl kickstart "$DOMAIN/$LABEL"
               echo "RESUME_KICKSTART_REQUESTED"
@@ -83,6 +98,7 @@ jobs:
           done
           sleep 12
           snapshot after
+          shasum -a 256 "$DIR/collector-v1.py"
           launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code =' || true
           echo "RECENT_COLLECTOR_ERRORS"
           tail -n 8 "$DIR/collector.stderr.log" || true
