@@ -1,0 +1,45 @@
+name: HITEL Place preserve policy stop and audit database
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-policy-stop-audit-20261210.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Preserve provider restriction and inspect local database without site requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" -u - "$DIR" <<'PYCODE'
+          import datetime,json,os,sqlite3,sys,time
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          evidence=json.loads((p/"place-policy-check.log").read_text())
+          assert evidence["site_automation_permitted"] is False
+          stop=p/"site-probe-stop.json"
+          if not stop.exists():
+              try:
+                  with stop.open("x",encoding="utf-8") as f:
+                      json.dump({"reason":"PROVIDER_ROBOTS_DISALLOW_AND_HTTP_429","time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"evidence":"place-policy-check.log","manual_clear_only":True},f,ensure_ascii=False)
+              except FileExistsError:pass
+          print("POLICY_STOP_PRESERVED",stop.exists(),flush=True)
+          time.sleep(3)
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+              db.execute("PRAGMA query_only=ON")
+              out={"counts":{t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","search_page","capture_response","place_detail_section")},"list_queue":dict(db.execute("SELECT state,count(*) FROM collection_task WHERE kind='category_list_page_v6' GROUP BY state")),"detail_queue":dict(db.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state")),"integrity":db.execute("PRAGMA quick_check").fetchone()[0],"fk_errors":len(db.execute("PRAGMA foreign_key_check").fetchall()),"site_requests":0,"stop_marker":stop.exists()}
+          h=p/"collector-heartbeat.json"
+          if h.exists():
+              v=json.loads(h.read_text());out["heartbeat"]={k:v.get(k) for k in ("time","pid","state","last_event","current_task")}
+          print("POLICY_STOP_AUDIT "+json.dumps(out,ensure_ascii=False),flush=True)
+          PYCODE
