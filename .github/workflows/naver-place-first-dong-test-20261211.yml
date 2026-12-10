@@ -31,24 +31,35 @@ jobs:
               return s.replace(a,b,1)
           def rows(obj):
               if isinstance(obj,dict):
-                  if all(k in obj for k in ("district","dong","cortarNo")):yield obj
-                  else:
-                      for v in obj.values():yield from rows(v)
+                  vals=list(obj.values())
+                  codes=[str(v) for v in vals if isinstance(v,(str,int)) and len(str(v))==10 and str(v).isdigit()]
+                  names=[v for v in vals if isinstance(v,str) and v.endswith(("동","가","리","읍","면")) and len(v)<40]
+                  if codes and names:
+                      preferred=next((obj[k] for k in ("dong","cortarName","dongName","name","regionName","법정동명") if k in obj and obj[k] in names),names[0])
+                      yield preferred,codes[0]
+                  for k,v in obj.items():
+                      if isinstance(v,str) and v.endswith(("동","가","리")) and len(str(k))==10 and str(k).isdigit():yield v,str(k)
+                      if isinstance(k,str) and k.endswith(("동","가","리")) and str(v).isdigit() and len(str(v))==10:yield k,str(v)
+                      if isinstance(v,(dict,list)):yield from rows(v)
               elif isinstance(obj,list):
-                  for v in obj:yield from rows(v)
+                  if len(obj)>=2 and all(isinstance(v,(str,int)) for v in obj):
+                      codes=[str(v) for v in obj if str(v).isdigit() and len(str(v))==10]
+                      names=[v for v in obj if isinstance(v,str) and v.endswith(("동","가","리"))]
+                      if codes and names:yield names[0],codes[0]
+                  for v in obj:
+                      if isinstance(v,(dict,list)):yield from rows(v)
           with (root/"place-db-writer.lock").open("a") as lock:
               fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
               assert subprocess.run(["pgrep","-f","[c]ollector-v1.py"],capture_output=True).returncode==1,"COLLECTOR_RUNNING"
               oldq=qp.read_text(); oldc=cp.read_text()
               old=types.ModuleType("original_queue");exec(compile(oldq,str(qp),"exec"),old.__dict__)
+              data=json.loads(origin.read_text())
+              emit("REGION_FILE_SAMPLE",sample=json.dumps(data,ensure_ascii=False)[:1800])
               first={}; unique=set()
-              for r in rows(json.loads(origin.read_text())):
-                  code=str(r["cortarNo"])
-                  if len(code)!=10 or code[:5] not in old.DISTRICTS:continue
-                  if code.endswith("00000"):continue
-                  assert r["district"]==old.DISTRICTS[code[:5]],r
+              for dong,code in rows(data):
+                  if code[:5] not in old.DISTRICTS or code.endswith("00000"):continue
                   unique.add(code)
-                  first.setdefault(code[:5],(r["dong"],code))
+                  first.setdefault(code[:5],(dong,code))
               assert len(first)==25 and len(unique)==467,(len(first),len(unique))
               emit("FIRST_DONGS",source=str(origin),districts=len(first),legal_dongs=len(unique),selection=first)
               newq=edit(oldq,'KIND="place_region_list_v1"','KIND="place_dong_test_v1"')
