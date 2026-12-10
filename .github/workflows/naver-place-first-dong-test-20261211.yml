@@ -1,0 +1,120 @@
+name: HITEL Place first-dong test queue and completion rules
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-first-dong-test-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Verify first legal dong per district and install tested completion rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import ast,fcntl,json,os,sqlite3,subprocess,types,shutil,tempfile,datetime
+          from pathlib import Path
+          root=Path.home()/"HITEL-NaverPlace-mac/database-v1"
+          origin=Path.home()/"HITEL-NaverLand/seoul-region-survey-20261204/seoul_regions.json"
+          qp=root/"region-queue-v1.py"; cp=root/"collector-v1.py"; dbp=root/"place-research-v1.sqlite3"
+          def emit(name,**data):print(name,json.dumps(data,ensure_ascii=False),flush=True)
+          def edit(s,a,b):
+              assert s.count(a)==1,(a,s.count(a))
+              return s.replace(a,b,1)
+          def rows(obj):
+              if isinstance(obj,dict):
+                  if all(k in obj for k in ("district","dong","cortarNo")):yield obj
+                  else:
+                      for v in obj.values():yield from rows(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from rows(v)
+          with (root/"place-db-writer.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              assert subprocess.run(["pgrep","-f","[c]ollector-v1.py"],capture_output=True).returncode==1,"COLLECTOR_RUNNING"
+              oldq=qp.read_text(); oldc=cp.read_text()
+              old=types.ModuleType("original_queue");exec(compile(oldq,str(qp),"exec"),old.__dict__)
+              first={}; unique=set()
+              for r in rows(json.loads(origin.read_text())):
+                  code=str(r["cortarNo"])
+                  if len(code)!=10 or code[:5] not in old.DISTRICTS:continue
+                  if code.endswith("00000"):continue
+                  assert r["district"]==old.DISTRICTS[code[:5]],r
+                  unique.add(code)
+                  first.setdefault(code[:5],(r["dong"],code))
+              assert len(first)==25 and len(unique)==467,(len(first),len(unique))
+              emit("FIRST_DONGS",source=str(origin),districts=len(first),legal_dongs=len(unique),selection=first)
+              newq=edit(oldq,'KIND="place_region_list_v1"','KIND="place_dong_test_v1"')
+              newq=edit(newq,'MAX_RESULTS=300','MAX_RESULTS=300\nFIRST_DONGS='+repr(first))
+              newq=edit(newq,'return f"place-region-v1:{district}:{category}:{offset}"','return f"place-dong-test-v1:{FIRST_DONGS[district][1]}:{category}:{offset}"')
+              newq=edit(newq,'return {"district_code":district,"district_name":DISTRICTS[district],"category":category,"start_offset":offset,"query":"서울 "+DISTRICTS[district]+" "+category,"max_results":MAX_RESULTS}','dong,code=FIRST_DONGS[district]\n    return {"district_code":district,"district_name":DISTRICTS[district],"dong":dong,"dong_code":code,"category":category,"start_offset":offset,"query":"서울 "+DISTRICTS[district]+" "+dong+" "+category,"max_results":MAX_RESULTS}')
+              # Normal verified final page and empty results are completed; uncertain navigation must not masquerade as completed.
+              newq=edit(newq,'        c.execute("UPDATE collection_task SET state=\'COMPLETED\',last_success_offset=?,last_error=NULL,updated_at=? WHERE task_id=?",(offset,utc(),j["task_id"]))','''        if termination=="unknown":
+                      state="FAILED" if j["attempt_count"]>=MAX_ATTEMPTS else "PARTIAL"
+                      c.execute("UPDATE collection_task SET state=?,last_error='PAGINATION_UNCONFIRMED',updated_at=? WHERE task_id=?",(state,utc(),j["task_id"]))
+                      c.execute("UPDATE collection_attempt SET result=?,error_code='PAGINATION_UNCONFIRMED',response_id=?,finished_at=? WHERE attempt_id=?",(state,response,utc(),j["attempt_id"]))
+                      return termination,None
+                  c.execute("UPDATE collection_task SET state='COMPLETED',last_success_offset=?,last_error=NULL,updated_at=? WHERE task_id=?",(offset,utc(),j["task_id"]))''')
+              # A captured, valid list with neither the next page number nor an enabled Next control is terminal.
+              newc=edit(oldc,'            if eligible:\n                has_next=True\n                next_offset=last+1','''            if eligible:
+                          has_next=True
+                          next_offset=last+1
+                      else:
+                          # Do not confuse an enabled page-group navigation button with the end.
+                          candidates=frame.get_by_role("button",name=re.compile(r"^(다음|다음 페이지|다음 페이지 목록|Next|Next page)$",re.I)).all()
+                          active=[]
+                          for loc in candidates:
+                              if loc.is_visible() and loc.is_enabled() and loc.get_attribute("aria-disabled")!="true":active.append(loc)
+                          has_next=True if active else False''')
+              # Ensure regex dependency is explicit, retaining module docstring and future imports.
+              tree=ast.parse(newc)
+              if not any(isinstance(n,ast.Import) and any(a.name=="re" for a in n.names) for n in tree.body):
+                  anchor=next(n for n in tree.body if isinstance(n,(ast.Import,ast.ImportFrom)) and not (isinstance(n,ast.ImportFrom) and n.module=="__future__"))
+                  lines=newc.splitlines(True);lines.insert(anchor.lineno-1,"import re\n");newc="".join(lines)
+              compile(newc,str(cp),"exec");m=types.ModuleType("test_queue");exec(compile(newq,str(qp),"exec"),m.__dict__)
+              assert set(m.CATEGORIES)=={"모텔","병원","약국","음식점","헤어샵","호텔"}
+              cases=[((281,20,500,True,301),("limited",None)),((1,73,73,False,None),("terminal",None)),((1,20,None,False,None),("terminal",None)),((1,0,0,False,None),("terminal",None)),((1,70,1000,True,71),("more",71)),((1,70,1000,True,None),("unknown",None))]
+              for args,want in cases:assert m.decision(*args)==want
+              def snapshot(c):return {t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","collection_attempt")}
+              with sqlite3.connect(dbp.as_uri()+"?mode=ro",uri=True) as original,sqlite3.connect(":memory:") as shadow:
+                  original.backup(shadow);shadow.execute("PRAGMA foreign_keys=ON")
+                  before=snapshot(shadow)
+                  with shadow:assert m.seed(shadow)==150 and m.seed(shadow)==0
+                  assert m.metrics(shadow)=={"PENDING":150}
+                  queries=set()
+                  for i in range(150):
+                      j=m.claim(shadow);s=j["scope"];assert s["start_offset"]==1;queries.add(s["query"])
+                      # Synthetic task lifecycle only; no provider data is recorded.
+                      with shadow:
+                          shadow.execute("UPDATE collection_task SET state='COMPLETED' WHERE task_id=?",(j["task_id"],))
+                          shadow.execute("UPDATE collection_attempt SET result='COMPLETED',finished_at=? WHERE attempt_id=?",(m.utc(),j["attempt_id"]))
+                  assert len(queries)==150 and m.claim(shadow) is None and m.metrics(shadow)=={"COMPLETED":150}
+                  assert shadow.execute("PRAGMA quick_check").fetchone()[0]=="ok" and not shadow.execute("PRAGMA foreign_key_check").fetchall()
+                  emit("OFFLINE_TEST_PASS",combinations=len(queries),termination_cases=len(cases),network_requests=0)
+              # Install only after fixture validation. Existing district queue and data remain intact.
+              suffix=datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+              qb=qp.with_name(qp.name+".before-first-dong-"+suffix);cb=cp.with_name(cp.name+".before-first-dong-"+suffix)
+              shutil.copy2(qp,qb);shutil.copy2(cp,cb)
+              try:
+                  with sqlite3.connect(dbp) as c:
+                      c.execute("PRAGMA foreign_keys=ON");c.execute("BEGIN IMMEDIATE")
+                      preserved=snapshot(c)
+                      assert m.seed(c)==150 and m.seed(c)==0
+                      assert m.metrics(c)=={"PENDING":150} and snapshot(c)==preserved
+                      assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok" and not c.execute("PRAGMA foreign_key_check").fetchall()
+                      for target,code in ((qp,newq),(cp,newc)):
+                          fd,tmp=tempfile.mkstemp(prefix=".first-dong-",dir=root)
+                          with os.fdopen(fd,"w") as f:f.write(code);f.flush();os.fsync(f.fileno())
+                          os.chmod(tmp,0o700);os.replace(tmp,target)
+              except BaseException:
+                  shutil.copy2(qb,qp);shutil.copy2(cb,cp)
+                  raise
+              emit("INSTALLED",queue=m.metrics(sqlite3.connect(dbp)),data_preserved=preserved,collector_started=False,network_requests=0)
+          PY
