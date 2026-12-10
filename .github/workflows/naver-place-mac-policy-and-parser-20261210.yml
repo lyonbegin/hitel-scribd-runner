@@ -1,0 +1,113 @@
+name: HITEL Place document parser offline regression and scope policy
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-policy-and-parser-20261210.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install offline parser candidate and check robots for ordinary list paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cat > "$DIR/initial-list-parser-v1.py" <<'PYCODE'
+          import json,re
+          def resolve(state,v):
+              return state.get(v["__ref"],{}) if isinstance(v,dict) and isinstance(v.get("__ref"),str) else v
+          def pid(x):
+              if not isinstance(x,dict):return None
+              v=x.get("id") or x.get("placeId") or x.get("businessId")
+              return str(v) if type(v) in (str,int) and re.fullmatch(r"[0-9]{4,20}",str(v)) else None
+          def candidates(state,query,offset=1):
+              out=[]
+              for k,v in state.get("ROOT_QUERY",{}).items():
+                  name=k.split("(")[0]
+                  if name not in ("placeList","accommodationSearch"):continue
+                  try:
+                      args=json.loads(k[k.index("(")+1:-1])
+                      inp=args.get("input",args)
+                  except (ValueError,AttributeError,TypeError):continue
+                  if not isinstance(inp,dict) or inp.get("query")!=query or type(inp.get("start")) is not int or inp["start"]!=offset:continue
+                  def walk(value,trail,total=None,depth=0):
+                      if depth>5:return
+                      value=resolve(state,value)
+                      if isinstance(value,dict):
+                          total=next((value[z] for z in ("total","totalCount") if type(value.get(z)) is int),total)
+                          for field in ("businesses","business","items","list","results","accommodations","places"):
+                              if field in value:walk(value[field],trail+[field],total,depth+1)
+                      elif isinstance(value,list):
+                          rows=[resolve(state,x) for x in value]
+                          ids=[pid(x) for x in rows]
+                          if not all(ids) or len(set(ids))!=len(ids):return
+                          if not all(isinstance(x.get("name") or x.get("businessName") or x.get("displayName"),str) for x in rows):return
+                          out.append({"root":name,"path":".".join(trail),"total":total,"rows":rows})
+                  walk(v,[name])
+              return out
+          def public_rows(candidate,visible_names):
+              # Only public display names corroborated by the rendered ordinary page.
+              out=[]
+              for row in candidate["rows"]:
+                  name=row.get("name") or row.get("businessName") or row.get("displayName")
+                  if name not in visible_names:continue
+                  out.append({"id":pid(row),"name":name})
+              return out
+          def tests():
+              q="fixture only"
+              key=lambda root,query,start:root+"("+json.dumps({"input":{"query":query,"start":start}})+")"
+              a={"id":"12345","name":"A","secret":"not exported"}
+              b={"id":"12346","name":"B"}
+              state={"ROOT_QUERY":{key("placeList",q,1):{"businesses":{"total":2,"items":[{"__ref":"X:1"},{"__ref":"X:2"}]}},key("adBusinesses",q,1):{"items":[a]},key("placeList","different",1):{"businesses":{"items":[a]}},key("placeList",q,2):{"businesses":{"items":[b]}}},"X:1":a,"X:2":b}
+              got=candidates(state,q)
+              assert len(got)==1 and got[0]["total"]==2 and got[0]["path"]=="placeList.businesses.items"
+              assert public_rows(got[0],{"A"})==[{"id":"12345","name":"A"}]
+              state={"ROOT_QUERY":{key("accommodationSearch",q,1):{"business":{"items":[a,b],"totalCount":2}}}}
+              got=candidates(state,q)
+              assert len(got)==1 and got[0]["path"]=="accommodationSearch.business.items"
+              assert len(public_rows(got[0],{"A","B"}))==2
+              state={"ROOT_QUERY":{key("placeList",q,1):{"businesses":{"items":[a,a]}}}}
+              assert candidates(state,q)==[]
+              print("PARSER_FIXTURE_TESTS_OK query_offset,reference_resolution,ad_exclusion,visible_projection,duplicate_rejection",flush=True)
+          if __name__=="__main__":tests()
+          PYCODE
+          "$PY" -m py_compile "$DIR/initial-list-parser-v1.py"
+          "$PY" -u "$DIR/initial-list-parser-v1.py"
+          "$PY" -u - "$DIR" <<'POLICY'
+          import json,sys,urllib.request,urllib.error,urllib.robotparser,datetime
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          checks=[]
+          targets={"map.naver.com":["/p/search/test"],"pcmap.place.naver.com":["/place/list","/accommodation/list"],"pcmap-api.place.naver.com":["/graphql"]}
+          for host,paths in targets.items():
+              url="https://"+host+"/robots.txt"
+              row={"host":host,"url":url}
+              try:
+                  req=urllib.request.Request(url,headers={"User-Agent":"HITEL-Place-PolicyCheck/1.0"})
+                  with urllib.request.urlopen(req,timeout=10) as res:
+                      status=res.status;body=res.read(65536).decode("utf-8","replace")
+                      row["status"]=status
+                      row["rules"]=[x.strip() for x in body.splitlines() if x.strip().lower().startswith(("user-agent:","allow:","disallow:"))][:100]
+                      parser=urllib.robotparser.RobotFileParser()
+                      parser.parse(body.splitlines())
+                      row["allow"]={path:parser.can_fetch("HITEL-Place", "https://"+host+path) for path in paths}
+                      row["verified"]=status==200 and bool(row["rules"])
+              except urllib.error.HTTPError as e:
+                  row.update(status=e.code,verified=False,allow={path:False for path in paths})
+              except Exception as e:
+                  row.update(error=type(e).__name__,verified=False,allow={path:False for path in paths})
+              checks.append(row)
+              print("ROBOTS_CHECK "+json.dumps(row,ensure_ascii=False),flush=True)
+          result={"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"checks":checks,"site_automation_permitted":all(x["verified"] and all(x["allow"].values()) for x in checks)}
+          (p/"place-policy-check.log").write_text(json.dumps(result,ensure_ascii=False)+"\n")
+          print("POLICY_RESULT "+json.dumps({"site_automation_permitted":result["site_automation_permitted"],"db_modified":False},ensure_ascii=False),flush=True)
+          POLICY
