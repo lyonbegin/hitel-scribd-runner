@@ -16,7 +16,7 @@ jobs:
       - name: Read current V3 collector and SQL maintenance without site requests
         shell: bash
         run: |
-          # Read-only current status refresh 2026-12-09 KST; no worker restarts.
+          # Read-only post-reconnect disk, database and local script diagnostics.
           set -euo pipefail
           test "$RUNNER_NAME" = HITEL-Kyobo-Mac
           ROOT="$HOME/HITEL-Kyobo-mac"
@@ -57,6 +57,31 @@ jobs:
                   print("EVENTS",name)
                   for line in p.read_text().splitlines()[-18:]:print(line)
           PY
+          echo MAC_STORAGE
+          df -h "$ROOT"
+          echo MAC_UPTIME
+          uptime
+          echo LOCAL_DATABASE_HEALTH
+          "$ROOT/.venv/bin/python" - "$ROOT" <<'PY'
+          import json,sqlite3,sys,shutil,os,plistlib,subprocess
+          from pathlib import Path
+          r=Path(sys.argv[1]);d=r/"domestic-db"
+          s=shutil.disk_usage(d)
+          print("DISK_BYTES",json.dumps({"total":s.total,"used":s.used,"free":s.free}))
+          for name in ("kyobo","scribd"):
+              p=d/(name+".sqlite3")
+              with sqlite3.connect(p.as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+                  print("DB_HEALTH",json.dumps({"name":name,"quick_check":db.execute("PRAGMA quick_check").fetchall(),"foreign_key_errors":len(db.execute("PRAGMA foreign_key_check").fetchall()),"journal_mode":db.execute("PRAGMA journal_mode").fetchone()[0],"failure_counts":db.execute("SELECT last_error,count(*) FROM jobs WHERE status IN ('failed','partial','blocked') GROUP BY last_error ORDER BY count(*) DESC LIMIT 12").fetchall(),"files_bytes":{x.name:x.stat().st_size for x in (p,Path(str(p)+"-wal"),Path(str(p)+"-shm")) if x.exists()}},ensure_ascii=False))
+          for label in ("com.hitel.kyobo.catalog-collector-v3","com.hitel.kyobo.ddg-search-v1","com.hitel.kyobo.sql-maintenance-v2","com.hitel.kyobo.scribd-result-ingest-v1","com.hitel.kyobo.progress-watchdog"):
+              p=Path.home()/"Library/LaunchAgents"/(label+".plist")
+              if p.exists():
+                  o=plistlib.loads(p.read_bytes())
+                  print("AGENT_CONFIG",json.dumps({"label":label,"program":o.get("ProgramArguments"),"keepalive":o.get("KeepAlive"),"run_at_load":o.get("RunAtLoad")},ensure_ascii=False))
+          for p in (Path.home()/"actions-runner-kyobo"/"runner_watchdog.py",d/"catalog_collector_v4.py",d/"ddg_search_v2.py",d/"sql_maintenance_v2.py",d/"scribd_result_ingest_v1.py"):
+              print("SCRIPT",json.dumps({"name":p.name,"present":p.is_file(),"bytes":p.stat().st_size if p.is_file() else None}))
+          PY
+          echo CDP_VERSION
+          curl -fsS --max-time 5 http://127.0.0.1:9888/json/version | "$ROOT/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);print(json.dumps({k:d.get(k) for k in ("Browser","Protocol-Version")}))'
           echo KYOBO_CDP_TABS
           curl -fsS --max-time 5 http://127.0.0.1:9888/json/list | "$ROOT/.venv/bin/python" -c 'import sys,json;from urllib.parse import urlsplit;print(json.dumps([{"type":x.get("type"),"host":urlsplit(x.get("url","")).hostname,"path":urlsplit(x.get("url","")).path,"title":x.get("title")} for x in json.load(sys.stdin) if x.get("type")=="page"],ensure_ascii=False))'
 
