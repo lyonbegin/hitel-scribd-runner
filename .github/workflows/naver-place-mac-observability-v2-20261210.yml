@@ -1,0 +1,217 @@
+name: HITEL Place comprehensive observability offline patch
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-observability-v2-20261210.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  test:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Verify detailed logs against saved JSON then install source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$DIR" <<'PYCODE'
+          import ast, collections, datetime, fcntl, hashlib, json, os, re, shutil, sqlite3, sys, tempfile, time, traceback, types
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          root=Path(sys.argv[1]); src=root/"collector-v1.py"
+          assert (root/"site-probe-stop.json").exists(), "POLICY_STOP_REQUIRED"
+          def output(event,**kw): print(event,json.dumps(kw,ensure_ascii=False),flush=True)
+          with (root/"place-db-writer.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              old=src.read_text(); old_hash=hashlib.sha256(src.read_bytes()).hexdigest()
+              assert old_hash=="324df7154fb8d7927704b5681a170095814d0fac7315b8d7b364121b27f9abfb",old_hash
+              new=old
+              def edit(a,b):
+                  global new
+                  assert new.count(a)==1,("ANCHOR",a[:100],new.count(a))
+                  new=new.replace(a,b,1)
+              helpers='''def trace_error(exc):
+              return {"error_type":type(exc).__name__,"error_line":getattr(exc,"lineno",None),"error_column":getattr(exc,"colno",None),"error_offset":getattr(exc,"pos",None),"stack":[{"file":Path(x.filename).name,"line":x.lineno,"function":x.name} for x in traceback.extract_tb(exc.__traceback__)[-12:]]}
+          def trace_request(req):
+              u=urlsplit(req.url)
+              return {"request_id":str(id(req)),"host":u.hostname,"route":"/graphql" if u.path=="/graphql" else "other","resource":json_name(req.resource_type),"method":json_name(getattr(req,"method",None))}
+          def trace_candidate(e,query,offset,roots):
+              m=e.get("meta",{}); rows=arr(obj(obj(e.get("value")).get("businesses")).get("items"))
+              reasons=[]
+              if e.get("phase")!="search":reasons.append("PHASE_MISMATCH")
+              if e.get("root") not in roots:reasons.append("ROOT_MISMATCH")
+              if m.get("query")!=query:reasons.append("QUERY_MISMATCH")
+              if m.get("start")!=offset:reasons.append("OFFSET_MISMATCH")
+              if not rows:reasons.append("EMPTY_ROWS")
+              return {"root":json_name(e.get("root")),"operation":json_name(e.get("operation")),"expected_offset":offset,"observed_offset":m.get("start"),"display":m.get("display"),"rows":len(rows),"reasons":reasons}
+          '''
+              edit("class AccessStop(Exception):pass",helpers+"\nclass AccessStop(Exception):pass")
+              edit('        page.context.on("response",self.status);page.context.on("requestfinished",self.done)',
+          '''        self.trace_pending={}
+                  page.context.on("response",self.status);page.context.on("requestfinished",self.done)
+                  page.context.on("request",self.trace_started);page.context.on("requestfailed",self.trace_failed)
+                  json_diagnostic("TRACE_LISTENERS_READY",phase=self.phase)
+              def trace_started(self,req):
+                  if urlsplit(req.url).hostname not in ALLOWED:return
+                  self.trace_pending[id(req)]=time.monotonic()
+                  json_diagnostic("TRACE_REQUEST_START",phase=self.phase,**trace_request(req))
+              def trace_failed(self,req):
+                  if urlsplit(req.url).hostname not in ALLOWED:return
+                  started=self.trace_pending.pop(id(req),None)
+                  failure=getattr(req,"failure",None)
+                  code=re.search(r"(?:net::)?ERR_[A-Z_0-9]+",failure or "")
+                  json_diagnostic("TRACE_REQUEST_FAILED",phase=self.phase,reason=code.group(0) if code else "TRANSPORT_FAILURE",elapsed_ms=round((time.monotonic()-started)*1000) if started is not None else None,**trace_request(req))''')
+              edit('    def status(self,r):\n','''    def status(self,r):
+                  if urlsplit(r.url).hostname in ALLOWED:
+                      json_diagnostic("TRACE_HTTP_RESPONSE",phase=self.phase,status=r.status,content_type=str(r.headers.get("content-type","")).split(";")[0][:80],**trace_request(r.request))
+          ''')
+              edit('        if self.denied or STOP.exists():return\n        if u.path!=', '''        started=self.trace_pending.pop(id(req),None)
+                  info=trace_request(req)
+                  json_diagnostic("TRACE_REQUEST_FINISHED",phase=self.phase,elapsed_ms=round((time.monotonic()-started)*1000) if started is not None else None,**info)
+                  if self.denied or STOP.exists():
+                      json_diagnostic("TRACE_POLICY_STOP",phase=self.phase,**info)
+                      return
+                  if u.path!=''')
+              edit('        try:\n            f=req.frame\n            if f.page!=self.page:return\n            r=req.response()',
+          '''        stage="FRAME_LOOKUP"
+                  try:
+                      f=req.frame
+                      if f.page!=self.page:
+                          json_diagnostic("TRACE_OTHER_PAGE",phase=self.phase,**info)
+                          return
+                      stage="RESPONSE_LOOKUP"
+                      r=req.response()
+                      if r is None:
+                          json_diagnostic("TRACE_RESPONSE_MISSING",phase=self.phase,**info)
+                          return''')
+              edit('            raw=r.json()\n            try:post=req.post_data_json\n            except Exception:post=None',
+          '''            stage="JSON_PARSE"
+                      json_diagnostic("TRACE_JSON_PARSE_START",phase=self.phase,content_length=str(r.headers.get("content-length",""))[:20],**info)
+                      raw=r.json()
+                      json_diagnostic("TRACE_JSON_PARSE_OK",phase=self.phase,shape=type(raw).__name__,batch_count=len(raw) if isinstance(raw,list) else 1,**info)
+                      stage="POST_PARSE"
+                      try:post=req.post_data_json
+                      except Exception as e:
+                          post=None
+                          json_diagnostic("TRACE_POST_PARSE_FAILED",phase=self.phase,**trace_error(e),**info)''')
+              edit('                if not isinstance(e,dict):continue\n                op=obj(ops[i]) if i<len(ops) else {}',
+          '''                if not isinstance(e,dict):
+                              json_diagnostic("TRACE_BATCH_ITEM_REJECTED",batch_index=i,shape=type(e).__name__,**info)
+                              continue
+                          op=obj(ops[i]) if i<len(ops) else {}''')
+              edit('                for k,v in obj(e.get("data")).items():','''                stage="GRAPHQL_DATA"
+                          if not obj(e.get("data")):
+                              json_diagnostic("TRACE_GRAPHQL_DATA_MISSING",batch_index=i,operation=json_name(op.get("operationName")),has_errors=bool(e.get("errors")),data_shape=type(e.get("data")).__name__,**info)
+                          for k,v in obj(e.get("data")).items():''')
+              edit('                    if reason!="ACCEPTED_FOR_PROJECTION":continue','''                    if reason!="ACCEPTED_FOR_PROJECTION":continue
+                              stage="PROJECTION"
+                              json_diagnostic("TRACE_PROJECTION_START",operation=json_name(op.get("operationName")),root=json_name(k),batch_index=i,**info)''')
+              edit('                        v={"businesses":{"items":[{a:x[a] for a in keys if a in x} for x in rows if isinstance(x,dict) and w.pid(x.get("id") or x.get("placeId"))],"total":g.get("total")}}','''                        v={"businesses":{"items":[{a:x[a] for a in keys if a in x} for x in rows if isinstance(x,dict) and w.pid(x.get("id") or x.get("placeId"))],"total":g.get("total")}}
+                                  kept=len(v["businesses"]["items"])
+                                  json_diagnostic("TRACE_LIST_PROJECTION",root=json_name(k),input_rows=len(rows),kept_rows=kept,rejected_rows=len(rows)-kept,source_shape=type(g).__name__,reported_total=g.get("total") if type(g.get("total")) is int else None,**info)''')
+              edit('                    self.events.append({"phase":self.phase,','''                    stage="EVENT_BUFFER"
+                              json_diagnostic("TRACE_BUFFER_APPEND",root=json_name(k),operation=json_name(op.get("operationName")),start=meta.get("start") if type(meta.get("start")) is int else None,display=meta.get("display") if type(meta.get("display")) is int else None,buffer_index=len(self.events),**info)
+                              self.events.append({"phase":self.phase,''')
+              edit('            json_diagnostic("JSON_PARSE_ERROR",phase=self.phase,error=type(e).__name__)','''            json_diagnostic("JSON_PARSE_ERROR" if stage=="JSON_PARSE" else "TRACE_CALLBACK_ERROR",phase=self.phase,stage=stage,**trace_error(e),**info)''')
+              edit('    deadline=time.monotonic()+timeout\n    roots=("placeList","restaurants","openingRestaurants")','''    deadline=time.monotonic()+timeout
+              roots=("placeList","restaurants","openingRestaurants")
+              json_diagnostic("TRACE_LIST_WAIT_START",expected_offset=offset,timeout_seconds=timeout,start_index=start_index)
+              seen=start_index''')
+              edit('        if matches:return matches\n        g.page.wait_for_timeout(250)\n    return []','''        for e in g.events[seen:]:
+                      json_diagnostic("TRACE_LIST_CANDIDATE",**trace_candidate(e,query,offset,roots))
+                  seen=len(g.events)
+                  if matches:
+                      json_diagnostic("TRACE_LIST_MATCH",expected_offset=offset,count=len(matches))
+                      return matches
+                  g.page.wait_for_timeout(250)
+              json_diagnostic("TRACE_LIST_TIMEOUT",expected_offset=offset,buffered=len(g.events)-start_index,pending_requests=len(g.trace_pending),callback_errors=len(g.errors))
+              return []''')
+              edit('    if not eligible:\n        raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:', '''    json_diagnostic("TRACE_PAGE_CONTROL",page=page_no,matches=len(matches),eligible=len(eligible),states=[{"visible":d.get("visible"),"enabled":d.get("enabled"),"rect":d.get("rect"),"error":d.get("error")} for d in diagnostics])
+              if not eligible:
+                  raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:''')
+              edit('            page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=22000)','''            json_diagnostic("TRACE_NAVIGATION_START",category=CAT,offset=OFFSET)
+                      nav_response=page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=22000)
+                      json_diagnostic("TRACE_NAVIGATION_END",status=nav_response.status if nav_response else None,frame_count=len(page.frames))''')
+              edit('                if frame and urlsplit(frame.url).hostname=="pcmap.place.naver.com" and frame.locator(selector).count():f=frame;break','''                n=frame.locator(selector).count() if frame and urlsplit(frame.url).hostname=="pcmap.place.naver.com" else 0
+                          json_diagnostic("TRACE_FRAME_POLL",frame_present=bool(frame),selector_count=n,attempt=_+1)
+                          if n:f=frame;break''')
+              edit('    root=event["root"];v=event["value"];ts=utc()','''    root=event["root"];v=event["value"];ts=utc()
+              json_diagnostic("TRACE_SQL_BEGIN",root=json_name(root),operation=json_name(event.get("operation")),seq=seq,detail=bool(p))''')
+              edit('            emit("DUPLICATE_SKIPPED",root=root,canonical=existing[0]);return None','''            json_diagnostic("TRACE_SQL_DUPLICATE",root=json_name(root),response_id=existing[0])
+                      emit("DUPLICATE_SKIPPED",root=root,canonical=existing[0]);return None''')
+              edit('            stage_traceback=traceback.format_exc()[-3000:]','''            stage_traceback=traceback.format_exc()[-3000:]
+                      json_diagnostic("TRACE_TASK_EXCEPTION",list_saved=list_saved,**trace_error(e))''')
+              compile(new,str(src),"exec")
+              tree=ast.parse(new); worker=ast.parse((root/"worker-v3.py").read_text())
+              roots=next(n for n in worker.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="ROOTS" for t in n.targets))
+              wn={};exec(compile(ast.Module(body=[roots],type_ignores=[]),"<roots>","exec"),wn)
+              with tempfile.TemporaryDirectory(prefix="place-trace-offline-") as td:
+                  tmp=Path(td);ns={"ROOT":tmp,"STOP":tmp/"stop","CURRENT_TASK":"OFFLINE","ALLOWED":{"pcmap-api.place.naver.com"},"re":re,"json":json,"urlsplit":urlsplit,"datetime":datetime,"time":time,"traceback":traceback,"Path":Path,"w":types.SimpleNamespace(ROOTS=wn["ROOTS"],pid=lambda x:str(x) if x else None,project=lambda x:x)}
+                  names={"utc","obj","arr","path_id","json_name","json_diagnostic","trace_error","trace_request","trace_candidate","AccessStop","Browser","wait_for_list_event"}
+                  nodes=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names]
+                  assert len(nodes)==len(names)
+                  exec(compile(ast.Module(body=nodes,type_ignores=[]),"<offline actual patched source>","exec"),ns)
+                  class Context:
+                      def __init__(self):self.callbacks={}
+                      def on(self,e,cb):self.callbacks[e]=cb
+                  class Page:
+                      def __init__(self):self.context=Context()
+                      def wait_for_timeout(self,x):pass
+                  class Response:
+                      def __init__(self,req,body,status=200,headers=None):
+                          self.request=req;self.url=req.url;self.body=body;self.status=status;self.headers=headers or {"content-type":"application/json"}
+                      def json(self):
+                          if isinstance(self.body,Exception):raise self.body
+                          return self.body
+                  class Request:
+                      def __init__(self,page,body,op="Fixture",status=200,headers=None,missing=False,post_error=False):
+                          self.url="https://pcmap-api.place.naver.com/graphql";self.resource_type="xhr";self.method="POST";self.failure="net::ERR_CONNECTION_RESET";self.frame=types.SimpleNamespace(page=page,name="searchIframe",url="https://pcmap.place.naver.com/place/list");self._post_error=post_error
+                          self._response=None if missing else Response(self,body,status,headers);self.op=op
+                      @property
+                      def post_data_json(self):
+                          if self._post_error:raise ValueError("fixture")
+                          return {"operationName":self.op,"variables":{"input":{"query":"fixture","start":1,"display":70}}}
+                      def response(self):return self._response
+                  p=Page();b=ns["Browser"](p)
+                  def feed(req):
+                      p.context.callbacks["request"](req)
+                      if req.response():p.context.callbacks["response"](req.response())
+                      p.context.callbacks["requestfinished"](req)
+                  with sqlite3.connect((root/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True) as db:
+                      db.execute("PRAGMA query_only=ON")
+                      tables=("place_identity","capture_response","search_page","place_detail_section")
+                      before={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}
+                      for op,k,v in db.execute("SELECT operation,root,public_payload_json FROM capture_response ORDER BY response_id"):
+                          feed(Request(p,{"data":{k:json.loads(v) if v is not None else None}},op))
+                      fixtures=[Request(p,{},missing=True),Request(p,{},status=500),Request(p,{},headers={"content-type":"text/html"}),Request(p,json.JSONDecodeError("fixture","{",1)),Request(p,{"errors":[{}]}),Request(p,[1]),Request(p,{"data":{"fixtureUnknown":{}}}),Request(p,{"data":{"placeList":None}}),Request(p,{"data":{"placeList":{"businesses":{"items":[{},{"id":"12345"}]}}}},post_error=True)]
+                      for req in fixtures:feed(req)
+                      req=Request(p,{});p.context.callbacks["request"](req);p.context.callbacks["requestfailed"](req)
+                      req=Request(p,{});p.context.callbacks["request"](req)
+                      b.check=lambda:None
+                      assert ns["wait_for_list_event"](b,"never",999,0,timeout=0.005)==[]
+                      lines=[json.loads(l) for l in (tmp/"collector-json-decisions.log").read_text().splitlines()]
+                      events=collections.Counter(x["event"] for x in lines)
+                      required=("TRACE_LISTENERS_READY","TRACE_REQUEST_START","TRACE_HTTP_RESPONSE","TRACE_REQUEST_FINISHED","TRACE_REQUEST_FAILED","TRACE_RESPONSE_MISSING","TRACE_JSON_PARSE_START","TRACE_JSON_PARSE_OK","JSON_PARSE_ERROR","TRACE_GRAPHQL_DATA_MISSING","TRACE_BATCH_ITEM_REJECTED","TRACE_POST_PARSE_FAILED","TRACE_PROJECTION_START","TRACE_LIST_PROJECTION","TRACE_BUFFER_APPEND","TRACE_LIST_CANDIDATE","TRACE_LIST_TIMEOUT")
+                      assert all(events[k]>0 for k in required),events
+                      assert any(x.get("reason")=="OFFSET_MISMATCH" or "OFFSET_MISMATCH" in x.get("reasons",[]) for x in lines)
+                      assert any(x["event"]=="TRACE_LIST_TIMEOUT" and x["pending_requests"]==1 for x in lines)
+                      assert db.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+                      after={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables};assert before==after
+                      for k in required:
+                          output("TRACE_TEST_EXAMPLE",record=next(x for x in lines if x["event"]==k))
+                      output("TRACE_TEST_RESULT",stored_responses=before["capture_response"],fixture_cases=len(fixtures)+2,event_counts=dict(events),before=before,after=after,network_requests=0)
+              backup=src.with_name("collector-v1.py.before-observability-v2-20261210")
+              assert not backup.exists();shutil.copy2(src,backup)
+              fd,temp=tempfile.mkstemp(prefix=".collector-observability-",dir=root)
+              with os.fdopen(fd,"w") as f:f.write(new);f.flush();os.fsync(f.fileno())
+              os.chmod(temp,0o700);os.replace(temp,src)
+              assert (root/"site-probe-stop.json").exists()
+              output("TRACE_PATCH_INSTALLED",old_sha256=old_hash,new_sha256=hashlib.sha256(src.read_bytes()).hexdigest(),compile="passed",stop_marker=True,production_db_modified=False)
+          
+          PYCODE
