@@ -1,0 +1,92 @@
+name: HITEL Place six category scope and Seoul district inventory
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-six-categories-region-inventory-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  scope:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Verify popup exclusion and local geographic inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$DIR" <<'PYCODE'
+          import fcntl,hashlib,json,os,shutil,sqlite3,sys,tempfile,types
+          from pathlib import Path
+          root=Path(sys.argv[1]); src=root/"split-queue-v6.py"
+          def out(event,**kw):print(event,json.dumps(kw,ensure_ascii=False),flush=True)
+          assert (root/"site-probe-stop.json").exists()
+          with (root/"place-db-writer.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              old=src.read_text()
+              assert hashlib.sha256(src.read_bytes()).hexdigest()=="5bf4ba9b9b393fd610c9e6686a2bc4dc951e0c124fa2f298cb4e70640413ed9f"
+              prev="'캠핑장','펜션','은행','편의점','마트','N주문','쿠폰'"
+              assert old.count(prev)==4,old.count(prev)
+              new=old.replace(prev,prev+",'팝업스토어'")
+              compile(new,str(src),"exec")
+              mod=types.ModuleType("queue_test");mod.__file__=str(src)
+              exec(compile(new,str(src),"exec"),mod.__dict__)
+              assert mod.MAX_RESULTS_PER_QUERY==300 and len(mod.EXCLUDED_CATEGORIES)==8
+              path=root/"place-research-v1.sqlite3"
+              def counts(c):return {t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","collection_attempt")}
+              def inventory(c):
+                  routes=[x[0] for x in c.execute("SELECT keyword FROM category_route ORDER BY keyword")]
+                  active=[x for x in routes if x not in mod.EXCLUDED_CATEGORIES]
+                  assert active==["모텔","병원","약국","음식점","헤어샵","호텔"],active
+                  regions=c.execute("SELECT count(*),count(DISTINCT district_code) FROM seoul_research_region").fetchone()
+                  assert regions==(467,25),regions
+                  c.execute("DROP VIEW IF EXISTS seoul_active_district_inventory")
+                  c.execute("""CREATE VIEW seoul_active_district_inventory AS
+                    SELECT DISTINCT r.district_code,s.category
+                    FROM seoul_research_region r JOIN seoul_research_scope s USING(region_code)
+                    WHERE s.category IN ('모텔','병원','약국','음식점','헤어샵','호텔')""")
+                  n=c.execute("SELECT count(*) FROM seoul_active_district_inventory").fetchone()[0]
+                  assert n==150,n
+                  coverage=c.execute("""SELECT district_code,count(*) FROM seoul_active_district_inventory GROUP BY district_code ORDER BY district_code""").fetchall()
+                  return {"active_categories":active,"districts":regions[1],"existing_region_codes":regions[0],"district_category_inventory":n,"district_coverage":coverage,"active_list_queue":mod.metrics(c)["list_pages"],"inventory_only":True}
+              with sqlite3.connect(path.as_uri()+"?mode=ro",uri=True) as db:
+                  db.execute("PRAGMA query_only=ON")
+                  before=counts(db)
+                  with sqlite3.connect(":memory:") as shadow:
+                      db.backup(shadow);shadow.execute("PRAGMA foreign_keys=ON")
+                      mod.test(shadow)
+                      with shadow:
+                          shadow.execute("UPDATE collection_task SET state='PENDING',attempt_count=0 WHERE task_id='list-v6:팝업스토어:1'")
+                          mod.seed_page(shadow,"팝업스토어",71)
+                      assert mod.claim(shadow) is None
+                      assert not shadow.execute("SELECT 1 FROM collection_task WHERE task_id='list-v6:팝업스토어:71'").fetchone()
+                      result=inventory(shadow)
+                      assert result["active_list_queue"]=={"COMPLETED":24},result
+                      assert counts(shadow)==before
+                      mod.verify(shadow)
+                      out("SIX_CATEGORY_SHADOW_PASS",**result)
+              backup=src.with_name("split-queue-v6.py.before-six-categories-20261211")
+              assert not backup.exists();shutil.copy2(src,backup)
+              fd,tmp=tempfile.mkstemp(prefix=".six-category-",dir=root)
+              with os.fdopen(fd,"w") as f:f.write(new);f.flush();os.fsync(f.fileno())
+              os.chmod(tmp,0o700)
+              try:
+                  with sqlite3.connect(path) as db:
+                      db.execute("PRAGMA foreign_keys=ON")
+                      db.execute("BEGIN IMMEDIATE")
+                      result=inventory(db)
+                      assert result["active_list_queue"]=={"COMPLETED":24}
+                      assert counts(db)==before
+                      mod.verify(db)
+                      os.replace(tmp,src)
+                  out("SIX_CATEGORY_INSTALLED",**result,counts=before,sha256=hashlib.sha256(src.read_bytes()).hexdigest(),network_requests=0,stop_preserved=True)
+              except BaseException:
+                  shutil.copy2(backup,src)
+                  raise
+          
+          PYCODE
