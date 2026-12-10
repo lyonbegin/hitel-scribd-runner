@@ -40,9 +40,12 @@ jobs:
           new_c=replace_once(old_c,
               'candidate_events=wait_for_list_event(g,query,OFFSET,0,timeout=3,allow_missing_meta=True)',
               'candidate_events=wait_for_list_event(g,query,OFFSET,0,timeout=12,allow_missing_meta=True)')
-          new_c=replace_once(new_c,
-              'page2_event_start=len(g.events)\n                            click_page_control(f,2)',
-              'controls=f.get_by_role("button",name="2",exact=True).all()\n                            if not any(x.is_visible() and x.is_enabled() for x in controls):\n                                raise RuntimeError("FIRST_PAGE_RESPONSE_UNCONFIRMED_NO_PAGE2")\n                            page2_event_start=len(g.events)\n                            click_page_control(f,2)')
+          pattern=r'(?m)^([ ]+)page2_event_start=len\(g\.events\)\n\1click_page_control\(f,2\)$'
+          def page2_guard(m):
+              i=m.group(1)
+              return i+'controls=f.get_by_role("button",name="2",exact=True).all()\n'+i+'if not any(x.is_visible() and x.is_enabled() for x in controls):\n'+i+'    raise RuntimeError("FIRST_PAGE_RESPONSE_UNCONFIRMED_NO_PAGE2")\n'+m.group(0)
+          new_c,n=re.subn(pattern,page2_guard,new_c)
+          assert n==1,("PAGE2_GUARD_ANCHOR_MISMATCH",n)
           # A projected empty array alone is not proof: require an explicit zero total,
           # exact query/offset and the existing successful response/host checks.
           anchor='and arr(obj(obj(ev["value"]).get("businesses")).get("items"))]'
