@@ -1,0 +1,59 @@
+name: HITEL Place lodging retained survey audit
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-lodging-retained-audit-20261210.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Read retained survey metadata only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$HOME/HITEL-NaverPlace-mac" <<'PYCODE'
+          import collections,json,re,sqlite3,sys
+          from pathlib import Path
+          base=Path(sys.argv[1])
+          def out(event,**k):print(event,json.dumps(k,ensure_ascii=False),flush=True)
+          assert (base/"database-v1/site-probe-stop.json").exists()
+          survey=base/"place-survey-20261204"
+          out("SURVEY_DIRECTORY",exists=survey.is_dir())
+          if survey.is_dir():
+              files=[p for p in survey.rglob("*") if p.is_file() and not p.is_symlink()]
+              out("SURVEY_FILES",count=len(files),files=[{"name":str(p.relative_to(survey)),"bytes":p.stat().st_size} for p in files[:200]])
+              def safe_keys(v):
+                  return sorted(str(k) for k in v if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}",str(k)))[:60] if isinstance(v,dict) else []
+              for p in files:
+                  if p.suffix.lower() not in (".json",".html",".js",".har",".log") or p.stat().st_size>30_000_000:continue
+                  s=p.read_text(errors="replace")
+                  if not any(x in s for x in ("캠핑장","펜션","accommodationSearch","AccommodationSearchItem","/accommodation/")):continue
+                  out("LODGING_FILE_MATCH",name=str(p.relative_to(survey)),bytes=p.stat().st_size,markers={k:s.count(k) for k in ("accommodationSearch","AccommodationSearchItem","__APOLLO_STATE__","캠핑장","펜션")})
+                  if p.suffix.lower()!=".json":continue
+                  try:obj=json.loads(s)
+                  except ValueError:continue
+                  hits=[]
+                  def walk(v,depth=0):
+                      if depth>15:return
+                      if isinstance(v,dict):
+                          if any(v.get(k) in ("캠핑장","펜션","호텔","모텔") for k in ("category","keyword","cat") if isinstance(v.get(k),str)):
+                              hits.append({"category":next(v[k] for k in ("category","keyword","cat") if isinstance(v.get(k),str) and v[k] in ("캠핑장","펜션","호텔","모텔")),"keys":safe_keys(v),"children":{k:{"type":type(a).__name__,"length":len(a),"keys":safe_keys(a)} for k,a in v.items() if isinstance(a,(dict,list)) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}",k)}})
+                          for x in v.values():walk(x,depth+1)
+                      elif isinstance(v,list):
+                          for x in v:walk(x,depth+1)
+                  walk(obj)
+                  out("LODGING_REPORT_SCHEMA",name=p.name,top_keys=safe_keys(obj),matches=hits[:12])
+          with sqlite3.connect((base/"database-v1/place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True) as c:
+              c.execute("PRAGMA query_only=ON")
+              out("DB_LODGING_ROOTS",rows=c.execute("SELECT root,count(*) FROM capture_response WHERE lower(root) LIKE '%accommodation%' GROUP BY root").fetchall())
+              out("DB_LODGING_PAGES",rows=c.execute("SELECT query_text,count(*),sum(actual_rows) FROM search_page WHERE query_text LIKE '%캠핑장' OR query_text LIKE '%펜션' OR query_text LIKE '%호텔' OR query_text LIKE '%모텔' GROUP BY query_text").fetchall())
+          out("AUDIT_DONE",network_requests=0,db_modified=False)
+          
+          PYCODE
