@@ -1,0 +1,81 @@
+name: HITEL Place regional independent task queue v1
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-region-queue-v1-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  region-queue:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Install regional work queue and test using local DB evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$HOME/HITEL-NaverPlace-mac/database-v1" <<'PYCODE'
+          import fcntl,hashlib,json,os,sqlite3,sys,tempfile,types
+          from pathlib import Path
+          root=Path(sys.argv[1]);target=root/"region-queue-v1.py"
+          def out(event,**kw):print(event,json.dumps(kw,ensure_ascii=False),flush=True)
+          assert (root/"site-probe-stop.json").exists()
+          with (root/"place-db-writer.lock").open("a") as lock:
+              fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+              new="\"\"\"Region-specific durable Place work queue; transport is not included.\"\"\"\nimport datetime,json\nfrom pathlib import Path\nKIND=\"place_region_list_v1\"\nMAX_RESULTS=300\nMAX_ATTEMPTS=2\nCATEGORIES=(\"모텔\",\"병원\",\"약국\",\"음식점\",\"헤어샵\",\"호텔\")\nDISTRICTS=dict([[\"11680\",\"강남구\"],[\"11740\",\"강동구\"],[\"11305\",\"강북구\"],[\"11500\",\"강서구\"],[\"11620\",\"관악구\"],[\"11215\",\"광진구\"],[\"11530\",\"구로구\"],[\"11545\",\"금천구\"],[\"11350\",\"노원구\"],[\"11320\",\"도봉구\"],[\"11230\",\"동대문구\"],[\"11590\",\"동작구\"],[\"11440\",\"마포구\"],[\"11410\",\"서대문구\"],[\"11650\",\"서초구\"],[\"11200\",\"성동구\"],[\"11290\",\"성북구\"],[\"11710\",\"송파구\"],[\"11470\",\"양천구\"],[\"11560\",\"영등포구\"],[\"11170\",\"용산구\"],[\"11380\",\"은평구\"],[\"11110\",\"종로구\"],[\"11140\",\"중구\"],[\"11260\",\"중랑구\"]])\ndef utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()\ndef key(district,category,offset):\n    return f\"place-region-v1:{district}:{category}:{offset}\"\ndef scope(district,category,offset):\n    assert district in DISTRICTS and category in CATEGORIES and type(offset) is int and 1<=offset<=MAX_RESULTS\n    return {\"district_code\":district,\"district_name\":DISTRICTS[district],\"category\":category,\"start_offset\":offset,\"query\":\"서울 \"+DISTRICTS[district]+\" \"+category,\"max_results\":MAX_RESULTS}\ndef seed_page(c,district,category,offset):\n    s=scope(district,category,offset)\n    return c.execute(\"INSERT OR IGNORE INTO collection_task(task_id,kind,scope_json,state,attempt_count,updated_at) VALUES(?,?,?,'PENDING',0,?)\",(key(district,category,offset),KIND,json.dumps(s,ensure_ascii=False),utc())).rowcount\ndef seed(c):\n    inventory=c.execute(\"SELECT district_code,category FROM seoul_active_district_inventory ORDER BY district_code,category\").fetchall()\n    assert set(inventory)=={(d,k) for d in DISTRICTS for k in CATEGORIES}\n    return sum(seed_page(c,d,k,1) for d,k in inventory)\ndef claim(c):\n    c.execute(\"BEGIN IMMEDIATE\")\n    try:\n        r=c.execute(\"SELECT task_id,scope_json,attempt_count FROM collection_task WHERE kind=? AND state IN ('PENDING','PARTIAL') AND attempt_count<? ORDER BY CASE state WHEN 'PENDING' THEN 0 ELSE 1 END,attempt_count,task_id LIMIT 1\",(KIND,MAX_ATTEMPTS)).fetchone()\n        if not r:c.commit();return None\n        task,s,n=r;s=json.loads(s)\n        assert s==scope(s[\"district_code\"],s[\"category\"],s[\"start_offset\"])\n        c.execute(\"UPDATE collection_task SET state='RUNNING',attempt_count=?,updated_at=?,last_error=NULL WHERE task_id=?\",(n+1,utc(),task))\n        attempt=c.execute(\"INSERT INTO collection_attempt(task_id,started_at,result) VALUES(?,?,'RUNNING')\",(task,utc())).lastrowid\n        c.commit()\n        return {\"task_id\":task,\"attempt_id\":attempt,\"attempt_count\":n+1,\"scope\":s}\n    except BaseException:c.rollback();raise\ndef verify_running(c,j):\n    assert c.execute(\"SELECT state,attempt_count FROM collection_task WHERE task_id=? AND kind=?\",(j[\"task_id\"],KIND)).fetchone()==(\"RUNNING\",j[\"attempt_count\"])\n    assert c.execute(\"SELECT result FROM collection_attempt WHERE attempt_id=? AND task_id=?\",(j[\"attempt_id\"],j[\"task_id\"])).fetchone()==(\"RUNNING\",)\ndef fail(c,j,error,blocked=False):\n    with c:\n        verify_running(c,j)\n        state=\"BLOCKED\" if blocked else \"FAILED\" if j[\"attempt_count\"]>=MAX_ATTEMPTS else \"PARTIAL\"\n        c.execute(\"UPDATE collection_task SET state=?,last_error=?,updated_at=? WHERE task_id=?\",(state,error,utc(),j[\"task_id\"]))\n        c.execute(\"UPDATE collection_attempt SET result=?,error_code=?,finished_at=? WHERE attempt_id=?\",(state,error,utc(),j[\"attempt_id\"]))\n        return state\ndef decision(offset,rows,total,has_next,next_offset):\n    assert type(offset) is int and 1<=offset<=MAX_RESULTS\n    assert type(rows) is int and 0<=rows<=MAX_RESULTS-offset+1\n    assert total is None or (type(total) is int and total>=0)\n    last=offset+rows-1\n    if last>=MAX_RESULTS:return (\"limited\",None) if total is None or total>MAX_RESULTS else (\"terminal\",None)\n    if total is not None and last>=total:return \"terminal\",None\n    if has_next is False:return \"terminal\",None\n    if rows>0 and has_next is True and next_offset==last+1 and next_offset<=MAX_RESULTS:return \"more\",next_offset\n    return \"unknown\",None\ndef complete_page(c,j,page_id,has_next=None,next_offset=None):\n    # The transport must have saved a verified, authorized response before calling this.\n    with c:\n        verify_running(c,j)\n        s=j[\"scope\"]\n        row=c.execute(\"\"\"SELECT p.query_text,p.start_offset,p.actual_rows,p.reported_total,p.response_id,\n            r.http_status,r.value_state,(SELECT count(*) FROM search_page_member m WHERE m.page_id=p.page_id)\n            FROM search_page p JOIN capture_response r USING(response_id) WHERE p.page_id=?\"\"\",(page_id,)).fetchone()\n        assert row is not None\n        query,offset,rows,total,response,status,value_state,member_count=row\n        assert query==s[\"query\"] and offset==s[\"start_offset\"] and rows==member_count\n        assert status==200 and value_state==\"observed\"\n        termination,nxt=decision(offset,rows,total,has_next,next_offset)\n        c.execute(\"UPDATE search_page SET termination_state=? WHERE page_id=?\",(termination,page_id))\n        c.execute(\"UPDATE collection_task SET state='COMPLETED',last_success_offset=?,last_error=NULL,updated_at=? WHERE task_id=?\",(offset,utc(),j[\"task_id\"]))\n        c.execute(\"UPDATE collection_attempt SET result='COMPLETED',response_id=?,finished_at=? WHERE attempt_id=?\",(response,utc(),j[\"attempt_id\"]))\n        if nxt is not None:seed_page(c,s[\"district_code\"],s[\"category\"],nxt)\n        return termination,nxt\ndef metrics(c):\n    return dict(c.execute(\"SELECT state,count(*) FROM collection_task WHERE kind=? GROUP BY state\",(KIND,)))\n"
+              mod=types.ModuleType("region_queue");mod.__file__=str(target)
+              exec(compile(new,str(target),"exec"),mod.__dict__)
+              assert len(mod.DISTRICTS)==25 and len(mod.CATEGORIES)==6
+              cases=[((1,70,1000,True,71),("more",71)),((211,70,1000,True,281),("more",281)),((281,20,1000,True,301),("limited",None)),((71,48,118,False,None),("terminal",None)),((1,0,0,False,None),("terminal",None)),((1,70,1000,None,None),("unknown",None)),((1,70,1000,True,999),("unknown",None)),((281,20,300,False,None),("terminal",None))]
+              for args,want in cases:assert mod.decision(*args)==want,(args,want)
+              dbpath=root/"place-research-v1.sqlite3"
+              def counts(c):return {t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","collection_attempt")}
+              with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True) as db:
+                  db.execute("PRAGMA query_only=ON");before=counts(db)
+                  assert not db.execute("SELECT 1 FROM collection_task WHERE kind=?",(mod.KIND,)).fetchone()
+                  with sqlite3.connect(":memory:") as shadow:
+                      db.backup(shadow);shadow.execute("PRAGMA foreign_keys=ON")
+                      with shadow:
+                          assert mod.seed(shadow)==150
+                          assert mod.seed(shadow)==0
+                      assert mod.metrics(shadow)=={"PENDING":150}
+                      j=mod.claim(shadow);assert j and j["scope"]["start_offset"]==1
+                      assert mod.fail(shadow,j,"FIXTURE_TEST")== "PARTIAL"
+                      j2=mod.claim(shadow);assert j2["task_id"]!=j["task_id"]
+                      assert mod.fail(shadow,j2,"FIXTURE_TEST_ACCESS",blocked=True)=="BLOCKED"
+                      assert mod.metrics(shadow)=={"BLOCKED":1,"PARTIAL":1,"PENDING":148}
+                      assert shadow.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+                      assert not shadow.execute("PRAGMA foreign_key_check").fetchall()
+                      out("REGION_QUEUE_SHADOW_PASS",decision_cases=len(cases),first_scope=j["scope"],second_scope=j2["scope"],idempotent=True,fixture_metrics=mod.metrics(shadow))
+              # Detect only the existence of explicit Place API settings, never their values.
+              known=("NAVER_PLACE_API_BASE_URL","NAVER_PLACE_API_KEY","NAVER_PLACE_API_TOKEN","NAVER_CLIENT_ID","NAVER_CLIENT_SECRET")
+              config_names=[n for n in ("place-api-config.json","authorized-place-api.json","place-api.env") if (root/n).is_file()]
+              out("TRANSPORT_CONFIG_INVENTORY",env_present=[n for n in known if bool(os.environ.get(n))],config_files=config_names,authorization_scope_verified=False)
+              assert not target.exists()
+              backup=root/"place-research-before-region-queue-v1.sqlite3"
+              assert not backup.exists()
+              with sqlite3.connect(dbpath.as_uri()+"?mode=ro",uri=True) as db,sqlite3.connect(backup) as dst:db.backup(dst)
+              os.chmod(backup,0o600)
+              fd,tmp=tempfile.mkstemp(prefix=".region-queue-",dir=root)
+              with os.fdopen(fd,"w") as f:f.write(new);f.flush();os.fsync(f.fileno())
+              os.chmod(tmp,0o700)
+              try:
+                  with sqlite3.connect(dbpath) as db:
+                      db.execute("PRAGMA foreign_keys=ON");db.execute("BEGIN IMMEDIATE")
+                      assert mod.seed(db)==150 and mod.seed(db)==0
+                      assert mod.metrics(db)=={"PENDING":150}
+                      assert counts(db)==before
+                      assert db.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+                      assert not db.execute("PRAGMA foreign_key_check").fetchall()
+                      os.replace(tmp,target)
+                  out("REGION_QUEUE_INSTALLED",districts=len(mod.DISTRICTS),categories=len(mod.CATEGORIES),max_results=mod.MAX_RESULTS,queue={"PENDING":150},preserved=before,sha256=hashlib.sha256(target.read_bytes()).hexdigest(),network_requests=0,transport_started=False,stop_preserved=True)
+              except BaseException:
+                  if target.exists():target.unlink()
+                  raise
+          
+          PYCODE
