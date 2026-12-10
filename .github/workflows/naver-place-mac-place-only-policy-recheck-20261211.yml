@@ -1,0 +1,41 @@
+name: HITEL Place domain policy recheck
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-place-only-policy-recheck-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  policy:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read Place robots once per host without crawling
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,urllib.request,urllib.error,urllib.robotparser
+          from pathlib import Path
+          targets={"place.naver.com":["/p/search/test"],"pcmap.place.naver.com":["/restaurant/list","/place/list","/accommodation/list"],"pcmap-api.place.naver.com":["/graphql"]}
+          for host,paths in targets.items():
+              url="https://"+host+"/robots.txt"
+              row={"host":host}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"HITEL-Place-PolicyCheck/1.0"}),timeout=8) as res:
+                      body=res.read(65536).decode("utf-8","replace")
+                      parser=urllib.robotparser.RobotFileParser()
+                      parser.parse(body.splitlines())
+                      row.update(status=res.status,rules=[l.strip() for l in body.splitlines() if l.strip().lower().startswith(("user-agent:","allow:","disallow:","sitemap:"))][:100],paths={p:parser.can_fetch("HITEL-Place-PolicyCheck","https://"+host+p) for p in paths})
+              except urllib.error.HTTPError as e:
+                  row.update(status=e.code,retry_after=e.headers.get("Retry-After"),policy="UNVERIFIED")
+              except Exception as e:
+                  row.update(error=type(e).__name__,policy="UNVERIFIED")
+              print("PLACE_POLICY_RECHECK "+json.dumps(row,ensure_ascii=False),flush=True)
+          root=Path.home()/"HITEL-NaverPlace-mac/database-v1"
+          print("PLACE_POLICY_CHECK_END "+json.dumps({"stop_preserved":(root/"site-probe-stop.json").exists(),"collection_requests":0}),flush=True)
+          PY
