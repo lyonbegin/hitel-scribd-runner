@@ -1,0 +1,46 @@
+name: HITEL Place first-dong queue current status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-first-dong-status-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Read current queue and local process state
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import ast,datetime,json,sqlite3,subprocess,urllib.request,hashlib
+          from pathlib import Path
+          root=Path.home()/"HITEL-NaverPlace-mac/database-v1"
+          def out(name,**kw):print(name,json.dumps(kw,ensure_ascii=False),flush=True)
+          p=subprocess.run(["pgrep","-f","[c]ollector-v1.py"],capture_output=True,text=True)
+          out("LOCAL_PROCESS",runner="HITEL-NaverPlace-Mac",time=datetime.datetime.now(datetime.timezone.utc).isoformat(),collector_pids=p.stdout.split(),pgrep_status=p.returncode)
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:9555/json/version",timeout=4) as r:v=json.load(r)
+              out("CDP_LOCAL",connected=True,browser=v.get("Browser"))
+          except Exception as e:out("CDP_LOCAL",connected=False,error=type(e).__name__)
+          for f in ("collector-v1.py","region-queue-v1.py"):
+              src=(root/f).read_text()
+              tree=ast.parse(src)
+              out("SOURCE",file=f,sha256=hashlib.sha256((root/f).read_bytes()).hexdigest(),functions=[n.name for n in tree.body if isinstance(n,ast.FunctionDef)])
+          with sqlite3.connect((root/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+              c.execute("PRAGMA query_only=ON")
+              c.execute("BEGIN")
+              counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page","search_page_member","place_detail_section","collection_attempt")}
+              queues=c.execute("SELECT kind,state,count(*) FROM collection_task GROUP BY kind,state ORDER BY kind,state").fetchall()
+              first=c.execute("SELECT state,attempt_count,count(*) FROM collection_task WHERE kind='place_dong_test_v1' GROUP BY state,attempt_count").fetchall()
+              combinations=c.execute("SELECT count(DISTINCT json_extract(scope_json,'$.query')) FROM collection_task WHERE kind='place_dong_test_v1'").fetchone()[0]
+              attempts=c.execute("SELECT count(*) FROM collection_attempt WHERE task_id IN (SELECT task_id FROM collection_task WHERE kind='place_dong_test_v1')").fetchone()[0]
+              out("DB_CURRENT",counts=counts,queues=queues,first_dong=first,combinations=combinations,new_attempts=attempts,integrity=c.execute("PRAGMA quick_check").fetchone()[0],foreign_key_errors=len(c.execute("PRAGMA foreign_key_check").fetchall()),last_capture=c.execute("SELECT max(observed_at) FROM capture_response").fetchone()[0])
+          out("STATUS_COMPLETE",database_modified=False,collector_started=False,external_requests=0)
+          PY
