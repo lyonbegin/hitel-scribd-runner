@@ -56,11 +56,17 @@ jobs:
               data=json.loads(origin.read_text())
               emit("REGION_FILE_SAMPLE",sample=json.dumps(data,ensure_ascii=False)[:1800])
               first={}; unique=set()
-              for dong,code in rows(data):
-                  if code[:5] not in old.DISTRICTS or code.endswith("00000"):continue
-                  unique.add(code)
-                  first.setdefault(code[:5],(dong,code))
-              assert len(first)==25 and len(unique)==467,(len(first),len(unique))
+              for district in data["districts"]:
+                  code=str(district["district_code"])[:5]
+                  assert district["district"]==old.DISTRICTS[code]
+                  dongs=district["dongs"]
+                  assert len(dongs)==district["count"] and dongs
+                  for dong in dongs:
+                      dc=str(dong["code"])
+                      assert len(dc)==10 and dc.startswith(code)
+                      unique.add(dc)
+                  first[code]=(dongs[0]["name"],str(dongs[0]["code"]))
+              assert set(first)==set(old.DISTRICTS)
               emit("FIRST_DONGS",source=str(origin),districts=len(first),legal_dongs=len(unique),selection=first)
               newq=edit(oldq,'KIND="place_region_list_v1"','KIND="place_dong_test_v1"')
               newq=edit(newq,'MAX_RESULTS=300','MAX_RESULTS=300\nFIRST_DONGS='+repr(first))
