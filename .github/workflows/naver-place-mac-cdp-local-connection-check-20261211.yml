@@ -1,0 +1,57 @@
+name: HITEL Place Mac local CDP connection check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-cdp-local-connection-check-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  connection:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Reconnect to local Chrome CDP without navigation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,json,subprocess,urllib.request,sqlite3,os,types
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          root=Path.home()/"HITEL-NaverPlace-mac/database-v1"
+          def emit(event,**kw):print(event,json.dumps(kw,ensure_ascii=False),flush=True)
+          def proc(args):return subprocess.run(args,capture_output=True,text=True)
+          pids=proc(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"]).stdout.split()
+          profile=False
+          for pid in pids:
+              cmd=proc(["ps","-p",pid,"-o","command="]).stdout
+              profile=profile or "--user-data-dir="+str(root.parent/"chrome-profile") in cmd
+          emit("MAC_LOCAL",time=datetime.datetime.now(datetime.timezone.utc).isoformat(),runner=os.environ.get("RUNNER_NAME"),listener_pids=pids,profile_matches=profile,watchdog_running=proc(["pgrep","-f","[r]unner_watchdog.py"]).returncode==0)
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:9555/json/version",timeout=5) as res:
+                  v=json.load(res)
+              emit("CDP_ENDPOINT",connected=True,browser=v.get("Browser"),protocol=v.get("Protocol-Version"))
+          except Exception as e:emit("CDP_ENDPOINT",connected=False,error=type(e).__name__)
+          try:
+              from playwright.sync_api import sync_playwright
+              with sync_playwright() as pw:
+                  b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=8000)
+                  pages=[p for c in b.contexts for p in c.pages]
+                  hosts=[urlsplit(p.url).hostname for p in pages]
+                  frames=[urlsplit(f.url).hostname for p in pages for f in p.frames]
+                  emit("CDP_ATTACH",connected=b.is_connected(),contexts=len(b.contexts),pages=len(pages),map_tabs=hosts.count("map.naver.com"),place_tabs=sum(x in ("pcmap.place.naver.com","place.naver.com","m.place.naver.com") for x in hosts),place_frames=sum(x in ("pcmap.place.naver.com","place.naver.com","m.place.naver.com") for x in frames),navigation_performed=False)
+          except Exception as e:emit("CDP_ATTACH",connected=False,error=type(e).__name__)
+          try:h=json.loads((root/"collector-heartbeat.json").read_text())
+          except Exception:h={}
+          alive=False
+          if isinstance(h.get("pid"),int):
+              try:os.kill(h["pid"],0);alive=True
+              except OSError:pass
+          with sqlite3.connect((root/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True) as db:
+              db.execute("PRAGMA query_only=ON")
+              emit("COLLECTOR_LOCAL_STATE",heartbeat_state=h.get("state"),pid_alive=alive,stop_marker=(root/"site-probe-stop.json").exists(),region_queue=dict(db.execute("SELECT state,count(*) FROM collection_task WHERE kind='place_region_list_v1' GROUP BY state")),places=db.execute("SELECT count(*) FROM place_identity").fetchone()[0],captures=db.execute("SELECT count(*) FROM capture_response").fetchone()[0],last_capture=db.execute("SELECT max(observed_at) FROM capture_response").fetchone()[0],external_requests=0)
+          PY
