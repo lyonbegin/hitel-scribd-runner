@@ -1,0 +1,141 @@
+name: HITEL Place first-page response provenance trace
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-first-page-trace-20261210.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Trace ordinary first-page navigation with redacted response metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cat > "$DIR/first-page-trace-v1.py" <<'PYCODE'
+          import collections,datetime,fcntl,json,re,sqlite3,subprocess,sys,time
+          from pathlib import Path
+          from urllib.parse import quote,urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          p=Path(__file__).resolve().parent
+          stop=p/"site-probe-stop.json"
+          log=p/"first-page-trace.log"
+          hosts={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}
+          roots={"placeList","restaurants","openingRestaurants","businesses","accommodations","accommodationList","popupStores","popupStoreList"}
+          scope="서울 강서구 등촌동"
+          def emit(event,**kw):
+              line=json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"event":event,**kw},ensure_ascii=False)
+              with log.open("a",encoding="utf-8") as f:f.write(line+"\n")
+              print(line,flush=True)
+          def path(u):
+              return re.sub(r"/[0-9]{4,20}(?=/|$)","/:id",urlsplit(u).path)
+          def summary(v):
+              if isinstance(v,list):return {"type":"list","rows":len(v)}
+              if not isinstance(v,dict):return {"type":type(v).__name__}
+              g=v.get("businesses") if isinstance(v.get("businesses"),dict) else v
+              out={"type":"dict","keys":sorted(str(k) for k in g if isinstance(k,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,60}",k))[:30]}
+              for k in ("items","restaurants","places","accommodations","list","results"):
+                  rows=g.get(k)
+                  if isinstance(rows,list):
+                      out[k]={"rows":len(rows),"valid_ids":sum(isinstance(x,dict) and bool(re.fullmatch(r"[0-9]{4,20}",str(x.get("id") or x.get("placeId") or ""))) for x in rows)}
+              for k in ("total","totalCount"):
+                  if type(g.get(k)) is int:out[k]=g[k]
+              return out
+          if stop.exists():raise SystemExit("ACCESS_STOP_PRESERVED")
+          lock=(p/"place-db-writer.lock").open("a")
+          fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+              assert db.execute("SELECT count(*) FROM collection_task WHERE state='RUNNING'").fetchone()[0]==0,"TASK_IN_PROGRESS"
+              emit("BASELINE",counts={t:db.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","search_page","capture_response")})
+          pids=subprocess.check_output(["/usr/sbin/lsof","-nP","-t","-iTCP:9555","-sTCP:LISTEN"],text=True).split()
+          assert any("--user-data-dir="+str(p.parent/"chrome-profile") in subprocess.check_output(["ps","-p",pid,"-o","command="],text=True) for pid in pids),"WRONG_PROFILE"
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp("http://127.0.0.1:9555",timeout=10000)
+              pages=[x for c in b.contexts for x in c.pages if urlsplit(x.url).hostname=="map.naver.com"]
+              assert len(pages)==1,"EXPECTED_ONE_MAP_TAB"
+              page=pages[0]
+              denied=[];category=None;query=None;events=[];stats=collections.Counter()
+              def guard():
+                  reason=None
+                  if stop.exists():raise SystemExit("ACCESS_STOP_PRESERVED")
+                  if denied:reason="HTTP_"+str(denied[0])
+                  for f in page.frames:
+                      if urlsplit(f.url).hostname not in hosts:continue
+                      if re.search(r"captcha|challenge",f.url,re.I):reason="CHALLENGE"
+                      try:t=f.locator("body").inner_text(timeout=300)
+                      except Exception:t=""
+                      if re.search(r"자동입력 방지|비정상적인 접근|접근이 제한|보안 확인",t):reason="VISIBLE_RESTRICTION"
+                  if reason:
+                      stop.write_text(json.dumps({"reason":reason,"time":datetime.datetime.now(datetime.timezone.utc).isoformat()}))
+                      emit("ACCESS_STOP",reason=reason)
+                      raise SystemExit("ACCESS_STOP")
+              def response(r):
+                  u=urlsplit(r.url)
+                  if u.hostname not in hosts:return
+                  if r.status in (401,403,429):denied.append(r.status)
+                  kind=r.request.resource_type
+                  if kind in ("document","xhr","fetch"):
+                      stats[(u.hostname,path(r.url),kind,r.status)]+=1
+              def finished(req):
+                  u=urlsplit(req.url)
+                  if denied or u.hostname not in hosts or req.resource_type not in ("xhr","fetch"):return
+                  try:
+                      r=req.response()
+                      if not r:return
+                      mime=r.headers.get("content-type","").split(";")[0]
+                      if r.status!=200 or "json" not in mime.lower():return
+                      if u.path!="/graphql":
+                          events.append({"path":path(req.url),"type":"OTHER_JSON","status":r.status})
+                          return
+                      if int(r.headers.get("content-length","0") or "0")>2000000:
+                          events.append({"path":path(req.url),"type":"BODY_SIZE_LIMIT"});return
+                      raw=r.json()
+                      try:post=req.post_data_json
+                      except Exception:post=None
+                      ops=post if isinstance(post,list) else [post]
+                      for i,e in enumerate(raw if isinstance(raw,list) else [raw]):
+                          if not isinstance(e,dict):continue
+                          op=ops[i] if i<len(ops) and isinstance(ops[i],dict) else {}
+                          variables=op.get("variables") if isinstance(op.get("variables"),dict) else {}
+                          inp=variables.get("input") if isinstance(variables.get("input"),dict) else variables
+                          q=next((inp[k] for k in ("query","keyword","searchQuery","q","text") if isinstance(inp.get(k),str)),None)
+                          offset=next((inp[k] for k in ("start","offset","pageOffset") if type(inp.get(k)) in (int,str)),None)
+                          d=e.get("data") if isinstance(e.get("data"),dict) else {}
+                          root_names=[k for k in d if isinstance(k,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,80}",k)]
+                          name=op.get("operationName")
+                          name=name if isinstance(name,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,100}",name) else None
+                          events.append({"path":"/graphql","operation":name,"query_state":"exact" if q==query else "missing" if q is None else "different","offset":offset if type(offset) is int else None,"offset_type":type(offset).__name__,"roots":root_names,"list_shapes":{k:summary(d[k]) for k in root_names if k in roots},"errors":bool(e.get("errors"))})
+                  except Exception as e:events.append({"path":path(req.url),"parse_error":type(e).__name__})
+              page.context.on("response",response)
+              page.context.on("requestfinished",finished)
+              for category in ("캠핑장","팝업스토어","펜션","마트"):
+                  query=scope+" "+category
+                  events.clear();stats.clear()
+                  guard()
+                  try:
+                      page.goto("https://map.naver.com/p/search/"+quote(query,safe=""),wait_until="domcontentloaded",timeout=22000)
+                      for _ in range(12):
+                          page.wait_for_timeout(750);guard()
+                      f=page.frame(name="searchIframe")
+                      dom={}
+                      if f and urlsplit(f.url).hostname in hosts:
+                          dom=f.evaluate("""() => ({li:document.querySelectorAll('li').length, links:document.querySelectorAll('li a').length, pageNumbers:Array.from(document.querySelectorAll('a,button')).map(x=>x.innerText.trim()).filter(x=>/^[1-9][0-9]?$/.test(x)).slice(0,20), scripts:Array.from(document.scripts).filter(s=>!s.src).map(s=>({id: ['__NEXT_DATA__','__APOLLO_STATE__','__INITIAL_STATE__'].includes(s.id)?s.id:null,type:s.type||null,length:s.textContent.length,markers:['__NEXT_DATA__','__APOLLO_STATE__','__INITIAL_STATE__','placeList','restaurants','businesses','accommodationList','popupStoreList'].filter(k=>s.textContent.includes(k))})).filter(x=>x.id||x.markers.length).slice(0,12)})""")
+                          dom["frame_path"]=path(f.url)
+                          qs=parse_qs(urlsplit(f.url).query)
+                          dom["frame_query_exact"]=any(query in vals for k,vals in qs.items() if k in ("query","keyword","searchQuery"))
+                      emit("CATEGORY_TRACE",category=category,dom=dom,responses=[{"host":k[0],"path":k[1],"kind":k[2],"status":k[3],"n":v} for k,v in stats.items()][:80],events=events[:100])
+                  except Exception as e:emit("CATEGORY_TRACE_ERROR",category=category,error=type(e).__name__)
+              emit("TRACE_DONE",db_modified=False)
+          lock.close()
+          PYCODE
+          "$PY" -m py_compile "$DIR/first-page-trace-v1.py"
+          "$PY" -u "$DIR/first-page-trace-v1.py"
