@@ -80,6 +80,9 @@ jobs:
                       return termination,None
                   c.execute("UPDATE collection_task SET state='COMPLETED',last_success_offset=?,last_error=NULL,updated_at=? WHERE task_id=?",(offset,utc(),j["task_id"]))''')
               # A captured, valid list with neither the next page number nor an enabled Next control is terminal.
+              for node in ast.walk(ast.parse(oldc)):
+                  if isinstance(node,ast.FunctionDef) and ("region" in node.name or "pagination" in node.name):
+                      print("ACTUAL_SOURCE",node.name,ast.get_source_segment(oldc,node),flush=True)
               newc=edit(oldc,'            if eligible:\n                has_next=True\n                next_offset=last+1','''            if eligible:
                           has_next=True
                           next_offset=last+1
