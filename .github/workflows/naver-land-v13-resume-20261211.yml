@@ -1,0 +1,73 @@
+name: Naver Land V1.3 resume technical-stop and observe database
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-v13-resume-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverland-mac-status
+  cancel-in-progress: false
+jobs:
+  resume:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Resume existing installed collector after technical stop only and observe SQL deltas
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,json,sqlite3,subprocess,urllib.request,os,hashlib,time
+          from pathlib import Path
+          p=Path.home()/"HITEL-NaverLand"/"database-v1"
+          stop=p/"collector-stop.json";src=p/"collector-v1.py"
+          assert hashlib.sha256(src.read_bytes()).hexdigest()=="f0aeffb415f791f86bdb9e2ff40d7e949dc5e6cfb9a0dca9470c09d16a094269","SOURCE_CHANGED"
+          def emit(key,**v):
+              print(key+" "+json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),**v},ensure_ascii=False),flush=True)
+          def load(f):
+              try:return json.loads(f.read_text())
+              except Exception:return {}
+          def snap(stage):
+              with sqlite3.connect((p/"naverland-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+                  c.execute("PRAGMA query_only=ON");c.execute("BEGIN")
+                  counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("article","listing_observation","detail_observation","detail_section","response","capture_attempt","complex_inventory")}
+                  q=dict(c.execute("SELECT status,count(*) FROM capture_task GROUP BY status"))
+                  d=dict(c.execute("SELECT status,count(*) FROM detail_task GROUP BY status"))
+                  integrity=c.execute("PRAGMA quick_check").fetchone()[0]
+                  fk=len(c.execute("PRAGMA foreign_key_check").fetchall())
+                  recent=[list(r) for r in c.execute("SELECT task_id,result,error_code,page_no FROM capture_attempt ORDER BY attempt_id DESC LIMIT 3")]
+              h=load(p/"collector-heartbeat.json")
+              emit("LAND_OBSERVATION",stage=stage,counts=counts,queue=q,detail=d,integrity=integrity,fk=fk,heartbeat=h,stop=load(stop) if stop.exists() else None,recent=recent)
+              assert integrity=="ok" and fk==0
+              return counts
+          domain=None
+          for d in ("gui/"+str(os.getuid()),"user/"+str(os.getuid())):
+              r=subprocess.run(["launchctl","print",d+"/com.hitel.naverland.sqlite-collector"],capture_output=True,text=True,timeout=5)
+              if r.returncode==0:
+                  domain=d;break
+          assert domain and "state = not running" in r.stdout,"SERVICE_NOT_IDLE"
+          assert stop.exists() and load(stop).get("reason")=="REPEATED_TECHNICAL_FAILURE_REVIEW_REQUIRED","NOT_VERIFIED_TECHNICAL_STOP"
+          assert not subprocess.run(["pgrep","-f","[c]ollector-v1.py"],capture_output=True,text=True).stdout.strip(),"COLLECTOR_ACTIVE"
+          with urllib.request.urlopen("http://127.0.0.1:9777/json/version",timeout=5) as res:emit("LAND_CHROME_READY",browser=json.load(res).get("Browser"))
+          before=snap("before")
+          backup=p/"collector-stop.technical-before-v13-20261211.json"
+          assert not backup.exists(),"STOP_ARCHIVE_EXISTS"
+          assert load(stop).get("reason")=="REPEATED_TECHNICAL_FAILURE_REVIEW_REQUIRED"
+          stop.rename(backup)
+          emit("LAND_TECHNICAL_STOP_ARCHIVED",archive=backup.name)
+          try:
+              subprocess.run(["launchctl","kickstart",domain+"/com.hitel.naverland.sqlite-collector"],check=True,timeout=15)
+          except BaseException:
+              if not stop.exists():backup.rename(stop)
+              raise
+          emit("LAND_RESTART_REQUESTED")
+          last=before
+          for i in range(1,7):
+              time.sleep(10)
+              last=snap("after_"+str(i*10)+"s")
+              if stop.exists():break
+          r=subprocess.run(["launchctl","print",domain+"/com.hitel.naverland.sqlite-collector"],capture_output=True,text=True,timeout=5)
+          emit("LAND_RESTART_RESULT",delta={k:last[k]-before[k] for k in before},service=[x.strip() for x in r.stdout.splitlines() if x.strip().startswith(("state =","pid =","last exit code ="))][:5],new_stop=load(stop) if stop.exists() else None)
+          PY
