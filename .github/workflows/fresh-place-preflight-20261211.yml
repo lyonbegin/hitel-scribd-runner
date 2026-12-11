@@ -1,0 +1,31 @@
+name: Fresh Place isolated preflight
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/fresh-place-preflight-20261211.yml]
+permissions: {}
+jobs:
+  preflight:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Check existing CDP and isolated SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          python3 - <<'PY'
+          import urllib.request,json,sqlite3
+          from pathlib import Path
+          with urllib.request.urlopen("http://127.0.0.1:9555/json/version",timeout=4) as r:
+              print("CDP_OK",json.load(r).get("Browser"))
+          root=Path.home()/"HITEL-NaverPlace-Collector"
+          root.mkdir(exist_ok=True)
+          with sqlite3.connect(root/"places.sqlite3") as db:
+              db.execute("CREATE TABLE IF NOT EXISTS place (id TEXT PRIMARY KEY,name TEXT NOT NULL,category TEXT,address TEXT,source_url TEXT,updated_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+              db.execute("CREATE TABLE IF NOT EXISTS job (id INTEGER PRIMARY KEY,query TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+              print("DB_INTEGRITY",db.execute("PRAGMA integrity_check").fetchone()[0])
+              print("PLACE_COUNT",db.execute("SELECT count(*) FROM place").fetchone()[0])
+          print("PREFLIGHT_COMPLETE")
+          PY
