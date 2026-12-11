@@ -1,0 +1,113 @@
+name: Mac 9999 portable runtime and service verification
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-local-runtime.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install local runtime and verify live Mac service
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          SRC="$BASE/source"
+          PY="$BASE/.venv/bin/python"
+          T="$(mktemp -d "$BASE/.stage.XXXXXX")"
+          trap 'rm -rf "$T"' EXIT
+          cat > "$T/SOURCE_SHA256.txt" <<'MANIFEST'
+          b31c1e1d08196105d22c828dbd258c25bb1a023fcb9b4789cf9df61fcaaec527  database-v1/collector-v1.py
+          f54e1dabae183d9dfb27fed0e5609ca1c55a518a02b0e37860d7ef48c47cede8  database-v1/detail-state-v7.py
+          7fcbf2889d88595aeb63b388f04e52becb8e8c0c57eb8f2526825d5f7c021e45  database-v1/direct-sql-v1.py
+          5337b8a0d1095ef161734ec34928cd84b1137ac4a55cc4af50e478303d947cf0  database-v1/direct-sql-v10.py
+          9dd3e63c57ac8a5ad5c9010037054947e57545c0f5aed6e9a7e276fe35b2d9b2  database-v1/direct-sql-v2.py
+          4d00ffa42abe2f6dad94bdd4ecefff7838d2d5f8c8e56fb1fe1654099ddf00e5  database-v1/direct-sql-v3.py
+          ebeebce75328106e5461693737d4ac9be766c03987946e820758aaa40fa38a75  database-v1/direct-sql-v4.py
+          8769b8be877012ea83d4fac72e76d675b238853e4017f38304e512b6f0e25871  database-v1/direct-sql-v5.py
+          e6cdceaf660c470482b365bfdba1c77d2477b300e4102f08b92112708d3b77b4  database-v1/direct-sql-v8.py
+          cc24577b9422aebdc30e256b60ff5d106e3c9fc0529aaf8eb565aaac355f3d7f  database-v1/evidence-stage-v9.py
+          6b2fe27f74a32b63020620c1cdb70f4ae1f21627d0436531045041c0eeaa3f6e  database-v1/ops-v1.py
+          754a31e10b527c728694fbfe5bc0cc18d75dad6bcc9ec92caeadd9252e6ab59e  database-v1/place-controller-v1.py
+          40e565d7488fb80f3de1e181477cf3694011247b230dfcf001d874338f16b1dd  database-v1/progress_watchdog.py
+          cbe9bfcd98eac701b4ea16932edd03ea944ee4ce2aa1c85b423a18147d402205  database-v1/queue-engine-v1.py
+          4d17d3ef0c039d425e8fcfd37d7700c833b6368991c059177c1e9d84896a8b32  database-v1/region-queue-v1.py
+          5d7ecb9d016aba23ceae5571da4d89f91e6fc1350a0c1c99220bb83ac7d08362  database-v1/split-queue-v6.py
+          ff11819d9566b7e85ff0209ada6e411c1bb6d01aeaee15e3d6aa8e2dc1a7ab39  database-v1/worker-v2.py
+          5003e0ecef3d95597f06914fa01e759d40797db7960171543b46918f2272efd3  database-v1/worker-v3.py
+          MANIFEST
+          cat > "$T/run-local.sh" <<'RUNNER'
+          #!/bin/bash
+          set -euo pipefail
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          PY="$BASE/.venv/bin/python"
+          case "${1:-status}" in
+            status) "$PY" "$BASE/source/status-monitor-9999.py" ;;
+            verify) "$PY" - "$BASE/source" <<'VERIFY'
+          import hashlib,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          n=0
+          for line in (root/'SOURCE_SHA256.txt').read_text().splitlines():
+              expected,rel=line.split('  ',1)
+              p=root/rel
+              data=p.read_bytes()
+              assert hashlib.sha256(data).hexdigest()==expected,rel
+              compile(data,str(p),'exec')
+              n+=1
+          assert n==18
+          print('ALL_CORE_SOURCES_VERIFIED',n)
+          VERIFY
+          ;;
+            cdp-check) "$PY" - <<'CDP'
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=10000)
+              print('MAC9999_CDP_ATTACHED',b.version,len(b.contexts))
+          CDP
+          ;;
+            *) echo "Supported: status | verify | cdp-check"; exit 2 ;;
+          esac
+          RUNNER
+          "$PY" - "$T" "$SRC" "$BASE" <<'INSTALL'
+          import hashlib,sys,os
+          from pathlib import Path
+          stage,src,base=map(Path,sys.argv[1:])
+          manifest=stage/'SOURCE_SHA256.txt'
+          assert hashlib.sha256(manifest.read_bytes()).hexdigest()=='630767a4fd364080ae48b958aec5a46bcf11d2f4b21dc56101c616ccbf127bc2'
+          for line in manifest.read_text().splitlines():
+              h,n=line.split('  ',1);p=src/n
+              assert hashlib.sha256(p.read_bytes()).hexdigest()==h,n
+              compile(p.read_bytes(),str(p),'exec')
+          for a,b in ((manifest,src/'SOURCE_SHA256.txt'),(stage/'run-local.sh',base/'run-local.sh')):
+              assert not b.exists() and not b.is_symlink()
+              os.link(a,b)
+          os.chmod(base/'run-local.sh',0o700)
+          print('LOCAL_RUNTIME_INSTALLED')
+          INSTALL
+          "$BASE/run-local.sh" verify
+          "$BASE/run-local.sh" cdp-check
+          "$BASE/run-local.sh" status
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl print "$DOMAIN/com.hitel.naverplace9999.status-monitor" | grep -E 'state =|runs =|last exit code|pid =' || true
+          "$PY" - "$BASE/logs/status-monitor.log" <<'CHECK'
+          import sys,json,datetime
+          from pathlib import Path
+          rows=[x for x in Path(sys.argv[1]).read_text().splitlines() if x.startswith('MAC9999_STATUS ')]
+          assert rows
+          latest=json.loads(rows[-1].split(' ',1)[1])
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(latest['time'])).total_seconds()
+          assert 0<=age<125
+          print('MONITOR_VERIFIED','runs='+str(len(rows)),'latest_age_seconds='+str(round(age,1)),flush=True)
+          print(rows[-1],flush=True)
+          CHECK
+          echo "LIVE_NETWORK_COLLECTION_NOT_STARTED"
