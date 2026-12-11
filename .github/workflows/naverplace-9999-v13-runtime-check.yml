@@ -1,0 +1,47 @@
+name: Mac 9999 exact V13 runtime check
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-v13-runtime-check.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check exact V13 executable readiness, no site navigation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          "$BASE/.venv/bin/python" -u - <<'PYCODE'
+          import json,sqlite3
+          from pathlib import Path
+          from urllib.request import urlopen
+          home=Path.home()
+          base=home/'HITEL-NaverPlace-9999'
+          src=base/'source'
+          old=home/'HITEL-NaverPlace-mac'/'database-v1'
+          required=['windows_run.py','windows_client.py','cdp_attach.py','trace_diagnostics.py','category_routes_v5.py','detail_post_v9.py','detail_post_probe.py','post_response_diagnostic.py','detail_public_v13.py','database-v1/collector-windows-v5.py','database-v1/graphql_get_v5.py','SOURCE_SHA256.txt']
+          missing=[n for n in required if not (src/n).is_file()]
+          print('V13_RUNTIME_REQUIRED',json.dumps({'present':len(required)-len(missing),'total':len(required),'missing':missing}),flush=True)
+          for root,label in ((old,'previous'),(base/'database-v1','new')):
+              for n in ('site-probe-stop.json','collector-stop.json','worker-v3-stop.json','collector-heartbeat.json'):
+                  p=root/n
+                  if p.is_file():
+                      try:
+                          d=json.loads(p.read_text())
+                          print('LOCAL_STATE',label,n,json.dumps({k:d[k] for k in ('time','state','reason','error') if k in d},ensure_ascii=False),flush=True)
+                      except Exception as e:print('LOCAL_STATE_UNREADABLE',label,n,type(e).__name__,flush=True)
+                  else:print('LOCAL_STATE_ABSENT',label,n,flush=True)
+          with urlopen('http://127.0.0.1:9999/json/version',timeout=5) as r:
+              print('CDP_9999',json.load(r)['Browser'],flush=True)
+          with sqlite3.connect((base/'database-v1'/'place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              print('NEW_DB',json.dumps({'queue':dict(c.execute('SELECT state,count(*) FROM collection_task GROUP BY state')),'places':c.execute('SELECT count(*) FROM place_identity').fetchone()[0],'responses':c.execute('SELECT count(*) FROM capture_response').fetchone()[0],'integrity':c.execute('PRAGMA quick_check').fetchone()[0]}),flush=True)
+          print('LIVE_RUN_NOT_STARTED', 'missing_runtime' if missing else 'requires_verified_provider_scope',flush=True)
+          PYCODE
