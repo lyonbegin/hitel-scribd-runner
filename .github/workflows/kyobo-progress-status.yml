@@ -11,7 +11,7 @@ jobs:
   status:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.event_name == 'push' && github.run_attempt == 1
     runs-on: [self-hosted, macOS, hitel-kyobo-mac]
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
       - name: Read current V3 collector and SQL maintenance without site requests
         shell: bash
@@ -84,4 +84,18 @@ jobs:
           curl -fsS --max-time 5 http://127.0.0.1:9888/json/version | "$ROOT/.venv/bin/python" -c 'import json,sys;d=json.load(sys.stdin);print(json.dumps({k:d.get(k) for k in ("Browser","Protocol-Version")}))'
           echo KYOBO_CDP_TABS
           curl -fsS --max-time 5 http://127.0.0.1:9888/json/list | "$ROOT/.venv/bin/python" -c 'import sys,json;from urllib.parse import urlsplit;print(json.dumps([{"type":x.get("type"),"host":urlsplit(x.get("url","")).hostname,"path":urlsplit(x.get("url","")).path,"title":x.get("title")} for x in json.load(sys.stdin) if x.get("type")=="page"],ensure_ascii=False))'
-
+          echo DISK_USAGE_CANDIDATES_KIB
+          # Aggregate sizes only. Do not disclose filenames, delete data or restart services.
+          for rel in "HITEL-Kyobo-mac" "HITEL-Kyobo-mac/domestic-db" "actions-runner-kyobo/_work" "Library/Caches" "Library/Logs" "Library/Developer/Xcode/DerivedData" "Library/Developer/CoreSimulator" "Downloads" ".Trash"; do
+            if [ -d "$HOME/$rel" ]; then
+              size=$(du -sk "$HOME/$rel" 2>/dev/null | awk 'NR==1 {print $1}' || true)
+              printf 'SIZE_KIB %s %s\n' "$rel" "${size:-unavailable}"
+            fi
+          done
+          echo OTHER_RUNNER_WORK_SIZES_KIB
+          for work in "$HOME"/actions-runner*/_work; do
+            [ -d "$work" ] || continue
+            [ "$work" != "$HOME/actions-runner-kyobo/_work" ] || continue
+            size=$(du -sk "$work" 2>/dev/null | awk 'NR==1 {print $1}' || true)
+            printf 'RUNNER_WORK_SIZE_KIB %s\n' "${size:-unavailable}"
+          done
