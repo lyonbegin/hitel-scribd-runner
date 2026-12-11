@@ -31,13 +31,14 @@ jobs:
                           entry.update(bytes=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest())
                       else:
                           db=p/"data/place-research-v1.sqlite3"
-                          entry["runner_exists"]=(p/"windows_run.py").is_file()
+                          entry["runner_exists"]=(p/"collector-mac.py").is_file()
                           entry["db_exists"]=db.is_file()
                           if db.is_file():
                               with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as c:
                                   entry["integrity"]=c.execute("PRAGMA quick_check").fetchone()[0]
+                                  entry["queue"]=dict(c.execute("SELECT state,count(*) FROM collection_task GROUP BY state"))
                                   tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                                  entry["counts"]={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place","detail_section","capture_response","search_page","collection_task") if t in tables}
+                                  entry["counts"]={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","place_detail_section","place_observation","capture_response","search_page","collection_task") if t in tables}
                       found.append(entry)
           ports={}
           for port in (9555,9666,9777):
@@ -51,3 +52,5 @@ jobs:
           PY
 
 # Refresh read-only status on user request
+
+# Refresh native installation status
