@@ -1,0 +1,62 @@
+name: Start scoped 9666 passive browser response observer
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9666-observer-install-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666
+          path: source9666
+      - name: Start passive observer without any website requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          LABEL=com.hitel.naverplace9666.passive-observer
+          DOMAIN="gui/$(id -u)"
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          test -d "$TARGET/data"
+          test ! -e "$TARGET/data/observer-access-stop"
+          test ! -e "$TARGET/data/worker-v3-stop.json"
+          test ! -e "$HOME/HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"
+          SRC="$GITHUB_WORKSPACE/source9666/naverplace-mac-9666/observe-public.py"
+          if [ -e "$TARGET/observe-public.py" ]; then cmp "$SRC" "$TARGET/observe-public.py"; else install -m 700 "$SRC" "$TARGET/observe-public.py"; fi
+          "$PY" -m py_compile "$TARGET/observe-public.py"
+          "$PY" -u "$TARGET/collector-mac.py" status
+          export TARGET PY LABEL PLIST
+          "$PY" - <<'PYCODE'
+          import os,plistlib
+          from pathlib import Path
+          p=Path(os.environ["TARGET"]);f=Path(os.environ["PLIST"])
+          cfg={"Label":os.environ["LABEL"],"ProgramArguments":[os.environ["PY"],"-u",str(p/"observe-public.py")],"RunAtLoad":True,"KeepAlive":False,"WorkingDirectory":str(p),"StandardOutPath":str(p/"observer.stdout.log"),"StandardErrorPath":str(p/"observer.stderr.log")}
+          if f.exists():
+              assert plistlib.loads(f.read_bytes())==cfg
+          else:
+              f.parent.mkdir(parents=True,exist_ok=True);f.write_bytes(plistlib.dumps(cfg))
+          PYCODE
+          if ! launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+            launchctl bootstrap "$DOMAIN" "$PLIST"
+          fi
+          for i in $(seq 1 12); do
+            if grep -q '^OBSERVER_READY ' "$TARGET/observer.stdout.log" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          grep '^OBSERVER_READY ' "$TARGET/observer.stdout.log" | tail -1
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code ='
+          test ! -e "$TARGET/data/observer-access-stop"
+          "$PY" -u "$TARGET/collector-mac.py" status
