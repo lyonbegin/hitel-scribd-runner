@@ -1,0 +1,42 @@
+name: Place 9666 single-domain public scope verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9666-public-scope-20261212.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Verify current public robots policy once, without redirects or retries
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" - <<'PY'
+          import datetime, hashlib, json, urllib.request, urllib.error, urllib.robotparser
+          from pathlib import Path
+          base="https://pcmap.place.naver.com"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          opener=urllib.request.build_opener(NoRedirect())
+          info={"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"host":"pcmap.place.naver.com","request":"GET /robots.txt","requests":1}
+          try:
+              with opener.open(urllib.request.Request(base+"/robots.txt",headers={"User-Agent":"HITEL-PublicScopeCheck/1.0","Accept":"text/plain"}),timeout=12) as r:
+                  raw=r.read(512001)
+                  info.update(status=r.status,content_type=r.headers.get("Content-Type",""))
+                  if r.status==200 and len(raw)<=512000 and "text/plain" in info["content_type"].lower():
+                      s=raw.decode("utf-8-sig",errors="strict")
+                      rp=urllib.robotparser.RobotFileParser()
+                      rp.parse(s.splitlines())
+                      info.update(policy_lines=[l[:200] for l in s.splitlines() if l.strip().lower().startswith(("user-agent:","allow:","disallow:","crawl-delay:","request-rate:"))][:100],sha256=hashlib.sha256(raw).hexdigest(),root_allowed=rp.can_fetch("HITEL-PublicScopeCheck",base+"/"),p_allowed=rp.can_fetch("HITEL-PublicScopeCheck",base+"/p/"),graphql_allowed=rp.can_fetch("HITEL-PublicScopeCheck",base+"/graphql"))
+                      info["state"]="POLICY_OBSERVED"
+                  else: info["state"]="POLICY_NOT_CONFIRMED"
+          except urllib.error.HTTPError as e:
+              info.update(status=e.code,state="STOP_HTTP_RESTRICTION_OR_REDIRECT")
+          except Exception as e:
+              info.update(state="POLICY_NOT_CONFIRMED",error=type(e).__name__)
+          print("PLACE_PUBLIC_SCOPE "+json.dumps(info,ensure_ascii=False),flush=True)
+          PY
