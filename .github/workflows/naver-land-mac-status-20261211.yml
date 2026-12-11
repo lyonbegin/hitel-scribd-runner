@@ -49,3 +49,5 @@ jobs:
               fk=len(c.execute("PRAGMA foreign_key_check").fetchall())
           print("LAND_CURRENT_STATUS "+json.dumps({"time":now.isoformat(),"services":services,"chrome":chrome,"heartbeat":pick(h),"watchdog":pick(w),"stop_exists":(p/"collector-stop.json").exists(),"stop":pick(s),"counts":counts,"queue":queue,"detail":detail,"errors":errors,"integrity":integrity,"foreign_key_errors":fk,"db_mtime":datetime.datetime.fromtimestamp((p/"naverland-research-v1.sqlite3").stat().st_mtime,datetime.timezone.utc).isoformat(),"source_sha256":hashlib.sha256((p/"collector-v1.py").read_bytes()).hexdigest()},ensure_ascii=False),flush=True)
           PYCODE
+
+# Read-only status refresh 2026-12-11 18:37 KST
