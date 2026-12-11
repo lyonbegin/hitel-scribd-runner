@@ -75,6 +75,38 @@ jobs:
               except Exception:return None
           print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
           STATUS
+          "$PY" - "$DIR" <<'CATEGORY_AUDIT'
+          import json,sqlite3,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+              db.row_factory=sqlite3.Row
+              for row in db.execute("SELECT task_id,state,attempt_count,last_error,scope_json,updated_at FROM collection_task WHERE kind='category_list_page_v6' ORDER BY task_id"):
+                  print("CATEGORY_ROW "+json.dumps(dict(row),ensure_ascii=False))
+              cols=[r[1] for r in db.execute("PRAGMA table_info(collection_attempt)")]
+              print("ATTEMPT_COLUMNS",json.dumps(cols))
+              if "task_id" in cols:
+                  for row in db.execute("SELECT a.* FROM collection_attempt a JOIN collection_task t ON t.task_id=a.task_id WHERE t.kind='category_list_page_v6' AND t.state IN ('FAILED','BLOCKED') ORDER BY a.task_id,a.attempt_id"):
+                      d=dict(row)
+                      print("CATEGORY_ATTEMPT "+json.dumps({k:v for k,v in d.items() if k in ("task_id","attempt_id","result","error_code","started_at","finished_at","error_detail","http_status")},ensure_ascii=False,default=str))
+              for t in ("capture_response","category_contract","category_route","search_page"):
+                  print("AUDIT_SCHEMA",t,json.dumps([r[1] for r in db.execute("PRAGMA table_info("+t+")")]))
+              for row in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE '%contract%' OR name LIKE '%route%' OR name LIKE '%error%')"):
+                  print("AUDIT_TABLE",row[0])
+          path=p/"collector.stdout.log"
+          if path.exists():
+              from collections import deque
+              matches=deque(maxlen=80)
+              for line in path.open(errors="replace"):
+                  try:d=json.loads(line)
+                  except Exception:continue
+                  e=d.get("event","")
+                  if e=="V10_STAGE_END" and (d.get("error") or d.get("response_errors")) or e in ("ACCESS_STOP","COLLECTOR_ACCESS_STOP","COLLECTOR_RETRY","V10_TASK_CLAIMED","V10_LIST_COMMITTED"):
+                      matches.append({k:d.get(k) for k in ("time","run","event","task","category","offset","list_saved","error","error_detail","response_errors","stage_traceback") if k in d})
+              for d in matches:
+                  if "stage_traceback" in d and d["stage_traceback"]:d["stage_traceback"]=d["stage_traceback"][-1800:]
+                  print("CATEGORY_LOG "+json.dumps(d,ensure_ascii=False))
+          CATEGORY_AUDIT
           echo "COLLECTOR_PROCESS"
           pgrep -fl '[c]ollector-v1.py --continuous' || true
           echo "COLLECTOR_STDOUT_TAIL"
