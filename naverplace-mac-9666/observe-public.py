@@ -60,7 +60,7 @@ def main():
     if not m.DB.is_file():raise RuntimeError("DB missing")
     stopped=False; accepted=0
     with sync_playwright() as pw:
-        b=pw.chromium.connect_over_cdp("http://127.0.0.1:9666",timeout=10000)
+        b=pw.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=10000)
         if len(b.contexts)!=1:raise RuntimeError("Expected isolated browser context")
         context=b.contexts[0]
         def scope(url):
@@ -108,7 +108,7 @@ def main():
                 accepted+=n;emit("SQL_COMMITTED",roots=n,total_roots=accepted)
             except Exception as e:emit("INGEST_ERROR",type=type(e).__name__)
         context.on("response",on_response);context.on("requestfinished",on_finished)
-        emit("OBSERVER_READY",pid=os.getpid(),port=9666,host=HOST,mode="passive",counts=m.status(m.DB)["counts"])
+        emit("OBSERVER_READY",pid=os.getpid(),port=9566,host=HOST,mode="passive",counts=m.status(m.DB)["counts"])
         last=time.monotonic()
         # Playwright dispatches browser events while a wait_for_event is pending.
         from playwright.sync_api import TimeoutError as PWTimeout
