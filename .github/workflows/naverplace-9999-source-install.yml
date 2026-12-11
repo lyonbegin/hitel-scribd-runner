@@ -1,0 +1,111 @@
+name: Mac 9999 V13 exact source installation
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-source-install.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Stage exact original modules without running historical workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          PY="$BASE/.venv/bin/python"
+          "$PY" -u - <<'PYCODE'
+          import hashlib, re, sqlite3, os, tempfile, json
+          from pathlib import Path
+          from urllib.request import urlopen
+          base=Path.home()/'HITEL-NaverPlace-9999'
+          target=base/'source'/'database-v1'
+          db=base/'database-v1'/'place-research-v1.sqlite3'
+          assert target.is_dir() and not target.is_symlink() and db.is_file()
+          manifest="""b31c1e1d08196105d22c828dbd258c25bb1a023fcb9b4789cf9df61fcaaec527  collector-v1.py
+          f54e1dabae183d9dfb27fed0e5609ca1c55a518a02b0e37860d7ef48c47cede8  detail-state-v7.py
+          7fcbf2889d88595aeb63b388f04e52becb8e8c0c57eb8f2526825d5f7c021e45  direct-sql-v1.py
+          5337b8a0d1095ef161734ec34928cd84b1137ac4a55cc4af50e478303d947cf0  direct-sql-v10.py
+          9dd3e63c57ac8a5ad5c9010037054947e57545c0f5aed6e9a7e276fe35b2d9b2  direct-sql-v2.py
+          4d00ffa42abe2f6dad94bdd4ecefff7838d2d5f8c8e56fb1fe1654099ddf00e5  direct-sql-v3.py
+          ebeebce75328106e5461693737d4ac9be766c03987946e820758aaa40fa38a75  direct-sql-v4.py
+          8769b8be877012ea83d4fac72e76d675b238853e4017f38304e512b6f0e25871  direct-sql-v5.py
+          e6cdceaf660c470482b365bfdba1c77d2477b300e4102f08b92112708d3b77b4  direct-sql-v8.py
+          cc24577b9422aebdc30e256b60ff5d106e3c9fc0529aaf8eb565aaac355f3d7f  evidence-stage-v9.py
+          6b2fe27f74a32b63020620c1cdb70f4ae1f21627d0436531045041c0eeaa3f6e  ops-v1.py
+          754a31e10b527c728694fbfe5bc0cc18d75dad6bcc9ec92caeadd9252e6ab59e  place-controller-v1.py
+          40e565d7488fb80f3de1e181477cf3694011247b230dfcf001d874338f16b1dd  progress_watchdog.py
+          cbe9bfcd98eac701b4ea16932edd03ea944ee4ce2aa1c85b423a18147d402205  queue-engine-v1.py
+          4d17d3ef0c039d425e8fcfd37d7700c833b6368991c059177c1e9d84896a8b32  region-queue-v1.py
+          5d7ecb9d016aba23ceae5571da4d89f91e6fc1350a0c1c99220bb83ac7d08362  split-queue-v6.py
+          ff11819d9566b7e85ff0209ada6e411c1bb6d01aeaee15e3d6aa8e2dc1a7ab39  worker-v2.py
+          5003e0ecef3d95597f06914fa01e759d40797db7960171543b46918f2272efd3  worker-v3.py"""
+          expected={line.split()[1]:line.split()[0] for line in manifest.splitlines()}
+          names=[
+            'naver-place-mac-category-contract-v4-20261205.yml',
+            'naver-place-mac-continuous-collector-install-20261206.yml',
+            'naver-place-mac-continuous-ops-20261205.yml',
+            'naver-place-mac-direct-sql-repair-20261205.yml',
+            'naver-place-mac-evidence-stage-v9-20261206.yml',
+            'naver-place-mac-integrated-queue-v5-20261205.yml',
+            'naver-place-mac-integrated-v8-20261206.yml',
+            'naver-place-mac-next-queue-v10-20261206.yml',
+            'naver-place-mac-null-detail-v7-20261206.yml',
+            'naver-place-mac-progress-db-install-20261205.yml',
+            'naver-place-mac-queue-engine-regression-20261205.yml',
+            'naver-place-mac-split-queue-v6-20261206.yml',
+            'naver-place-mac-sql-v3-20261205.yml',
+            'naver-place-mac-worker-v2-20261205.yml',
+            'naver-place-mac-direct-sql-smoke-20261205.yml',
+          ]
+          def sha(data): return hashlib.sha256(data).hexdigest()
+          def snapshot():
+              with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  c.execute('PRAGMA query_only=ON')
+                  assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+                  assert not c.execute('PRAGMA foreign_key_check').fetchall()
+                  return {t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('collection_task','place_identity','capture_response')}
+          before=snapshot()
+          raw='https://raw.githubusercontent.com/lyonbegin/hitel-scribd-runner/46c450ffd599539d91ae6853afd0fec019970dfb/.github/workflows/'
+          found={}
+          for name in names:
+              try:
+                  with urlopen(raw+name,timeout=10) as f: lines=f.read(1000000).decode().splitlines()
+              except OSError as e: print('SOURCE_READ_FAILED',name,type(e).__name__,flush=True);continue
+              for i,line in enumerate(lines):
+                  m=re.match(r"^( +)cat > .*?/([a-zA-Z0-9_-]+\.py)\"? <<'([A-Z_]+)'\s*$",line)
+                  if not m or m[2] not in expected: continue
+                  indent,fn,end=m.groups()
+                  body=[]
+                  for l in lines[i+1:]:
+                      if l.strip()==end: break
+                      if l and not l.startswith(indent):break
+                      body.append(l[len(indent):])
+                  else:continue
+                  data=('\n'.join(body)+'\n').encode()
+                  if sha(data)!=expected[fn]:
+                      print('SOURCE_VERSION_DIFFERS',fn,name,flush=True)
+                      continue
+                  compile(data,fn,'exec')
+                  found[fn]=data
+                  print('SOURCE_EXACT_MATCH',fn,name,flush=True)
+          for fn,data in found.items():
+              dest=target/fn
+              if dest.exists():
+                  assert not dest.is_symlink() and sha(dest.read_bytes())==expected[fn], 'DESTINATION_DIFFERS '+fn
+                  continue
+              with dest.open('xb') as f:f.write(data)
+              print('SOURCE_INSTALLED',fn,flush=True)
+          installed=[fn for fn,h in expected.items() if (target/fn).is_file() and sha((target/fn).read_bytes())==h]
+          missing=sorted(set(expected)-set(installed))
+          assert snapshot()==before
+          print('ORIGINAL_SOURCE_STATUS',json.dumps({'verified':len(installed),'expected':len(expected),'installed':sorted(installed),'missing':missing,'db_unchanged':True}),flush=True)
+          print('NO_PROVIDER_REQUESTS NO_COLLECTOR_START',flush=True)
+          PYCODE
