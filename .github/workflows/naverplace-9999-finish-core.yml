@@ -1,0 +1,89 @@
+name: Mac 9999 finish core source and monitor
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-finish-core.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Install exact V13 dependency bytes and independent monitor
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          PY="$BASE/.venv/bin/python"
+          "$PY" -u - <<'PYCODE'
+          import hashlib, os, sqlite3, pathlib, json
+          base=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          target=base/'source'/'database-v1'
+          # The V13 package's original modules were exported from this directory.
+          # Read only four explicit source paths, never the previous DB or profile.
+          origin=pathlib.Path.home()/'HITEL-NaverPlace-mac'/'database-v1'
+          expected={
+          'collector-v1.py':'b31c1e1d08196105d22c828dbd258c25bb1a023fcb9b4789cf9df61fcaaec527',
+          'direct-sql-v3.py':'4d00ffa42abe2f6dad94bdd4ecefff7838d2d5f8c8e56fb1fe1654099ddf00e5',
+          'evidence-stage-v9.py':'cc24577b9422aebdc30e256b60ff5d106e3c9fc0529aaf8eb565aaac355f3d7f',
+          'split-queue-v6.py':'5d7ecb9d016aba23ceae5571da4d89f91e6fc1350a0c1c99220bb83ac7d08362'}
+          for name,digest in expected.items():
+              source=origin/name;dest=target/name
+              if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest()==digest:
+                  print('EXACT_ALREADY_INSTALLED',name);continue
+              if not source.is_file() or source.is_symlink():
+                  print('SOURCE_UNAVAILABLE',name);continue
+              data=source.read_bytes()
+              if hashlib.sha256(data).hexdigest()!=digest:
+                  print('SOURCE_NOT_IDENTICAL',name);continue
+              compile(data,name,'exec')
+              with dest.open('xb') as f:f.write(data)
+              print('EXACT_V13_BYTES_INSTALLED',name,digest)
+          remaining=[n for n,h in expected.items() if not (target/n).is_file() or hashlib.sha256((target/n).read_bytes()).hexdigest()!=h]
+          print('CORE_INSTALL_RESULT',json.dumps({'verified':18-len(remaining),'remaining':remaining}))
+          PYCODE
+          MON="$BASE/source/status-monitor-9999.py"
+          test ! -e "$MON"
+          cat > "$MON" <<'MONITOR'
+          import json,sqlite3,datetime,os
+          from pathlib import Path
+          from urllib.request import urlopen
+          base=Path.home()/'HITEL-NaverPlace-9999'
+          db=base/'database-v1'/'place-research-v1.sqlite3'
+          now=datetime.datetime.now(datetime.timezone.utc).isoformat()
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              c.execute('PRAGMA query_only=ON')
+              counts={t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('place_identity','capture_response','search_page','place_detail_task','place_detail_section')}
+              queue=dict(c.execute('SELECT state,count(*) FROM collection_task GROUP BY state'))
+              integrity=c.execute('PRAGMA quick_check').fetchone()[0]
+              fk=len(c.execute('PRAGMA foreign_key_check').fetchall())
+          try:
+              with urlopen('http://127.0.0.1:9999/json/version',timeout=3) as r:chrome=json.load(r)['Browser']
+          except Exception:chrome=None
+          data={'time':now,'pid':os.getpid(),'chrome':chrome,'counts':counts,'queue':queue,'integrity':integrity,'foreign_key_errors':fk,'collector_started_by_monitor':False}
+          print('MAC9999_STATUS',json.dumps(data,ensure_ascii=False),flush=True)
+          MONITOR
+          "$PY" -m py_compile "$MON"
+          "$PY" "$MON"
+          LABEL=com.hitel.naverplace9999.status-monitor
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          mkdir -p "$HOME/Library/LaunchAgents"
+          "$PY" - "$PLIST" "$PY" "$MON" "$BASE" "$LABEL" <<'PLIST'
+          import sys,plistlib,pathlib
+          p,py,mon,base,label=sys.argv[1:]
+          with open(p,'xb') as f:
+              plistlib.dump({'Label':label,'ProgramArguments':[py,'-u',mon],'RunAtLoad':True,'StartInterval':60,'WorkingDirectory':base,'StandardOutPath':base+'/logs/status-monitor.log','StandardErrorPath':base+'/logs/status-monitor-error.log'},f)
+          PLIST
+          /usr/bin/plutil -lint "$PLIST"
+          DOMAIN="gui/$(id -u)"
+          if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|last exit code|runs =' || true
+          echo "INDEPENDENT_READ_ONLY_MONITOR_INSTALLED interval=60"
+          echo "COLLECTION_NOT_STARTED"
