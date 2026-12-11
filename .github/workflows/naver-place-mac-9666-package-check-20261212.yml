@@ -1,4 +1,4 @@
-name: Naver Place Mac 9666 package and local runtime check
+name: Naver Place Mac local processing and browser status
 on:
   push:
     branches: [probe/naverland-mac-9777-once-20261203]
@@ -10,47 +10,34 @@ jobs:
     runs-on: [self-hosted, macOS, hitel-naverplace-mac]
     timeout-minutes: 4
     steps:
-      - name: Inspect isolated runtime and exact package availability
+      - name: Verify local database and process authorized local inputs only
         shell: bash
         run: |
           set -euo pipefail
           test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
-          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" - <<'PY'
-          import datetime,json,os,hashlib,urllib.request,subprocess,sqlite3
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" -u "$TARGET/collector-mac.py" status
+          "$PY" -u "$TARGET/collector-mac.py" self-test
+          "$PY" -u "$TARGET/observe-public.py" --self-test
+          "$PY" - <<'PY'
+          import json,subprocess,datetime
           from pathlib import Path
           home=Path.home()
-          names=("HITEL-NaverPlace-Mac-9666.zip","HITEL-NaverPlace-9666","queue-summary.zip")
-          folders=(home,home/"Downloads",home/"Desktop",home/"Documents",home/"HITEL-NaverPlace-mac")
-          found=[]
-          for folder in folders:
-              for name in names:
-                  p=folder/name
-                  if p.exists():
-                      entry={"path":str(p),"directory":p.is_dir()}
-                      if p.is_file():
-                          entry.update(bytes=p.stat().st_size,sha256=hashlib.sha256(p.read_bytes()).hexdigest())
-                      else:
-                          db=p/"data/place-research-v1.sqlite3"
-                          entry["runner_exists"]=(p/"collector-mac.py").is_file()
-                          entry["db_exists"]=db.is_file()
-                          if db.is_file():
-                              with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True) as c:
-                                  entry["integrity"]=c.execute("PRAGMA quick_check").fetchone()[0]
-                                  entry["queue"]=dict(c.execute("SELECT state,count(*) FROM collection_task GROUP BY state"))
-                                  tables={r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                                  entry["counts"]={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","place_detail_section","place_observation","capture_response","search_page","collection_task") if t in tables}
-                      found.append(entry)
+          root=home/"HITEL-NaverPlace-9666"
+          markers=[root/"data/observer-access-stop",root/"data/worker-v3-stop.json",home/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"]
+          blocked=[str(p) for p in markers if p.exists()]
           ports={}
-          for port in (9555,9666,9777):
-              try:
-                  with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version",timeout=2) as r:
-                      ports[port]=json.load(r).get("Browser")
-              except Exception:
-                  ports[port]=None
-          listener=subprocess.run(["/usr/sbin/lsof","-nP","-iTCP:9666","-sTCP:LISTEN"],capture_output=True,text=True)
-          print("PLACE_9666_CHECK",json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"packages":found,"ports":ports,"listener_9666":bool(listener.stdout),"chrome_installed":Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").is_file()},ensure_ascii=False),flush=True)
+          for port in (9566,9666):
+              r=subprocess.run(["/usr/bin/curl","--noproxy","*","-fsS","--max-time","2",f"http://127.0.0.1:{port}/json/version"],capture_output=True,text=True)
+              ports[port]=json.loads(r.stdout).get("Browser") if r.returncode==0 else None
+          files=sorted(p for p in (root/"authorized-inbox").glob("*.jsonl") if p.is_file() and not p.is_symlink())
+          print("LOCAL_STATUS",json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),"ports":ports,"stop_markers":blocked,"authorized_input_count":len(files)}),flush=True)
+          if blocked:
+              print("LOCAL_IMPORT_NOT_STARTED_STOP_MARKER",flush=True)
+          else:
+              for p in files:
+                  subprocess.run([str(home/"HITEL-NaverPlace-mac/.venv/bin/python"),str(root/"collector-mac.py"),"import-local",str(p)],check=True)
+              print("LOCAL_INPUTS_PROCESSED",len(files),flush=True)
           PY
-
-# Refresh read-only status on user request
-
-# Refresh native installation status
+          "$PY" -u "$TARGET/collector-mac.py" status
