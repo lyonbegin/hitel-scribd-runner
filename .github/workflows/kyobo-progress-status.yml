@@ -99,3 +99,27 @@ jobs:
             size=$(du -sk "$work" 2>/dev/null | awk 'NR==1 {print $1}' || true)
             printf 'RUNNER_WORK_SIZE_KIB %s\n' "${size:-unavailable}"
           done
+          echo KYOBO_LOCAL_ERROR_AUDIT
+          "$ROOT/.venv/bin/python" - "$ROOT" <<'PY'
+          import ast, json, sqlite3, sys
+          from pathlib import Path
+          root=Path(sys.argv[1])/"domestic-db"
+          with sqlite3.connect((root/"kyobo.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=5) as db:
+              print("FAILED_CATEGORY_JOBS",json.dumps(db.execute("SELECT job_id,last_error FROM jobs WHERE status='failed' AND last_error IN ('CATEGORY_MISMATCH','INVALID_DOMESTIC_PRODUCT','NAVIGATION_FAILED','database is locked') ORDER BY last_error,job_id").fetchall(),ensure_ascii=False))
+              print("VERIFICATION_TABLES",json.dumps(db.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE '%verif%' OR name LIKE '%evidence%')").fetchall()))
+          for name in ("catalog_collector_v4.py","sql_maintenance_v2.py","scribd_result_ingest_v1.py","ddg_search_v2.py"):
+              p=root/name
+              if not p.is_file(): continue
+              src=p.read_text()
+              tree=ast.parse(src)
+              functions=[n for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))]
+              needles=("CATEGORY_MISMATCH","INVALID_DOMESTIC_PRODUCT","NAVIGATION_FAILED","busy_timeout","sqlite3.connect","BEGIN IMMEDIATE","database is locked","technical-stop-v4","THREE_CONSECUTIVE_SEARCH_ERRORS")
+              hits=[]
+              for line_no,line in enumerate(src.splitlines(),1):
+                  matched=[k for k in needles if k in line]
+                  if not matched: continue
+                  enclosing=[n for n in functions if n.lineno<=line_no<=n.end_lineno]
+                  fn=min(enclosing,key=lambda n:n.end_lineno-n.lineno).name if enclosing else "<module>"
+                  hits.append({"line":line_no,"function":fn,"markers":matched})
+              print("CODE_AUDIT",json.dumps({"file":name,"syntax":"ok","markers":hits},ensure_ascii=False))
+          PY
