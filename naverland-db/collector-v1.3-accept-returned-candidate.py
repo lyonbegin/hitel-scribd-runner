@@ -52,7 +52,7 @@ def identify(c,no,ts):
     c.execute("INSERT OR IGNORE INTO detail_task(article_no,status,updated_at) VALUES(?,'PENDING',?)",(no,ts))
 def response(c,snapshot,kind,payload,meta,code,cat,seq=None):
     ts=utc();raw=J(payload);digest=hashlib.sha256(raw.encode()).hexdigest()
-    ref='sqlite://capture/'+snapshot+'/'+kind+'/'+str(meta.get('complex_no','region'))+'/'+str(seq or uuid.uuid4())
+    ref='sqlite://capture/'+snapshot+'/'+kind+'/'+str(meta.get('complex_no','region'))+'/'+str(uuid.uuid4())
     old=c.execute('SELECT r.response_id FROM source_file s JOIN response r USING(source_id) WHERE s.relative_path=? AND s.sha256=?',(ref,digest)).fetchone()
     if old:return old[0],False
     sid=add(c,'source_file',{'relative_path':ref,'sha256':digest,'size_bytes':len(raw.encode()),'source_kind':'live_sqlite_payload','guest_status':'verified','captured_at':ts})
@@ -60,7 +60,7 @@ def response(c,snapshot,kind,payload,meta,code,cat,seq=None):
     # The requested region is provenance only. Use the returned region if known.
     observed=f.get('cortarNo')
     actual=observed if observed and c.execute('SELECT 1 FROM region WHERE region_code=?',(observed,)).fetchone() else None
-    m={**m,'requested_region_code':code,'observed_region_code':observed,'requested_category':cat}
+    m={**m,'requested_region_code':code,'observed_region_code':observed,'requested_category':cat,'scope_verified':False}
     rid=add(c,'response',{'source_id':sid,'region_code':actual,'category':cat,'endpoint_path':m['path'],'method':'GET','http_status':200,'captured_at':ts,'page_no':seq,'real_estate_filter':f.get('realEstateType'),'trade_filter':f.get('tradeType'),'price_filter':f.get('priceType'),'is_more_data':m.get('more'),'row_count':m.get('rows'),'metadata_json':J({**m,'snapshot_id':snapshot})})
     c.execute('INSERT INTO capture_payload VALUES(?,?)',(rid,raw));return rid,True
 def store_list(c,snapshot,task,meta,rows):
@@ -80,7 +80,7 @@ def store_list(c,snapshot,task,meta,rows):
         if new:
             for i,row in enumerate(projected):
                 no=row['articleNo'];identify(c,no,ts);oid=add(c,'listing_observation',{**scalar(row),'article_no':no,'response_id':rid,'row_no':i,'raw_row_json':J(row)})
-                for j,tag in enumerate(row.get('tagList',[])):
+                for j,tag in enumerate(row.get('tagList') or []):
                     if isinstance(tag,str):add(c,'listing_tag',{'observation_id':oid,'ordinal':j,'tag':tag})
         if seq is not None:
             c.execute('UPDATE capture_task SET last_success_page=MAX(last_success_page,?),updated_at=? WHERE task_id=?',(seq,ts,task['task_id']))
@@ -311,6 +311,8 @@ def run_task(c,b,t,smoke=False):
             m,rows=g.next(t['region_code'],seq+1)
     except Restricted as e:
         blocked=True;err=str(e);atomic(STOP,{'time':utc(),'reason':err,'task':task})
+    except sqlite3.Error:
+        raise
     except Exception as e:
         emit('TASK_SKIPPED',task=task,reason=str(e).split('\n')[0][:120] if isinstance(e,Incomplete) else type(e).__name__)
     finally:
@@ -325,7 +327,7 @@ def run_task(c,b,t,smoke=False):
             except Exception:pass
     # List terminal alone is not overall completeness; incomplete coverage remains PARTIAL.
     pending=c.execute("""SELECT COUNT(DISTINCT o.article_no) FROM listing_observation o JOIN response r USING(response_id) JOIN detail_task d ON d.article_no=o.article_no WHERE r.region_code=? AND r.category=? AND d.status!='COMPLETED'""",(t['region_code'],t['category'])).fetchone()[0]
-    status='BLOCKED' if blocked else ('COMPLETED' if done else ('PARTIAL' if count else 'SKIPPED'))
+    status='BLOCKED' if blocked else ('PARTIAL' if count or done else 'SKIPPED')
     with c:
         c.execute('UPDATE collection_snapshot SET finished_at=?,list_terminal=?,scope_verified=?,error=? WHERE snapshot_id=?',(utc(),int(done),int(scope),err,sid))
         c.execute('UPDATE capture_task SET status=?,terminal_observed=?,last_error=?,updated_at=? WHERE task_id=?',(status,int(done),err,utc(),task))
@@ -392,6 +394,8 @@ def run_complex_task(c,b,t,smoke=False):
         # Viewport coverage is intentionally not checked.
     except Restricted as e:
         blocked=True;error=str(e);atomic(STOP,{'time':utc(),'reason':error,'task':task})
+    except sqlite3.Error:
+        raise
     except Exception as e:emit('COMPLEX_TASK_SKIPPED',task=task,reason=str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__)
     finally:
         if g:
