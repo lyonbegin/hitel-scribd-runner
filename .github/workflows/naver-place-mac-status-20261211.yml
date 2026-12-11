@@ -1,0 +1,53 @@
+name: HITEL Place current local status December 11
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-status-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read only process and database status
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          DIR="$HOME/HITEL-NaverPlace-mac/database-v1"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" - "$DIR" <<'PYCODE'
+          import datetime,json,sqlite3,sys,subprocess,urllib.request
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          now=datetime.datetime.now(datetime.timezone.utc)
+          def read(n):
+              try:return json.loads((p/n).read_text())
+              except Exception:return {}
+          def age(h,k):
+              try:return round((now-datetime.datetime.fromisoformat(h[k])).total_seconds(),2)
+              except Exception:return None
+          h=read("collector-heartbeat.json");w=read("progress-watchdog.json")
+          proc=subprocess.run(["pgrep","-f","[c]ollector-v1.py --continuous"],capture_output=True,text=True)
+          domain="gui/"+str(__import__("os").getuid())
+          services={}
+          for label in ("live-collector","progress-watchdog","local-operations"):
+              r=subprocess.run(["launchctl","print",domain+"/com.hitel.naverplace."+label],capture_output=True,text=True)
+              services[label]={"loaded":r.returncode==0,"state":[x.strip() for x in r.stdout.splitlines() if x.strip().startswith(("state =","pid =","last exit code ="))][:5]}
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:9555/json/version",timeout=3) as r:chrome=json.load(r).get("Browser")
+          except Exception:chrome=None
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as c:
+              c.execute("PRAGMA query_only=ON")
+              c.execute("BEGIN")
+              counts={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","search_page","search_page_member","place_detail_section","review_summary","capture_response")}
+              queue=c.execute("SELECT kind,state,count(*) FROM collection_task GROUP BY kind,state ORDER BY kind,state").fetchall()
+              detail=c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state").fetchall()
+              integrity=c.execute("PRAGMA quick_check").fetchone()[0]
+              fk=len(c.execute("PRAGMA foreign_key_check").fetchall())
+          print("CURRENT_STATUS "+json.dumps({"time":now.isoformat(),"collector_pids":proc.stdout.split(),"services":services,"chrome":chrome,"heartbeat":{k:h.get(k) for k in ("time","pid","state","current_task","last_event","error")},"heartbeat_age":age(h,"time"),"watchdog_age":age(w,"heartbeat_utc"),"stop_marker":(p/"site-probe-stop.json").exists(),"counts":counts,"queue":queue,"detail":detail,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False),flush=True)
+          PYCODE
