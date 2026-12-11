@@ -1,0 +1,44 @@
+name: Mac 9999 isolated environment preflight
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-preflight.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  preflight:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check local machine and ports without modifying services
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          echo "RUNNER_CONFIRMED $RUNNER_NAME"
+          echo "MAC_ARCH $(uname -m)"
+          echo "MAC_OS $(sw_vers -productVersion)"
+          python3 --version
+          test -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+          echo "CHROME_INSTALLED yes"
+          for port in 9555 9777 9999; do
+            if /usr/sbin/lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+              echo "PORT_STATUS $port listening"
+              curl --noproxy '*' -fsS --max-time 3 "http://127.0.0.1:$port/json/version" | python3 -c 'import json,sys; print("CDP_BROWSER",json.load(sys.stdin).get("Browser"))' || true
+            else
+              echo "PORT_STATUS $port no_listener"
+            fi
+          done
+          python3 - <<'PY'
+          import socket
+          from pathlib import Path
+          with socket.socket() as s:
+              try: s.bind(('127.0.0.1',9999))
+              except OSError: print('PORT_9999_BIND_AVAILABLE no')
+              else: print('PORT_9999_BIND_AVAILABLE yes')
+          print('NEW_ROOT_EXISTS', (Path.home()/'HITEL-NaverPlace-9999').exists())
+          PY
+          echo "PREFLIGHT_COMPLETE no_changes"
