@@ -1,0 +1,57 @@
+name: Mac 9666 direct PCMAP route catalog install
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9666-direct-route-install-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666
+          path: route9666
+      - name: Install and test direct route catalog offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -f "$TARGET/collector-mac.py"
+          SRC="$GITHUB_WORKSPACE/route9666/naverplace-mac-9666/pcmap-routes.py"
+          "$PY" - "$SRC" "$TARGET" <<'PYCODE'
+          import runpy,sys,urllib.parse,json
+          from pathlib import Path
+          m=runpy.run_path(sys.argv[1]);routes=m["ROUTES"];build=m["direct_url"]
+          assert len(routes)==17
+          assert build("마곡","음식점")=="https://pcmap.place.naver.com/restaurant/list?query=%EB%A7%88%EA%B3%A1%20%EC%9D%8C%EC%8B%9D%EC%A0%90"
+          for category,path in routes.items():
+              for region in ("마곡","강서구"):
+                  u=urllib.parse.urlsplit(build(region,category))
+                  assert u.scheme=="https" and u.hostname=="pcmap.place.naver.com"
+                  assert u.path==path and urllib.parse.parse_qs(u.query)=={"query":[region+" "+category]}
+          for region,category in (("","음식점"),("마곡","unknown")):
+              try:build(region,category)
+              except ValueError:pass
+              else:raise AssertionError("unexpected invalid input")
+          c=runpy.run_path(str(Path(sys.argv[2])/"collector-mac.py"))
+          _,q=c["modules"]()
+          print("QUEUE_CATEGORY_SOURCE "+json.dumps(q.CATEGORIES,ensure_ascii=False,default=str),flush=True)
+          print("DIRECT_ROUTE_TEST_OK categories=17 combinations=34",flush=True)
+          PYCODE
+          "$PY" -m py_compile "$SRC"
+          if [ -e "$TARGET/pcmap-routes.py" ]; then cmp "$SRC" "$TARGET/pcmap-routes.py"; else install -m 700 "$SRC" "$TARGET/pcmap-routes.py"; fi
+          shasum -a 256 "$TARGET/pcmap-routes.py"
+          echo "DIRECT_ROUTE_CATALOG_INSTALLED"
+          "$PY" -u "$TARGET/collector-mac.py" status
+          launchctl print "gui/$(id -u)/com.hitel.naverplace9666.passive-observer" | grep -E 'state =|pid =|last exit code =' || true
+          if [ -e "$TARGET/data/observer-access-stop" ]; then echo "STOP_MARKER_PRESENT"; fi
