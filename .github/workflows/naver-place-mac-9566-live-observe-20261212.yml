@@ -1,0 +1,72 @@
+name: Mac 9566 live public page and observer verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9566-live-observe-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Start existing monitor and open one agreed public search page
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          LABEL=com.hitel.naverplace9666.passive-observer
+          SERVICE="gui/$(id -u)/$LABEL"
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          test ! -e "$TARGET/data/observer-access-stop"
+          test ! -e "$TARGET/data/worker-v3-stop.json"
+          test ! -e "$HOME/HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"
+          "$PY" -u "$TARGET/collector-mac.py" status
+          grep -F 'connect_over_cdp("http://127.0.0.1:9566"' "$TARGET/observe-public.py"
+          test -f "$PLIST"
+          if ! launchctl print "$SERVICE" >/dev/null 2>&1; then
+            launchctl bootstrap "gui/$(id -u)" "$PLIST"
+          fi
+          if ! launchctl print "$SERVICE" | grep -q 'state = running'; then
+            launchctl kickstart "$SERVICE"
+          fi
+          READY=0
+          for i in $(seq 1 15); do
+            test ! -e "$TARGET/data/observer-access-stop"
+            PID=$(launchctl print "$SERVICE" | awk '/^[[:space:]]*pid = [0-9]+/{print $3;exit}')
+            if [ -n "$PID" ] && grep '^OBSERVER_READY ' "$TARGET/observer.stdout.log" | grep -F "\"pid\": $PID," | grep -F '"port": 9566' | tail -1; then READY=1; break; fi
+            sleep 1
+          done
+          test "$READY" = 1
+          export TARGET
+          "$PY" -u - <<'PYCODE'
+          import os,runpy
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          root=Path(os.environ["TARGET"])
+          markers=[root/"data/observer-access-stop",root/"data/worker-v3-stop.json",Path.home()/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"]
+          if any(x.exists() for x in markers):raise SystemExit("STOP_PRESENT")
+          route=runpy.run_path(str(root/"pcmap-routes.py"))["direct_url"]("마곡","음식점")
+          assert urlsplit(route).hostname=="pcmap.place.naver.com"
+          with sync_playwright() as p:
+              browser=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=10000)
+              pages=[pg for c in browser.contexts for pg in c.pages if urlsplit(pg.url).hostname=="pcmap.place.naver.com"]
+              if len(pages)!=1:raise SystemExit("EXPECTED_ONE_PCMap_TAB")
+              page=pages[0]
+              if any(x.exists() for x in markers):raise SystemExit("STOP_PRESENT")
+              print("NAVIGATION_START",route,flush=True)
+              response=page.goto(route,wait_until="domcontentloaded",timeout=25000)
+              print("NAVIGATION_RESULT",response.status if response else None,page.url,flush=True)
+              if not response or response.status!=200 or urlsplit(page.url).hostname!="pcmap.place.naver.com":raise SystemExit("NAVIGATION_NOT_CONFIRMED")
+              for i in range(10):
+                  if any(x.exists() for x in markers):raise SystemExit("STOP_PRESENT_AFTER_NAVIGATION")
+                  page.wait_for_timeout(500)
+          PYCODE
+          tail -n 20 "$TARGET/observer.stdout.log"
+          "$PY" -u "$TARGET/collector-mac.py" status
