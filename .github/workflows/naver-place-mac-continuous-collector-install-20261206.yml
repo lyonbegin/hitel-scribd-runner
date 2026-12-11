@@ -1,6 +1,3 @@
-# pagination container inspection 20261206M
-# pagination group navigation and category response metadata 20261206M
-# verified Mac collector install 20261206H empty-page-and-detail-id
 name: HITEL Place continuous local list collector and watchdog install
 on:
   push:
@@ -212,14 +209,8 @@ jobs:
                       for i,e in enumerate(raw if isinstance(raw,list) else [raw]):
                           if not isinstance(e,dict):continue
                           op=obj(ops[i]) if i<len(ops) else {}
-                          variables=obj(op.get("variables"))
-                          inp=obj(variables.get("input")) or variables
-                          meta={}
-                          for field,aliases in (("query",("query","keyword","searchQuery","q","text")),("start",("start","offset","pageOffset")),("display",("display","count","size"))):
-                              for alias in aliases:
-                                  value=inp.get(alias)
-                                  if type(value) in (str,int):
-                                      meta[field]=value;break
+                          inp=obj(obj(op.get("variables")).get("input"))
+                          meta={k:inp[k] for k in ("query","start","display") if type(inp.get(k)) in (str,int)}
                           for k,v in obj(e.get("data")).items():
                               # Store only narrow business-level fields, no reviewer/user/account payload.
                               if self.phase=="detail" and k in w.ROOTS:
@@ -301,81 +292,46 @@ jobs:
                   if len(pages)!=1:
                       emit("COLLECTOR_WAITING_MAP_TAB",count=len(pages));return False
               return True
-          def wait_for_list_event(g,query,offset,start_index,timeout=20,allow_missing_meta=False):
+          def wait_for_list_event(g,query,offset,start_index,timeout=20):
               deadline=time.monotonic()+timeout
               roots=("placeList","restaurants","openingRestaurants")
               while time.monotonic()<deadline:
                   g.check()
-                  matches=[]
-                  for e in g.events[start_index:]:
-                      if e["phase"]!="search" or e["root"] not in roots:continue
-                      meta=e["meta"]
-                      if meta.get("query") not in (query,None):continue
-                      if meta.get("start")!=offset and not (allow_missing_meta and meta.get("start") is None):continue
-                      if not isinstance(obj(obj(e["value"]).get("businesses")).get("items"),list):continue
-                      matches.append(e)
+                  matches=[e for e in g.events[start_index:] if e["phase"]=="search" and e["root"] in roots and e["meta"].get("query")==query and e["meta"].get("start")==offset and arr(obj(obj(e["value"]).get("businesses")).get("items"))]
                   if matches:return matches
                   g.page.wait_for_timeout(250)
               return []
           def click_page_control(frame,page_no):
-              def state_of(loc):
-                  state=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {tag:el.tagName,text:(el.innerText||'').trim(),ariaLabel:el.getAttribute('aria-label'),title:el.getAttribute('title'),className:String(el.className||''),href:el.getAttribute('href'),rect:{x:r.x,y:r.y,width:r.width,height:r.height},display:s.display,visibility:s.visibility,opacity:s.opacity,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled,html:(el.innerHTML||'').slice(0,180)}}""")
-                  state["visible"]=loc.is_visible();state["enabled"]=loc.is_enabled()
-                  return state
-              def clickable(state):
-                  return state["visible"] and state["enabled"] and state["rect"]["width"]>0 and state["rect"]["height"]>0 and state["display"]!="none" and state["visibility"]!="hidden" and state["ariaDisabled"]!="true" and not state["disabled"]
-              def click_checked(loc,state,kind):
-                  try:loc.click(timeout=10000)
-                  except Exception as click_error:
-                      current=state_of(loc)
-                      if not clickable(current):
-                          raise RuntimeError("PAGE_CONTROL_CLICK_FAILED:"+type(click_error).__name__+":"+json.dumps({"page":page_no,"kind":kind,"state":current},ensure_ascii=False))
-                      loc.evaluate("(el)=>el.click()")
-                      kind="native_dom_click_after_visibility_check"
-                  emit("V10_PAGE_CONTROL_CLICK",page=page_no,method=kind,state=state)
-              diagnostics=[]
-              for hop in range(8):
-                  matches=frame.get_by_role("button",name=str(page_no),exact=True).all()
-                  eligible=[]
-                  for loc in matches:
-                      try:
-                          try:loc.scroll_into_view_if_needed(timeout=2500)
-                          except Exception:pass
-                          state=state_of(loc);diagnostics.append(state)
-                          if clickable(state):eligible.append((loc,state))
-                      except Exception as e:diagnostics.append({"error":type(e).__name__,"detail":str(e)[:250]})
-                  if eligible:
-                      eligible.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
-                      loc,state=eligible[0]
-                      click_checked(loc,state,"playwright")
-                      return
-                  controls=frame.locator("a.mBN2s,button,a[aria-label],button[aria-label]").all()
-                  next_controls=[]
-                  for loc in controls:
-                      try:
-                          state=state_of(loc)
-                          label=" ".join(str(state.get(k) or "") for k in ("text","ariaLabel","title","className","html")).lower()
-                          if clickable(state) and re.search(r"next|다음|이후|pagination-next|page-next|chevron-right|arrow-right|›|»",label) and not re.search(r"prev|이전|chevron-left|arrow-left",label):
-                              next_controls.append((loc,state))
-                      except Exception as e:diagnostics.append({"next_error":type(e).__name__,"detail":str(e)[:200]})
-                  if not next_controls:
-                      html=[]
-                      try:
-                          for loc in frame.locator("a.mBN2s,button").all()[:20]:
-                              z=state_of(loc)
-                              html.append({k:z.get(k) for k in ("text","ariaLabel","title","className","visible","enabled","rect","html")})
+              matches=frame.get_by_role("button",name=str(page_no),exact=True).all()
+              eligible=[];diagnostics=[]
+              for loc in matches:
+                  try:
+                      try:loc.scroll_into_view_if_needed(timeout=4000)
                       except Exception:pass
-                      pagination_html=""
-                      try:
-                          first=frame.locator("a.mBN2s").first
-                          pagination_html=first.evaluate("""el=>{let p=el;for(let i=0;i<5&&p.parentElement;i++)p=p.parentElement;return p.outerHTML.slice(0,12000)}""")
-                      except Exception as e:pagination_html="HTML_DIAGNOSTIC:"+type(e).__name__
-                      raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"+json.dumps({"page":page_no,"matches":len(matches),"hop":hop,"diagnostics":diagnostics[-20:],"pagination_controls":html,"pagination_html":pagination_html},ensure_ascii=False))
-                  next_controls.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
-                  loc,state=next_controls[0]
-                  click_checked(loc,state,"next_page_group")
-                  frame.page.wait_for_timeout(500)
-              raise RuntimeError("PAGE_CONTROL_GROUP_LIMIT:"+json.dumps({"page":page_no,"diagnostics":diagnostics[-20:]},ensure_ascii=False))
+                      state=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {tag:el.tagName,text:(el.innerText||'').trim(),className:String(el.className||''),href:el.getAttribute('href'),rect:{x:r.x,y:r.y,width:r.width,height:r.height},display:s.display,visibility:s.visibility,opacity:s.opacity,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
+                      state["visible"]=loc.is_visible();state["enabled"]=loc.is_enabled()
+                      diagnostics.append(state)
+                      if state["visible"] and state["enabled"] and state["rect"]["width"]>0 and state["rect"]["height"]>0 and state["display"]!="none" and state["visibility"]!="hidden" and state["ariaDisabled"]!="true" and not state["disabled"]:
+                          eligible.append((loc,state))
+                  except Exception as e:
+                      diagnostics.append({"error":type(e).__name__,"detail":str(e)[:250]})
+              if not eligible:
+                  raise RuntimeError("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"+json.dumps({"page":page_no,"matches":len(matches),"eligible":0,"diagnostics":diagnostics},ensure_ascii=False))
+              # Naver can render both top and bottom pagination bars. Both are valid;
+              # choose the uppermost visible enabled control rather than requiring one DOM match.
+              eligible.sort(key=lambda item:(item[1]["rect"]["y"],item[1]["rect"]["x"]))
+              loc,state=eligible[0];method="playwright"
+              try:
+                  loc.click(timeout=10000)
+              except Exception as click_error:
+                  # A visible, enabled pagination anchor can remain in CSS transition.
+                  # Use its native click only after rechecking that it is still on-screen and enabled.
+                  current=loc.evaluate("""el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return {width:r.width,height:r.height,display:s.display,visibility:s.visibility,ariaDisabled:el.getAttribute('aria-disabled'),disabled:!!el.disabled}}""")
+                  if not (loc.is_visible() and loc.is_enabled() and current["width"]>0 and current["height"]>0 and current["display"]!="none" and current["visibility"]!="hidden" and current["ariaDisabled"]!="true" and not current["disabled"]):
+                      raise RuntimeError("PAGE_CONTROL_CLICK_FAILED:"+type(click_error).__name__+":"+json.dumps({"page":page_no,"state":current},ensure_ascii=False))
+                  loc.evaluate("(el)=>el.click()")
+                  method="native_dom_click_after_visibility_check"
+              emit("V10_PAGE_CONTROL_CLICK",page=page_no,method=method,state=state)
           def click_detail_result(loc):
               try:loc.scroll_into_view_if_needed(timeout=4000)
               except Exception:pass
@@ -440,22 +396,20 @@ jobs:
                       f=None
                       for _ in range(14):
                           g.wait(.5);frame=page.frame(name="searchIframe")
-                          if frame and urlsplit(frame.url).hostname=="pcmap.place.naver.com":f=frame;break
+                          if frame and urlsplit(frame.url).hostname=="pcmap.place.naver.com" and frame.locator(selector).count():f=frame;break
                       if not f:raise RuntimeError("LIST_FRAME_NOT_FOUND")
                       if OFFSET>1:
                           page_no=((OFFSET-1)//70)+1
                           click_start=len(g.events)
                           click_page_control(f,page_no)
-                          active_page=f.locator("a.mBN2s.qxokY").first.inner_text(timeout=2500).strip()
-                          if active_page!=str(page_no):raise RuntimeError("PAGE_ACTIVE_NUMBER_NOT_CONFIRMED:"+json.dumps({"expected":page_no,"active":active_page}))
-                          candidate_events=wait_for_list_event(g,query,OFFSET,click_start,allow_missing_meta=True)
+                          candidate_events=wait_for_list_event(g,query,OFFSET,click_start)
                           if not candidate_events:
                               emit("LIST_PAGE_RESPONSE_TIMEOUT",task=key,expected_offset=OFFSET,observed=[{"operation":e["operation"],"root":e["root"],"query":e["meta"].get("query"),"start":e["meta"].get("start")} for e in g.events[click_start:] if e["phase"]=="search"])
                               raise RuntimeError("LIST_JSON_NOT_CONFIRMED")
                       else:
                           # Prefer the page-1 response already captured on initial load.
                           # Only use a 2 -> 1 roundtrip when the initial document emitted no matching list JSON.
-                          candidate_events=wait_for_list_event(g,query,OFFSET,0,timeout=3,allow_missing_meta=True)
+                          candidate_events=wait_for_list_event(g,query,OFFSET,0,timeout=3)
                           if candidate_events:
                               emit("V10_PAGE1_INITIAL_CAPTURE",task=key,responses=len(candidate_events))
                           else:
@@ -483,79 +437,76 @@ jobs:
                       assert list_saved
                       with c:c.execute("UPDATE collection_attempt SET result='COMPLETED',response_id=?,finished_at=? WHERE attempt_id=?",(rid,utc(),aid))
                       emit("V10_LIST_COMMITTED",task=key,response_id=rid)
-                      # Empty result arrays are valid category evidence; they are not a failed page.
+                      # A detail check is separate from the already committed list task.
+                      links=[x for x in f.locator(selector).all()[:12] if x.is_visible()]
+                      if not links:raise RuntimeError("NO_VISIBLE_TITLE")
+                      link=links[0]
+                      title=(link.locator(child).first.inner_text(timeout=1500) if child and link.locator(child).count() else link.inner_text(timeout=1500)).splitlines()[0].strip()
+                      # Resolve duplicate display names from the actual detail frame URL.
+                      # The list response is the allowlist: never accept an ID absent from it.
+                      href=link.get_attribute("href") or ""
                       response_items=arr(obj(obj(evs[0]["value"]).get("businesses")).get("items"))
-                      if not response_items:
-                          emit("V10_EMPTY_LIST_CONFIRMED",task=key,category=CAT,offset=OFFSET,response_id=rid)
+                      response_matches=[x for x in response_items if str(x.get("name") or "").strip()==title and w.pid(x.get("id") or x.get("placeId"))]
+                      candidate_ids=list(dict.fromkeys(w.pid(x.get("id") or x.get("placeId")) for x in response_matches))
+                      if not candidate_ids:
+                          emit("DETAIL_ID_NOT_IN_LIST_RESPONSE",title=title,href=href[:300],response_item_count=len(response_items))
+                          raise RuntimeError("DETAIL_ID_NOT_IN_LIST_RESPONSE")
+                      expected=candidate_ids[0] if len(candidate_ids)==1 else None
+                      if expected:
+                          saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
+                          identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
+                          if saved_ids!={expected} or not identity:
+                              emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
+                              raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
+                      emit("DETAIL_ID_CANDIDATES_FROM_LIST",candidate_ids=candidate_ids,response_id=rid,title=title,href=href[:300])
+                      prior=c.execute("SELECT access_state FROM v7_detail_access WHERE place_id=?",(expected,)).fetchone() if expected else None
+                      if prior and prior[0]=="VERIFIED":
+                          emit("V10_DETAIL_SKIPPED_VERIFIED",place_id=expected)
                       else:
-                          links=[x for x in f.locator(selector).all()[:12] if x.is_visible()]
-                          if not links:raise RuntimeError("NO_VISIBLE_TITLE")
-                          link=links[0]
-                          title=(link.locator(child).first.inner_text(timeout=1500) if child and link.locator(child).count() else link.inner_text(timeout=1500)).splitlines()[0].strip()
-                          # Resolve duplicate display names from the actual detail frame URL.
-                          # The list response is the allowlist: never accept an ID absent from it.
-                          href=link.get_attribute("href") or ""
-                          response_matches=[x for x in response_items if str(x.get("name") or "").strip()==title and w.pid(x.get("id") or x.get("placeId"))]
-                          candidate_ids=list(dict.fromkeys(w.pid(x.get("id") or x.get("placeId")) for x in response_matches))
-                          if not candidate_ids:
-                              emit("DETAIL_ID_NOT_IN_LIST_RESPONSE",title=title,href=href[:300],response_item_count=len(response_items))
-                              raise RuntimeError("DETAIL_ID_NOT_IN_LIST_RESPONSE")
-                          expected=candidate_ids[0] if len(candidate_ids)==1 else None
-                          if expected:
-                              saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
-                              identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
-                              if saved_ids!={expected} or not identity:
-                                  emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
-                                  raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
-                          emit("DETAIL_ID_CANDIDATES_FROM_LIST",candidate_ids=candidate_ids,response_id=rid,title=title,href=href[:300])
-                          prior=c.execute("SELECT access_state FROM v7_detail_access WHERE place_id=?",(expected,)).fetchone() if expected else None
-                          if prior and prior[0]=="VERIFIED":
-                              emit("V10_DETAIL_SKIPPED_VERIFIED",place_id=expected)
-                          else:
-                              g.phase="detail";g.events.clear();g.shapes.clear();g.documents.clear()
-                              click_detail_result(link)
-                              entry=None
-                              for _ in range(20):
-                                  g.wait(.5);e=page.frame(name="entryIframe")
-                                  if e and path_id(urlsplit(e.url).path):
-                                      entry=e
-                                      if any(set(x["roots"]) & {"placeDetail","visitorReviewStats","bizItems","bookingItems","menu","restaurantSchedules"} for x in g.shapes):break
-                              if not entry:raise RuntimeError("DETAIL_NOT_OPENED")
-                              g.wait(2);actual=path_id(urlsplit(entry.url).path)
-                              if actual not in candidate_ids:
-                                  emit("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE",actual=actual,candidate_ids=candidate_ids,response_id=rid,title=title,frame_url=entry.url[:500])
-                                  raise RuntimeError("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE")
-                              if expected and actual!=expected:
-                                  emit("DETAIL_CLICK_ID_MISMATCH",expected=expected,actual=actual,candidate_ids=candidate_ids)
-                                  raise RuntimeError("DETAIL_CLICK_ID_MISMATCH")
-                              expected=actual
-                              saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
-                              identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
-                              if saved_ids!={expected} or not identity:
-                                  emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
-                                  raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
-                              emit("DETAIL_ID_FROM_CLICKED_FRAME",place_id=expected,response_id=rid,title=title,matching_names=len(candidate_ids),frame_url=entry.url[:500])
-                              visible=title in entry.locator("body").inner_text(timeout=2000)
-                              http=next((r["status"] for r in reversed(g.documents) if r["id"]==actual and r["path"].endswith("/home")),None)
-                              detail_result=v7.classify(expected,actual,visible,http,g.shapes)
-                              if detail_result["access"]!="VERIFIED":raise RuntimeError(detail_result["access"])
-                              detail_saved=[]
-                              for ev in g.events:
-                                  if ev["phase"]!="detail" or ev["frame"]!="entryIframe" or ev["frame_id"]!=expected:continue
-                                  if ev["root"]=="placeDetail":
-                                      json_id=w.pid(obj(ev["value"]).get("id") or obj(ev["value"]).get("placeId"))
-                                      if json_id!=expected:
-                                          emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=json_id,root=ev["root"])
-                                          continue
-                                  if ev["root"]=="visitorReviewStats" and w.pid(obj(ev["value"]).get("id"))!=expected:
-                                      emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=w.pid(obj(ev["value"]).get("id")),root=ev["root"])
+                          g.phase="detail";g.events.clear();g.shapes.clear();g.documents.clear()
+                          click_detail_result(link)
+                          entry=None
+                          for _ in range(20):
+                              g.wait(.5);e=page.frame(name="entryIframe")
+                              if e and path_id(urlsplit(e.url).path):
+                                  entry=e
+                                  if any(set(x["roots"]) & {"placeDetail","visitorReviewStats","bizItems","bookingItems","menu","restaurantSchedules"} for x in g.shapes):break
+                          if not entry:raise RuntimeError("DETAIL_NOT_OPENED")
+                          g.wait(2);actual=path_id(urlsplit(entry.url).path)
+                          if actual not in candidate_ids:
+                              emit("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE",actual=actual,candidate_ids=candidate_ids,response_id=rid,title=title,frame_url=entry.url[:500])
+                              raise RuntimeError("DETAIL_ACTUAL_ID_NOT_IN_LIST_RESPONSE")
+                          if expected and actual!=expected:
+                              emit("DETAIL_CLICK_ID_MISMATCH",expected=expected,actual=actual,candidate_ids=candidate_ids)
+                              raise RuntimeError("DETAIL_CLICK_ID_MISMATCH")
+                          expected=actual
+                          saved_ids={r[0] for r in c.execute("SELECT DISTINCT place_id FROM place_observation WHERE response_id=? AND kind='list' AND place_id=?",(rid,expected))}
+                          identity=c.execute("SELECT 1 FROM place_identity WHERE place_id=?",(expected,)).fetchone()
+                          if saved_ids!={expected} or not identity:
+                              emit("DETAIL_ID_NOT_IN_SAVED_LIST",expected=expected,saved_ids=sorted(saved_ids),identity_exists=bool(identity),response_id=rid)
+                              raise RuntimeError("DETAIL_ID_NOT_IN_SAVED_LIST")
+                          emit("DETAIL_ID_FROM_CLICKED_FRAME",place_id=expected,response_id=rid,title=title,matching_names=len(candidate_ids),frame_url=entry.url[:500])
+                          visible=title in entry.locator("body").inner_text(timeout=2000)
+                          http=next((r["status"] for r in reversed(g.documents) if r["id"]==actual and r["path"].endswith("/home")),None)
+                          detail_result=v7.classify(expected,actual,visible,http,g.shapes)
+                          if detail_result["access"]!="VERIFIED":raise RuntimeError(detail_result["access"])
+                          detail_saved=[]
+                          for ev in g.events:
+                              if ev["phase"]!="detail" or ev["frame"]!="entryIframe" or ev["frame_id"]!=expected:continue
+                              if ev["root"]=="placeDetail":
+                                  json_id=w.pid(obj(ev["value"]).get("id") or obj(ev["value"]).get("placeId"))
+                                  if json_id!=expected:
+                                      emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=json_id,root=ev["root"])
                                       continue
-                                  seq+=1
-                                  saved=commit(c,sid,ev,seq,expected)
-                                  if saved:detail_saved.append(ev["root"])
-                              v7.apply(c,expected,visible,http,detail_result)
-                              emit("V10_DETAIL_ROOTS_SAVED",place_id=expected,roots=sorted(set(detail_saved)))
-                              emit("V10_DETAIL_CLASSIFIED",place_id=expected,result=detail_result)
+                              if ev["root"]=="visitorReviewStats" and w.pid(obj(ev["value"]).get("id"))!=expected:
+                                  emit("DETAIL_JSON_ID_MISMATCH",expected=expected,actual=w.pid(obj(ev["value"]).get("id")),root=ev["root"])
+                                  continue
+                              seq+=1
+                              saved=commit(c,sid,ev,seq,expected)
+                              if saved:detail_saved.append(ev["root"])
+                          v7.apply(c,expected,visible,http,detail_result)
+                          emit("V10_DETAIL_ROOTS_SAVED",place_id=expected,roots=sorted(set(detail_saved)))
+                          emit("V10_DETAIL_CLASSIFIED",place_id=expected,result=detail_result)
                   except AccessStop as e:
                       failure=str(e)
                       if not list_saved:

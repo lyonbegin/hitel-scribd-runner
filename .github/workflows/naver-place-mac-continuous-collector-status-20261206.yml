@@ -1,9 +1,4 @@
 name: HITEL Place continuous collector live status
-# 2026-12-10 post-patch verification poll
-# 2026-12-10 handoff: read-only poll after recovery of three interrupted first pages
-# read-only post-detail result poll 20261206T0244Z
-# read-only detail click fallback verification 20261206T0242Z
-# live read-only poll after detail-click fallback 20261206T0240Z
 # read-only status after duplicate-detail cleanup 20261206T0235Z
 # read-only refresh after visible-href identity fix 20261206T0227Z
 # Read-only live-state refresh 20261206T1042KST
@@ -31,7 +26,7 @@ jobs:
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
-          echo "STATUS_REVISION_20261210_POST_BOOT_QUEUE_AUDIT"
+          echo "STATUS_REVISION_20261206H_VERIFY_PAGINATION_PATCH"
           echo "LOCK_OWNER_DIAGNOSTIC"
           /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
           echo "OPS_LOCK_OWNER_DIAGNOSTIC"
@@ -44,15 +39,10 @@ jobs:
           launchctl print "$DOMAIN/com.hitel.naverplace.local-operations" 2>&1 | head -n 35 || true
           echo "WATCHDOG_PROCESSES"
           pgrep -fl "[p]rogress_watchdog.py" || true
-          echo "PLACE_DB_LOCK_PROCESSES"
-          LOCK_PIDS="$(/usr/sbin/lsof -t "$DIR/place-db-writer.lock" 2>/dev/null | sort -u || true)"
-          if [ -n "$LOCK_PIDS" ]; then
-            while IFS= read -r LOCK_PID; do
-              [ -n "$LOCK_PID" ] || continue
-              ps -p "$LOCK_PID" -o pid=,ppid=,stat=,lstart=,command= || true
-              PARENT="$(ps -p "$LOCK_PID" -o ppid= | tr -d ' ' || true)"
-              [ -n "$PARENT" ] && ps -p "$PARENT" -o pid=,ppid=,stat=,lstart=,command= || true
-            done <<< "$LOCK_PIDS"
+          LOCK_PID="$(/usr/sbin/lsof -t "$DIR/place-db-writer.lock" 2>/dev/null | head -n 1 || true)"
+          if [ -n "$LOCK_PID" ]; then
+            echo "PLACE_DB_LOCK_PROCESS"
+            ps -p "$LOCK_PID" -o pid=,ppid=,stat=,lstart=,command= || true
           fi
           echo "LAUNCHD_COLLECTOR_DETAIL"
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" 2>&1 | head -n 45 || true
@@ -80,41 +70,14 @@ jobs:
               integrity=db.execute("PRAGMA quick_check").fetchone()[0]
               fk=len(db.execute("PRAGMA foreign_key_check").fetchall())
               nextrows=[dict(r) for r in db.execute("SELECT task_id,state,attempt_count,scope_json FROM collection_task WHERE kind='category_list_page_v6' AND state IN ('PENDING','PARTIAL','RUNNING') ORDER BY CASE state WHEN 'RUNNING' THEN 0 WHEN 'PENDING' THEN 1 ELSE 2 END,task_id LIMIT 5")]
-              category_queue=[dict(r) for r in db.execute("""SELECT json_extract(scope_json,'$.category') category,state,count(*) n FROM collection_task WHERE kind='category_list_page_v6' GROUP BY category,state ORDER BY category,state""")]
-              failed_list=[dict(r) for r in db.execute("""SELECT task_id,state,attempt_count,last_error,scope_json FROM collection_task WHERE kind='category_list_page_v6' AND state='FAILED' ORDER BY task_id LIMIT 30""")]
-              category_pages=[dict(r) for r in db.execute("""SELECT query_text,count(*) pages,sum(actual_rows) rows,min(start_offset) min_offset,max(start_offset) max_offset FROM search_page GROUP BY query_text ORDER BY query_text""")]
-              missing_category_pages=[r[0] for r in db.execute("""SELECT keyword FROM category_route r WHERE NOT EXISTS(SELECT 1 FROM search_page p WHERE p.query_text=?||' '||r.keyword) ORDER BY keyword""",("서울 강서구 등촌동",))]
-              detail_components=[dict(r) for r in db.execute("""SELECT root,state,count(*) n FROM v7_detail_component_state GROUP BY root,state ORDER BY root,state""")]
-              detail_access=[dict(r) for r in db.execute("""SELECT access_state,count(*) n FROM v7_detail_access GROUP BY access_state ORDER BY access_state""")]
-              detail_errors=[dict(r) for r in db.execute("""SELECT last_error,count(*) n FROM place_detail_task GROUP BY last_error ORDER BY n DESC LIMIT 15""")]
-              category_audit=[dict(r) for r in db.execute("""SELECT category,count(*) audits FROM category_detail_audit GROUP BY category ORDER BY category""")]
-              category_contract_count=db.execute("SELECT count(*) FROM category_root_contract").fetchone()[0] if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='category_root_contract'").fetchone() else 0
-              category_contract_rows=[dict(r) for r in db.execute("SELECT category,list_path,entry_path,sample_place_id,audit_status,roots_json FROM category_root_contract ORDER BY category")] if category_contract_count else []
-              page_offsets=[dict(r) for r in db.execute("""SELECT json_extract(t.scope_json,'$.category') category,json_extract(t.scope_json,'$.start_offset') offset,t.state,t.attempt_count,t.last_error FROM collection_task t WHERE t.kind='category_list_page_v6' AND json_extract(t.scope_json,'$.start_offset')>=281 ORDER BY category,offset""")]
-              category_audit_schema=[dict(r) for r in db.execute("PRAGMA table_info(category_detail_audit)")]
-              category_audit_rows=[dict(r) for r in db.execute("SELECT * FROM category_detail_audit ORDER BY category LIMIT 20")]
-              root_inventory=[dict(r) for r in db.execute("""SELECT cr.root,count(DISTINCT fi.json_path) paths,count(DISTINCT fi.response_id) responses FROM field_inventory fi JOIN capture_response cr ON cr.response_id=fi.response_id GROUP BY cr.root ORDER BY cr.root""")]
           def age(k):
               try:return round((datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(c[k])).total_seconds(),2)
               except Exception:return None
-          print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"category_queue":category_queue,"failed_list":failed_list,"category_pages":category_pages,"missing_category_pages":missing_category_pages,"detail_components":detail_components,"detail_access":detail_access,"detail_errors":detail_errors,"category_audit":category_audit,"category_contract_count":category_contract_count,"category_contract_rows":category_contract_rows,"page_offsets":page_offsets,"category_audit_schema":category_audit_schema,"category_audit_rows":category_audit_rows,"root_inventory":root_inventory,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
+          print("COLLECTOR_STATUS "+json.dumps({"heartbeat":c,"heartbeat_age":age("time"),"progress":w,"ops":o,"norder_pages":pages,"list_queue":listq,"detail_queue":detailq,"next_tasks":nextrows,"counts":counts,"integrity":integrity,"foreign_key_errors":fk},ensure_ascii=False))
           STATUS
           echo "COLLECTOR_PROCESS"
           pgrep -fl '[c]ollector-v1.py --continuous' || true
           echo "COLLECTOR_STDOUT_TAIL"
           tail -n 30 "$DIR/collector.stdout.log" || true
-          echo "COLLECTOR_EVENTS_TAIL"
-          "$PY" - "$DIR" <<'EVENTS'
-          import json,sys
-          from pathlib import Path
-          p=Path(sys.argv[1])/"collector-events.jsonl"
-          if p.exists():
-              events=[]
-              for line in p.read_text(errors="replace").splitlines():
-                  try: e=json.loads(line)
-                  except Exception: continue
-                  if e.get("event") in ("V10_TASK_CLAIMED","V10_STAGE_END","V10_RESULT","COLLECTOR_RETRY","LIST_PAGE_RESPONSE_TIMEOUT"): events.append({k:e[k] for k in ("event","time","task","error","expected_offset","list_saved","response_errors","delta","stage_traceback") if k in e})
-              print("RECENT_TASK_EVENTS "+json.dumps(events[-40:],ensure_ascii=False))
-          EVENTS
           echo "COLLECTOR_STDERR_TAIL"
           tail -n 30 "$DIR/collector.stderr.log" || true

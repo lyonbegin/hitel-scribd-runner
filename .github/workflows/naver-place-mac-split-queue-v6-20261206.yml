@@ -39,18 +39,13 @@ jobs:
           def seed_page(c,cat,offset):
               c.execute("""INSERT OR IGNORE INTO collection_task(task_id,kind,scope_json,state,attempt_count,updated_at)
                   VALUES(?,?,?,'PENDING',0,?)""",(task_id(cat,offset),KIND,json.dumps({"query":SCOPE+" "+cat,"category":cat,"start_offset":offset,"scope":"observed page evidence"},ensure_ascii=False),utc()))
-          def next_page_offset(c,query,offset,actual,display,total):
+          def next_page_offset(offset,actual,display,total):
               if not isinstance(offset,int) or not isinstance(actual,int) or actual<=0:return None
-              # display_count is the number returned on this page, not the provider page stride.
-              # A short final page (e.g. 20 rows at offset 281) must advance by the prior full
-              # page size (70), producing offset 351 rather than the invalid offset 301.
-              prior=c.execute("SELECT MAX(actual_rows) FROM search_page WHERE query_text=? AND start_offset<? AND actual_rows>0",(query,offset)).fetchone()[0]
-              candidates=[x for x in (prior,display,actual,70) if isinstance(x,int) and x>0]
-              step=max(candidates)
+              step=display if isinstance(display,int) and display>0 else actual
               last=offset+actual-1
               if isinstance(total,int) and total>=0:
                   return offset+step if last<total and offset+step<=total else None
-              return offset+step if actual>=step else None
+              return offset+step if isinstance(display,int) and display>0 and actual>=display else None
           def verify(c):
               assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
               assert not c.execute("PRAGMA foreign_key_check").fetchall()
@@ -58,14 +53,6 @@ jobs:
               cats=[r[0] for r in c.execute("SELECT keyword FROM category_route ORDER BY keyword")]
               assert len(cats)==14
               with c:
-                  # Persist the audited per-industry route and detail-root contract in the DB.
-                  audits=c.execute("SELECT source_id,category,list_path,entry_path,place_id,visible_name_match,status,roots_json FROM category_detail_audit ORDER BY category,source_id").fetchall()
-                  for source_id,category,list_path,entry_path,place_id,visible,status,roots_raw in audits:
-                      if category not in cats or not list_path or not entry_path or not place_id or not roots_raw:continue
-                      roots=json.loads(roots_raw)
-                      if not isinstance(roots,list) or not all(isinstance(x,str) for x in roots):continue
-                      c.execute("""INSERT OR REPLACE INTO category_root_contract VALUES(?,?,?,?,?,?,?,?,?)""",
-                        (category,source_id,list_path,entry_path,str(place_id),int(bool(visible)),status,json.dumps(sorted(set(roots)),ensure_ascii=False),utc()))
                   for cat in cats:seed_page(c,cat,1)
                   # Only exact query+offset pages with complete provider-ID membership qualify.
                   # A verified page expands its own category queue using the observed total/display.
@@ -74,32 +61,15 @@ jobs:
                           p.display_count,p.reported_total
                           FROM search_page p LEFT JOIN search_page_member m ON m.page_id=p.page_id
                           WHERE p.query_text=? AND p.start_offset IS NOT NULL GROUP BY p.page_id
-                          HAVING p.actual_rows>=0 AND p.actual_rows=COUNT(m.row_no)""",(SCOPE+" "+cat,)).fetchall()
+                          HAVING p.actual_rows>0 AND p.actual_rows=COUNT(m.row_no)""",(SCOPE+" "+cat,)).fetchall()
                       for page_id,rid,offset,actual,n,display,total in pages:
                           seed_page(c,cat,offset)
                           c.execute("""INSERT OR IGNORE INTO v6_list_page_evidence VALUES(?,?,?,?,?,?,?)""",(task_id(cat,offset),rid,page_id,cat,offset,n,utc()))
                           c.execute("""UPDATE collection_task SET state='COMPLETED',last_success_offset=?,last_error=NULL,updated_at=? WHERE task_id=?""",(offset,utc(),task_id(cat,offset)))
-                          next_offset=next_page_offset(c,SCOPE+" "+cat,offset,actual,display,total)
+                          next_offset=next_page_offset(offset,actual,display,total)
                           state="more" if next_offset is not None else "terminal"
                           c.execute("UPDATE search_page SET termination_state=? WHERE page_id=?",(state,page_id))
                           if next_offset is not None:seed_page(c,cat,next_offset)
-                  # Retry first-page categories that previously failed only because no page-2
-                  # control existed. The collector now accepts an explicit empty list JSON response.
-                  for cat in cats:
-                      row=c.execute("SELECT state,last_error FROM collection_task WHERE task_id=?",(task_id(cat,1),)).fetchone()
-                      if row and row[0]=="FAILED" and str(row[1] or "").startswith("PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:"):
-                          c.execute("UPDATE collection_task SET state='PENDING',attempt_count=0,last_error='RETRY_AFTER_EMPTY_PAGE_RESPONSE_FIX',updated_at=? WHERE task_id=?",(utc(),task_id(cat,1)))
-                  # One diagnostic retry for page-group offsets after the visible 1-5 controls.
-                  # Preserve the failed attempt in v6_category_issue and never reset it repeatedly.
-                  retry_rows=c.execute("""SELECT task_id,json_extract(scope_json,'$.category') FROM collection_task
-                    WHERE kind=? AND json_extract(scope_json,'$.start_offset')>=351
-                    AND state IN ('FAILED','PARTIAL')
-                    AND (last_error LIKE 'PAGE_CONTROL_NOT_VISIBLE_OR_ENABLED:%' OR last_error='PROCESS_INTERRUPTED')""",(KIND,)).fetchall()
-                  for retry_task,retry_cat in retry_rows:
-                      seen=c.execute("SELECT 1 FROM v6_category_issue WHERE category=? AND code='PAGE6_DIAGNOSTIC_RETRY' AND old_task_id=?",(retry_cat,retry_task)).fetchone()
-                      if not seen:
-                          c.execute("INSERT INTO v6_category_issue VALUES(?,?,?,?)",(retry_cat,"PAGE6_DIAGNOSTIC_RETRY",retry_task,utc()))
-                          c.execute("UPDATE collection_task SET state='PENDING',attempt_count=0,last_error='RETRY_PAGE6_DIAGNOSTIC',updated_at=? WHERE task_id=?",(utc(),retry_task))
                   c.execute("INSERT OR IGNORE INTO place_detail_task(place_id,updated_at) SELECT place_id,? FROM place_identity",(utc(),))
                   c.execute("""UPDATE place_detail_task SET state='PARTIAL',last_error='DETAIL_COMPONENT_COVERAGE_NOT_CONFIRMED',updated_at=?
                       WHERE state='PENDING' AND place_id IN (SELECT place_id FROM v_place_detail_evidence WHERE verified_json_identity=1)""",(utc(),))
@@ -144,39 +114,15 @@ jobs:
               CREATE TABLE IF NOT EXISTS v6_category_issue(
                 category TEXT NOT NULL,code TEXT NOT NULL,old_task_id TEXT NOT NULL REFERENCES collection_task(task_id),
                 recorded_at TEXT NOT NULL,PRIMARY KEY(category,code,old_task_id));
-              CREATE TABLE IF NOT EXISTS category_root_contract(
-                category TEXT PRIMARY KEY REFERENCES category_route(keyword),
-                source_id INTEGER NOT NULL REFERENCES capture_source(source_id),
-                list_path TEXT NOT NULL,entry_path TEXT NOT NULL,
-                sample_place_id TEXT NOT NULL,
-                visible_name_match INTEGER NOT NULL CHECK(visible_name_match IN (0,1)),
-                audit_status TEXT NOT NULL,
-                roots_json TEXT NOT NULL CHECK(json_valid(roots_json)),
-                verified_at TEXT NOT NULL);
               CREATE VIEW IF NOT EXISTS v6_list_stage AS
                 SELECT t.task_id,json_extract(t.scope_json,'$.category') AS category,
                   json_extract(t.scope_json,'$.start_offset') AS start_offset,t.state,t.attempt_count,t.last_error,
                   (SELECT MAX(e.member_rows) FROM v6_list_page_evidence e WHERE e.task_id=t.task_id) AS stored_rows
                 FROM collection_task t WHERE t.kind='category_list_page_v6';
               """)
-              # Earlier diagnostic attempt added an unnecessary FK from audit sample IDs
-              # to place_identity. Some audited samples are not in the local list snapshot.
-              fk_cols={r[3] for r in c.execute("PRAGMA foreign_key_list(category_root_contract)")}
-              if "sample_place_id" in fk_cols:
-                  saved=c.execute("SELECT * FROM category_root_contract").fetchall()
-                  c.execute("DROP TABLE category_root_contract")
-                  c.execute("""CREATE TABLE category_root_contract(
-                    category TEXT PRIMARY KEY REFERENCES category_route(keyword),
-                    source_id INTEGER NOT NULL REFERENCES capture_source(source_id),
-                    list_path TEXT NOT NULL,entry_path TEXT NOT NULL,sample_place_id TEXT NOT NULL,
-                    visible_name_match INTEGER NOT NULL CHECK(visible_name_match IN (0,1)),
-                    audit_status TEXT NOT NULL,roots_json TEXT NOT NULL CHECK(json_valid(roots_json)),
-                    verified_at TEXT NOT NULL)""")
-                  c.executemany("INSERT OR REPLACE INTO category_root_contract VALUES(?,?,?,?,?,?,?,?,?)",saved)
           def metrics(c):
               return {"list_pages":dict(c.execute("SELECT state,count(*) FROM collection_task WHERE kind=? GROUP BY state",(KIND,))),
                 "detail_tasks":dict(c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state")),
-                "category_contracts":c.execute("SELECT count(*) FROM category_root_contract").fetchone()[0],
                 "places":c.execute("SELECT count(*) FROM place_identity").fetchone()[0],
                 "page_members":c.execute("SELECT count(*) FROM search_page_member").fetchone()[0],
                 "capture_responses":c.execute("SELECT count(*) FROM capture_response").fetchone()[0],
@@ -188,21 +134,16 @@ jobs:
               with q:
                   for key,state,attempts in [("!retry","PARTIAL",1),("!new","PENDING",0),("!failed","FAILED",2),("!done","COMPLETED",1)]:
                       q.execute("INSERT INTO collection_task(task_id,kind,scope_json,state,attempt_count,updated_at) VALUES(?,?,'{}',?,?,?)",(key,kind,state,attempts,utc()))
+              assert next_page_offset(1,70,70,443)==71
+              assert next_page_offset(351,70,70,443)==421
+              assert next_page_offset(421,23,70,443) is None
+              assert next_page_offset(1,70,70,None)==71
+              assert next_page_offset(1,69,70,None) is None
               q2=sqlite3.connect(":memory:")
-              q2.execute("CREATE TABLE search_page(query_text TEXT,start_offset INTEGER,actual_rows INTEGER)")
-              q2.executemany("INSERT INTO search_page VALUES('q',?,70)",[(1,),(71,),(141,),(211,)])
-              assert next_page_offset(q2,"q",1,70,70,443)==71
-              assert next_page_offset(q2,"q",281,20,20,443)==351
-              assert next_page_offset(q2,"q",351,70,70,443)==421
-              assert next_page_offset(q2,"q",421,23,23,443) is None
-              assert next_page_offset(q2,"new",1,70,70,None)==71
-              assert next_page_offset(q2,"new",1,69,69,None) is None
+              q2.execute("CREATE TABLE collection_task(task_id TEXT PRIMARY KEY,kind TEXT,scope_json TEXT,state TEXT,attempt_count INTEGER,updated_at TEXT)")
+              seed_page(q2,"N주문",next_page_offset(1,70,70,443))
+              assert q2.execute("SELECT task_id FROM collection_task").fetchone()[0]=="list-v6:N주문:71"
               q2.close()
-              q3=sqlite3.connect(":memory:")
-              q3.execute("CREATE TABLE collection_task(task_id TEXT PRIMARY KEY,kind TEXT,scope_json TEXT,state TEXT,attempt_count INTEGER,updated_at TEXT)")
-              seed_page(q3,"N주문",71)
-              assert q3.execute("SELECT task_id FROM collection_task").fetchone()[0]=="list-v6:N주문:71"
-              q3.close()
               j=claim(q,kind);assert j[0]=="!new"
               assert finish_failure(q,j,"TEST_TRANSIENT")=="PARTIAL"
               j=claim(q,kind);assert j[0]=="!new" and j[1]==2
@@ -215,19 +156,16 @@ jobs:
               verify(q);q.close()
               emit("V6_RETRY_REGRESSION",new_before_retry=True,interrupted_recovered=True,retry_limit=MAX_ATTEMPTS,failed_skipped=True,completed_skipped=True,fixture_only=True)
           def main():
-              lock=(ROOT/"place-db-writer.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX)
+              lock=(ROOT/"place-db-writer.lock").open("a");fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
               c=db(ROOT/"place-research-v1.sqlite3")
               backup=ROOT/"place-research-before-split-v6.sqlite3"
               if not backup.exists():
                   with sqlite3.connect(backup) as dest:c.backup(dest)
               source_before={t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in ("place_identity","capture_response","search_page_member","place_detail_section")}
               schema(c);recovered=recover(c);reconcile(c);m=metrics(c)
-              assert m["category_contracts"]==14,("CATEGORY_ROOT_CONTRACTS",m["category_contracts"])
               hospital=c.execute("SELECT start_offset,state,stored_rows FROM v6_list_stage WHERE category='병원' ORDER BY start_offset").fetchall()
               assert any(offset==71 and state=="COMPLETED" and rows==70 for offset,state,rows in hospital),hospital
-              assert any(offset==1 and state=="COMPLETED" and rows==70 for offset,state,rows in hospital),hospital
-              assert any(offset==351 and state in ("PENDING","PARTIAL") for offset,state,rows in hospital),hospital
-              assert any(offset==301 and state=="FAILED" for offset,state,rows in hospital),hospital
+              assert any(offset==1 and state=="PENDING" for offset,state,rows in hospital),hospital
               history=c.execute("SELECT state,attempt_count,last_error FROM collection_task WHERE task_id='category-ui-v5:병원'").fetchone()
               assert history and history[0]=="FAILED" and history[1]==2,history
               assert sum(m["detail_tasks"].values())==m["places"]
