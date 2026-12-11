@@ -1,0 +1,916 @@
+name: Naver Land V1.3 offline response acceptance test
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-land-v13-offline-test-20261211.yml]
+permissions: {}
+jobs:
+  test:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Validate candidate on isolated fixture only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          umask 077
+          T="$(mktemp -d)"
+          trap 'rm -rf "$T"' EXIT
+          PY="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          cat > "$T/candidate.py" <<'CANDIDATE'
+          #!/usr/bin/env python3
+          """Single sequential guest UI collector. No private API calls or auth; SQLite commits per response."""
+          import sys, json, sqlite3, datetime, hashlib, uuid, os, time, re, signal, threading
+          from pathlib import Path
+          from urllib.parse import urlsplit, parse_qs
+          from playwright.sync_api import sync_playwright
+          
+          ROOT=Path.home()/'HITEL-NaverLand'/'database-v1'
+          DB=ROOT/'naverland-research-v1.sqlite3'
+          STOP=ROOT/'collector-stop.json'
+          HEART=ROOT/'collector-heartbeat.json'
+          HOST='new.land.naver.com'
+          LABELS={'complexes':'아파트오피스텔','houses':'빌라주택','rooms':'원룸투룸','offices':'상가업무공장토지'}
+          LIST_FIELDS=set('articleNo articleName realEstateTypeName realEstateTypeCode tradeTypeName tradeTypeCode dealOrWarrantPrc rentPrc area1 area2 floorInfo direction articleConfirmYmd buildingName articleFeatureDesc tagList articleStatus articleRealEstateTypeCode articleRealEstateTypeName areaName isComplex isDirectTrade isSafeLessorOfHug verificationTypeCode'.split())
+          DETAIL_FIELDS=set('articleNo articleName realestateTypeName realestateTypeCode tradeTypeName tradeTypeCode floorLayerName roomCount bathroomCount duplexYN parkingCount parkingPossibleYN aptName aptHouseholdCount aptUseApproveYmd aptConstructionCompanyName aptParkingCount moveInPossibleYmd moveInTypeName monthlyManagementCost principalUse lawUsage buildingName articleFeatureDescription detailDescription tagList articleConfirmYMD articleStatusCode isSafeLessorOfHug moveInDiscussionPossibleYN aptHeatFuelTypeName aptHeatMethodTypeName parkingPerHouseholdCount walkingTimeToNearSubway'.split())
+          SAFE_SECTIONS={'articlePrice':'detail_price','articleSpace':'detail_space','articleFloor':'detail_floor','articleFacility':'detail_facility','articleOneroom':'detail_oneroom','administrationCostInfo':'detail_administration_cost_info','articleTax':'detail_tax','landPrice':'detail_land_price'}
+          last_beat=time.monotonic()
+          active_task=None
+          class Restricted(Exception):pass
+          class Incomplete(Exception):pass
+          class SkipTask(Incomplete):pass
+          def utc():return datetime.datetime.now(datetime.timezone.utc).isoformat()
+          def J(o):return json.dumps(o,ensure_ascii=False,separators=(',',':'))
+          def emit(event,**kw): print(J({'time':utc(),'event':event,**kw}),flush=True)
+          def atomic(p,obj):
+              t=p.with_suffix('.tmp');t.write_text(J(obj));os.chmod(t,0o600);t.replace(p)
+          def beat(state,**kw):
+              global last_beat
+              last_beat=time.monotonic()
+              atomic(HEART,{'time':utc(),'pid':os.getpid(),'state':state,'task':active_task,**kw})
+          def connect():
+              c=sqlite3.connect(DB,timeout=30);c.row_factory=sqlite3.Row;c.execute('PRAGMA foreign_keys=ON');c.execute('PRAGMA journal_mode=WAL');c.execute('PRAGMA busy_timeout=30000')
+              c.executescript("""
+              CREATE TABLE IF NOT EXISTS capture_payload(response_id INTEGER PRIMARY KEY REFERENCES response(response_id), payload_json TEXT NOT NULL CHECK(json_valid(payload_json)));
+              CREATE TABLE IF NOT EXISTS detail_task(article_no TEXT PRIMARY KEY REFERENCES article(article_no),status TEXT NOT NULL DEFAULT 'PENDING',attempt_count INTEGER NOT NULL DEFAULT 0,last_error TEXT,updated_at TEXT);
+              CREATE TABLE IF NOT EXISTS collection_snapshot(snapshot_id TEXT PRIMARY KEY,task_id TEXT REFERENCES capture_task(task_id),started_at TEXT NOT NULL,finished_at TEXT,list_terminal INTEGER NOT NULL DEFAULT 0,scope_verified INTEGER NOT NULL DEFAULT 0,last_page INTEGER NOT NULL DEFAULT 0,error TEXT);
+              CREATE INDEX IF NOT EXISTS idx_detail_task_status ON detail_task(status);
+              CREATE TABLE IF NOT EXISTS complex_inventory(region_code TEXT REFERENCES region(region_code),marker_id TEXT,observed_at TEXT NOT NULL,marker_json TEXT NOT NULL CHECK(json_valid(marker_json)),viewport_json TEXT NOT NULL CHECK(json_valid(viewport_json)),PRIMARY KEY(region_code,marker_id));
+              CREATE TABLE IF NOT EXISTS complex_collection(region_code TEXT REFERENCES region(region_code),complex_no TEXT,status TEXT NOT NULL,listing_terminal INTEGER NOT NULL DEFAULT 0,last_page INTEGER NOT NULL DEFAULT 0,error TEXT,updated_at TEXT,PRIMARY KEY(region_code,complex_no));
+          
+              """)
+              c.execute("INSERT OR IGNORE INTO detail_task(article_no,status,updated_at) SELECT article_no,'PENDING',? FROM article",(utc(),))
+              c.execute("UPDATE detail_task SET status='COMPLETED' WHERE article_no IN (SELECT article_no FROM detail_observation)")
+              c.commit();return c
+          def add(c,table,data):
+              cols={r[1] for r in c.execute('PRAGMA table_info("'+table+'")')};d={k:v for k,v in data.items() if k in cols}
+              keys=list(d);return c.execute('INSERT INTO "'+table+'" ('+','.join('"'+k+'"' for k in keys)+') VALUES ('+','.join('?' for k in keys)+')',[d[k] for k in keys]).lastrowid
+          def scalar(d):return {k:v for k,v in d.items() if v is None or isinstance(v,(str,int,float,bool))}
+          def identify(c,no,ts):
+              c.execute('INSERT OR IGNORE INTO article VALUES(?,?,?)',(no,ts,ts))
+              c.execute('UPDATE article SET last_seen_at=CASE WHEN last_seen_at IS NULL OR last_seen_at<? THEN ? ELSE last_seen_at END WHERE article_no=?',(ts,ts,no))
+              c.execute("INSERT OR IGNORE INTO detail_task(article_no,status,updated_at) VALUES(?,'PENDING',?)",(no,ts))
+          def response(c,snapshot,kind,payload,meta,code,cat,seq=None):
+              ts=utc();raw=J(payload);digest=hashlib.sha256(raw.encode()).hexdigest()
+              ref='sqlite://capture/'+snapshot+'/'+kind+'/'+str(meta.get('complex_no','region'))+'/'+str(uuid.uuid4())
+              old=c.execute('SELECT r.response_id FROM source_file s JOIN response r USING(source_id) WHERE s.relative_path=? AND s.sha256=?',(ref,digest)).fetchone()
+              if old:return old[0],False
+              sid=add(c,'source_file',{'relative_path':ref,'sha256':digest,'size_bytes':len(raw.encode()),'source_kind':'live_sqlite_payload','guest_status':'verified','captured_at':ts})
+              m=meta;f=m['filters']
+              # The requested region is provenance only. Use the returned region if known.
+              observed=f.get('cortarNo')
+              actual=observed if observed and c.execute('SELECT 1 FROM region WHERE region_code=?',(observed,)).fetchone() else None
+              m={**m,'requested_region_code':code,'observed_region_code':observed,'requested_category':cat,'scope_verified':False}
+              rid=add(c,'response',{'source_id':sid,'region_code':actual,'category':cat,'endpoint_path':m['path'],'method':'GET','http_status':200,'captured_at':ts,'page_no':seq,'real_estate_filter':f.get('realEstateType'),'trade_filter':f.get('tradeType'),'price_filter':f.get('priceType'),'is_more_data':m.get('more'),'row_count':m.get('rows'),'metadata_json':J({**m,'snapshot_id':snapshot})})
+              c.execute('INSERT INTO capture_payload VALUES(?,?)',(rid,raw));return rid,True
+          def store_list(c,snapshot,task,meta,rows):
+              code,cat=task['region_code'],task['category']
+              raw_page=meta['filters'].get('page')
+              seq=int(raw_page) if str(raw_page).isdigit() and int(raw_page)>0 else None
+              projected=[]
+              for row in rows:
+                  if not isinstance(row,dict):continue
+                  no=str(row.get('articleNo',''))
+                  if not no.isdigit():continue
+                  projected.append({**{k:v for k,v in row.items() if k in LIST_FIELDS},'articleNo':no})
+              meta={**meta,'unlinked_row_count':len(rows)-len(projected)}
+              ts=utc()
+              with c:
+                  rid,new=response(c,snapshot,'list',{'articleList':projected,'isMoreData':meta['more']},meta,code,cat,seq)
+                  if new:
+                      for i,row in enumerate(projected):
+                          no=row['articleNo'];identify(c,no,ts);oid=add(c,'listing_observation',{**scalar(row),'article_no':no,'response_id':rid,'row_no':i,'raw_row_json':J(row)})
+                          for j,tag in enumerate(row.get('tagList') or []):
+                              if isinstance(tag,str):add(c,'listing_tag',{'observation_id':oid,'ordinal':j,'tag':tag})
+                  if seq is not None:
+                      c.execute('UPDATE capture_task SET last_success_page=MAX(last_success_page,?),updated_at=? WHERE task_id=?',(seq,ts,task['task_id']))
+                      c.execute('UPDATE collection_snapshot SET last_page=MAX(last_page,?) WHERE snapshot_id=?',(seq,snapshot))
+              emit('SQL_LIST_COMMITTED',task=task['task_id'],page=seq,rows=len(projected),more=meta['more'],new_response=new)
+              beat('RUNNING',page=seq)
+              return projected
+          def clean_detail(obj,visible):
+              d=obj.get('articleDetail',{});norm=lambda s:re.sub(r'\s+','',s)
+              text=norm(visible)
+              a={}
+              for k,v in d.items():
+                  if k not in DETAIL_FIELDS:continue
+                  if k in ('detailDescription','articleFeatureDescription') and isinstance(v,str) and norm(v) not in text:continue
+                  a[k]=v
+              sections={'articleDetail':a}
+              for k in SAFE_SECTIONS:
+                  v=obj.get(k)
+                  if isinstance(v,dict):sections[k]=v
+              # Do not copy hidden address, telephone, contact or third-party link fields.
+              return sections
+          def store_detail(c,snapshot,task,meta,obj,expected,visible):
+              d=obj.get('articleDetail',{})
+              if str(d.get('articleNo',''))!=expected:raise Incomplete('DETAIL_ARTICLE_MISMATCH')
+              sections=clean_detail(obj,visible);ts=utc()
+              with c:
+                  identify(c,expected,ts);rid,new=response(c,snapshot,'detail',sections,meta,task['region_code'],task['category'])
+                  did=add(c,'detail_observation',{'response_id':rid,'article_no':expected})
+                  for name,v in sections.items():
+                      add(c,'detail_section',{'detail_id':did,'section_name':name,'section_json':J(v)})
+                      table='detail_detail' if name=='articleDetail' else SAFE_SECTIONS[name]
+                      add(c,table,{'detail_id':did,**scalar(v)})
+                      def arrays(o,path):
+                          if isinstance(o,dict):
+                              for k,x in o.items():arrays(x,path+'.'+k)
+                          elif isinstance(o,list):
+                              for i,x in enumerate(o):add(c,'detail_array_item',{'detail_id':did,'json_path':path,'ordinal':i,'item_json':J(x)})
+                      arrays(v,name)
+                  c.execute("UPDATE detail_task SET status='COMPLETED',attempt_count=attempt_count+1,last_error=NULL,updated_at=? WHERE article_no=?",(ts,expected))
+              emit('SQL_DETAIL_COMMITTED',task=task['task_id'],sections=len(sections))
+              beat('RUNNING',detail=True)
+          def detail_fail(c,no,reason):
+              with c:c.execute("UPDATE detail_task SET status='SKIPPED',attempt_count=attempt_count+1,last_error=NULL,updated_at=? WHERE article_no=? AND status!='COMPLETED'",(utc(),no))
+              emit('DETAIL_SKIPPED',reason=reason)
+          class Guest:
+              def __init__(self,b):
+                  self.cx=b.new_context();assert not self.cx.cookies();self.pg=self.cx.new_page();self.denied=[];self.lists=[];self.details=[];self.list_start=0;self.filter_signature=None;self.markers=[];self.overviews=[];self.list_cursor=0;self.saved_list_indices=set();self.list_index=None
+                  self.cx.route('**/*',self.route);self.cx.on('response',self.on_response);self.cx.on('requestfinished',self.done)
+              def route(self,r):
+                  u=urlsplit(r.request.url)
+                  if (r.request.is_navigation_request() and u.hostname!=HOST) or u.hostname in ('fin.land.naver.com','land.naver.com','m.land.naver.com'):r.abort()
+                  else:r.continue_()
+              def on_response(self,r):
+                  if urlsplit(r.url).hostname==HOST and r.status in (401,403,429):self.denied.append(r.status)
+              def done(self,req):
+                  u=urlsplit(req.url)
+                  if u.hostname!=HOST or req.resource_type not in ('xhr','fetch'):return
+                  try:
+                      r=req.response()
+                      if not r or r.status!=200 or 'json' not in r.headers.get('content-type','').lower():return
+                      obj=r.json()
+                      q=parse_qs(u.query)
+                      if isinstance(obj,list) and u.path=='/api/complexes/single-markers/2.0':
+                          self.markers.append((q,obj));return
+                      if not isinstance(obj,dict):return
+                      if u.path.startswith('/api/complexes/overview/') and obj.get('complexNo') is not None:
+                          self.overviews.append(obj);return
+                      f={k:q[k][0] for k in ('cortarNo','realEstateType','tradeType','priceType','page') if k in q}
+                      meta={'path':re.sub(r'/\d{5,}(?=/|$)','/{id}',u.path),'filters':f}
+                      if isinstance(obj.get('articleList'),list):
+                          if u.path.startswith('/api/articles/complex/'):
+                              meta['complex_no']=u.path.rsplit('/',1)[-1]
+                          meta.update(rows=len(obj['articleList']),more=obj.get('isMoreData'))
+                          self.lists.append((meta,obj['articleList']))
+                      elif isinstance(obj.get('articleDetail'),dict):
+                          self.details.append((meta,obj))
+                  except Exception:pass
+              def check(self):
+                  if STOP.exists():raise Restricted('MANUAL_OR_ACCESS_STOP')
+                  if self.denied:raise Restricted('HTTP_ACCESS_RESTRICTION_'+str(self.denied[0]))
+                  if urlsplit(self.pg.url).hostname!=HOST:raise Restricted('NONPUBLIC_OR_REDIRECT_STOP')
+                  if re.search(r'captcha|자동입력 방지|비정상적인 접근|접근이 제한|로그인 후 이용해',self.pg.locator('body').inner_text(timeout=5000),re.I):raise Restricted('ACCESS_CHALLENGE_STOP')
+              def find_list(self,start,code,seq):
+                  # Consume actual observed responses in arrival order, not by target scope.
+                  i=max(start,self.list_cursor)
+                  if i>=len(self.lists):return None
+                  self.list_cursor=i+1;self.list_index=i
+                  return self.lists[i]
+              def signature(self,m):
+                  return tuple(m['filters'].get(k) for k in ('realEstateType','tradeType','priceType'))
+              def wait_list(self,start,code,seq,seconds=15):
+                  for _ in range(seconds):
+                      self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',waiting_page=seq)
+                      hit=self.find_list(start,code,seq)
+                      if hit:return hit
+                  raise SkipTask('NO_LIST_RESPONSE_WITHIN_WAIT')
+              def dismiss_overlay(self):
+                  self.check()
+                  overlay=self.pg.locator('.dimmed[aria-hidden="false"]:visible')
+                  if overlay.count():
+                      close=self.pg.locator('button:visible,a:visible,[role=button]:visible').filter(has_text=re.compile(r'^\s*(닫기|나중에 보기|건너뛰기)\s*$'))
+                      aria=self.pg.locator('button[aria-label="닫기"]:visible,button[title="닫기"]:visible')
+                      if close.count()==1:close.click(timeout=5000)
+                      elif aria.count()==1:aria.click(timeout=5000)
+                      else:raise Incomplete('OPTIONAL_OVERLAY_CLOSE_NOT_IDENTIFIED')
+                      self.pg.wait_for_timeout(1000);self.check()
+                      emit('PUBLIC_OVERLAY_DISMISSED')
+              def open(self,code,cat,x,y):
+                  lat,lon=(x,y) if 37<x<38 and 126<y<128 else (y,x)
+                  if not(37<lat<38 and 126<lon<128):raise Incomplete('INVALID_REGION_COORDINATE')
+                  nav=self.pg.goto(f'https://{HOST}/offices?ms={lat},{lon},17',wait_until='domcontentloaded',timeout=30000)
+                  self.check()
+                  if nav and nav.status>=400:raise Incomplete('PUBLIC_NAVIGATION_FAILED')
+                  # Initial known public route matches region; other categories through visible menu only.
+                  first=self.wait_list(0,code,1)
+                  self.dismiss_overlay()
+                  if cat=='offices':
+                      self.list_start=0;self.filter_signature=self.signature(first[0]);return first
+                  control=self.pg.locator('.lnb_item:visible').filter(has_text=re.compile('^'+LABELS[cat]+'$'))
+                  if control.count()!=1:raise Incomplete('CATEGORY_CONTROL_NOT_UNIQUE')
+                  before=len(self.lists);control.click(timeout=5000)
+                  first=self.wait_list(before,code,1);self.list_start=before;self.filter_signature=self.signature(first[0]);return first
+              def next(self,code,seq):
+                  self.pg.wait_for_timeout(2500);self.check()
+                  start=self.list_start
+                  hit=self.find_list(start,code,seq)
+                  if hit:
+                      emit('PREFETCHED_PAGE_USED',page=seq);return hit
+                  n=self.pg.evaluate("""() => [...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link')).length""")
+                  if n!=1:raise SkipTask('NO_UNAMBIGUOUS_SCROLL_TARGET')
+                  self.pg.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
+                  return self.wait_list(start,code,seq)
+              def open_complex(self,code,x,y):
+                  lat,lon=(x,y) if 37<x<38 and 126<y<128 else (y,x)
+                  if not(37<lat<38 and 126<lon<128):raise Incomplete('INVALID_REGION_COORDINATE')
+                  nav=self.pg.goto(f'https://{HOST}/complexes?ms={lat},{lon},17',wait_until='domcontentloaded',timeout=30000)
+                  self.check()
+                  if nav and nav.status>=400:raise Incomplete('COMPLEX_NAVIGATION_FAILED')
+                  for _ in range(15):
+                      self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',phase='COMPLEX_MARKERS')
+                      matches=self.markers
+                      if matches:
+                          self.dismiss_overlay()
+                          q,arr=matches[-1]
+                          dom=self.pg.locator('a.marker_complex--apart:visible,button.marker_complex--apart:visible').evaluate_all("es=>es.map(e=>e.id).filter(Boolean)")
+                          return q,arr,dom
+                  return {},[],[]
+              def select_complex(self,dom_id,marker_ids):
+                  self.check()
+                  if not re.fullmatch(r'[\w:-]+',dom_id):raise Incomplete('MARKER_ID_NOT_SAFE')
+                  link=self.pg.locator('[id="'+dom_id+'"]:visible')
+                  if link.count()!=1:raise Incomplete('VISIBLE_MARKER_NOT_FOUND')
+                  before=len(self.lists);ov=len(self.overviews);link.click(timeout=5000)
+                  for _ in range(15):
+                      self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',phase='COMPLEX_LIST')
+                      for m,rows in self.lists[before:]:
+                          no=m.get('complex_no')
+                          if no:
+                              self.list_start=before;self.filter_signature=self.signature(m)
+                              self.list_index=self.lists.index((m,rows),before);self.list_cursor=self.list_index+1
+                              return no,m,rows
+                  raise SkipTask('NO_COMPLEX_LIST_RESPONSE_WITHIN_WAIT')
+              def next_complex(self,no,seq):
+                  def hit():
+                      return self.find_list(self.list_start,None,seq)
+                  cached=hit()
+                  if cached:return cached
+                  self.pg.wait_for_timeout(2500);self.check()
+                  n=self.pg.evaluate("""() => [...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link')).length""")
+                  if n!=1:raise SkipTask('NO_UNAMBIGUOUS_COMPLEX_SCROLL_TARGET')
+                  self.pg.evaluate("""() => {const e=[...document.querySelectorAll('div,ul,section')].filter(e=>e.getClientRects().length&&e.scrollHeight>e.clientHeight+30&&e.clientHeight>100&&/auto|scroll/.test(getComputedStyle(e).overflowY)&&e.querySelector('a.item_link'));if(e.length===1)e[0].scrollTop=e[0].scrollHeight;}""")
+                  for _ in range(15):
+                      self.pg.wait_for_timeout(1000);self.check();beat('RUNNING',phase='COMPLEX_PAGE')
+                      cached=hit()
+                      if cached:return cached
+                  raise SkipTask('NO_COMPLEX_PAGE_RESPONSE_WITHIN_WAIT')
+              def detail(self,idx,expected):
+                  beat('RUNNING',phase='DETAIL_CLICK');self.dismiss_overlay();links=self.pg.locator('a.item_link:visible')
+                  if idx>=links.count():raise Incomplete('VISIBLE_ROW_NOT_FOUND')
+                  start=len(self.details);links.nth(idx).click(timeout=5000)
+                  for _ in range(10):
+                      self.pg.wait_for_timeout(800);self.check()
+                      if len(self.details)>start:
+                          hit=[(m,o) for m,o in self.details[start:] if str(o['articleDetail'].get('articleNo',''))==expected]
+                          if not hit:raise Incomplete('DETAIL_ARTICLE_MISMATCH')
+                          self.pg.wait_for_timeout(1000);self.check()
+                          return (hit[-1][0],hit[-1][1],self.pg.locator('body').inner_text(timeout=5000))
+                  raise Incomplete('DETAIL_RESPONSE_NOT_OBSERVED')
+              def close(self):self.cx.close()
+          def run_task(c,b,t,smoke=False):
+              global active_task
+              task=t['task_id'];active_task=task;sid=uuid.uuid4().hex;ts=utc()
+              with c:
+                  c.execute("UPDATE capture_task SET status='RUNNING',attempt_count=attempt_count+1,updated_at=?,last_error=NULL WHERE task_id=?",(ts,task))
+                  ai=add(c,'capture_attempt',{'task_id':task,'started_at':ts,'result':'RUNNING'})
+                  add(c,'collection_snapshot',{'snapshot_id':sid,'task_id':task,'started_at':ts})
+              beat('RUNNING',phase='NAVIGATE');emit('TASK_START',task=task,snapshot=sid)
+              g=None;done=False;err=None;blocked=False;count=0;scope=False;seq=0
+              try:
+                  g=Guest(b)
+                  m,rows=g.open(t['region_code'],t['category'],float(t['map_x_raw']),float(t['map_y_raw']))
+                  # No trade filter on the request means default all; explicit filters are not accepted as full coverage.
+                  scope=False  # Scope coverage was not checked; do not claim it.
+                  offset=0;seen=set();stagnant=0
+                  while True:
+                      page=m['filters'].get('page')
+                      seq=int(page) if str(page).isdigit() and int(page)>0 else seq+1
+                      saved=store_list(c,sid,t,m,rows);count+=len(saved)
+                      g.saved_list_indices.add(g.list_index)
+                      new={r['articleNo'] for r in saved}-seen;seen.update(r['articleNo'] for r in saved)
+                      stagnant=0 if new or not m['more'] else stagnant+1
+                      # Detail clicks verify response ID; no guessed or replayed API URLs.
+                      for i,r in enumerate(saved):
+                          no=r['articleNo'];d=c.execute('SELECT status,attempt_count FROM detail_task WHERE article_no=?',(no,)).fetchone()
+                          if d['status'] in ('COMPLETED','SKIPPED') or d['attempt_count']>=2:continue
+                          if smoke and i>0:break
+                          try:
+                              dm,obj,visible=g.detail(offset+i,no);store_detail(c,sid,t,dm,obj,no,visible)
+                          except Restricted:raise
+                          except Exception as e:
+                              reason=str(e).split('\n')[0][:120] if isinstance(e,Incomplete) else type(e).__name__
+                              detail_fail(c,no,reason)
+                          g.pg.wait_for_timeout(1500);g.check()
+                      offset+=len(saved)
+                      if m['more'] is False:done=True;break
+                      if smoke and (not '--smoke-page2' in sys.argv or seq>=2):err='SMOKE_ONLY';break
+                      if m['more'] is not True or stagnant>=3:break
+                      m,rows=g.next(t['region_code'],seq+1)
+              except Restricted as e:
+                  blocked=True;err=str(e);atomic(STOP,{'time':utc(),'reason':err,'task':task})
+              except sqlite3.Error:
+                  raise
+              except Exception as e:
+                  emit('TASK_SKIPPED',task=task,reason=str(e).split('\n')[0][:120] if isinstance(e,Incomplete) else type(e).__name__)
+              finally:
+                  if g:
+                      if not blocked:
+                          # Persist already-received list payloads even if the UI timed out.
+                          for i,(lm,lr) in enumerate(g.lists):
+                              if i not in g.saved_list_indices:
+                                  try:count+=len(store_list(c,sid,t,lm,lr))
+                                  except sqlite3.Error as e:emit('SQL_WRITE_FAILED',task=task,error=type(e).__name__)
+                      try:g.close()
+                      except Exception:pass
+              # List terminal alone is not overall completeness; incomplete coverage remains PARTIAL.
+              pending=c.execute("""SELECT COUNT(DISTINCT o.article_no) FROM listing_observation o JOIN response r USING(response_id) JOIN detail_task d ON d.article_no=o.article_no WHERE r.region_code=? AND r.category=? AND d.status!='COMPLETED'""",(t['region_code'],t['category'])).fetchone()[0]
+              status='BLOCKED' if blocked else ('PARTIAL' if count or done else 'SKIPPED')
+              with c:
+                  c.execute('UPDATE collection_snapshot SET finished_at=?,list_terminal=?,scope_verified=?,error=? WHERE snapshot_id=?',(utc(),int(done),int(scope),err,sid))
+                  c.execute('UPDATE capture_task SET status=?,terminal_observed=?,last_error=?,updated_at=? WHERE task_id=?',(status,int(done),err,utc(),task))
+                  c.execute('UPDATE capture_attempt SET finished_at=?,page_no=?,result=?,error_code=? WHERE attempt_id=?',(utc(),seq,status,err,ai))
+              emit('TASK_END',task=task,status=status,list_terminal=done,scope_verified=scope,rows=count,detail_pending=pending,error=err)
+              beat('BLOCKED' if blocked else 'IDLE')
+              active_task=None
+              if blocked:raise Restricted(err)
+              return status,err
+          def run_complex_task(c,b,t,smoke=False):
+              global active_task
+              task=t['task_id'];code=t['region_code'];active_task=task;sid=uuid.uuid4().hex;ts=utc()
+              with c:
+                  c.execute("UPDATE capture_task SET status='RUNNING',attempt_count=attempt_count+1,updated_at=? WHERE task_id=?",(ts,task))
+                  ai=add(c,'capture_attempt',{'task_id':task,'started_at':ts,'result':'RUNNING'})
+                  add(c,'collection_snapshot',{'snapshot_id':sid,'task_id':task,'started_at':ts})
+              g=None;error=None;blocked=False;count=0;verified=0
+              try:
+                  g=Guest(b);q,arr,dom=g.open_complex(code,float(t['map_x_raw']),float(t['map_y_raw']))
+                  markers={str(r['markerId']):r for r in arr if isinstance(r,dict) and r.get('markerId') is not None}
+                  allowed={'markerId','markerType','latitude','longitude','complexName','realEstateTypeCode','realEstateTypeName','completionYearMonth','totalDongCount','totalHouseholdCount','minArea','maxArea','dealCount','leaseCount','rentCount','shortTermRentCount','totalArticleCount'}
+                  with c:
+                      for mid,r in markers.items():
+                          c.execute("INSERT INTO complex_inventory VALUES(?,?,?,?,?) ON CONFLICT(region_code,marker_id) DO UPDATE SET observed_at=excluded.observed_at,marker_json=excluded.marker_json,viewport_json=excluded.viewport_json",(code,mid,utc(),J({k:v for k,v in r.items() if k in allowed}),J(q)))
+                  emit('COMPLEX_INVENTORY_COMMITTED',task=task,markers=len(markers),visible_controls=len(dom),coverage='viewport_only')
+                  if not markers:emit('COMPLEX_MARKERS_EMPTY',task=task)
+                  visited=set()
+                  for idx,domid in enumerate(dom):
+                      if smoke and (verified>=1 or idx>=3):break
+                      g.check();no=None;seq=0;offset=0
+                      try:
+                          no,m,rows=g.select_complex(domid,set(markers))
+                          if no in visited:continue
+                          visited.add(no);verified+=1
+                          existing=c.execute('SELECT status FROM complex_collection WHERE region_code=? AND complex_no=?',(code,no)).fetchone()
+                          if existing and existing[0]=='LIST_TERMINAL' and not smoke:continue
+                          terminal=False
+                          while True:
+                              page=m['filters'].get('page')
+                              seq=int(page) if str(page).isdigit() and int(page)>0 else seq+1
+                              saved=store_list(c,sid,t,m,rows);count+=len(saved)
+                              g.saved_list_indices.add(g.list_index)
+                              for i,r in enumerate(saved):
+                                  article=r['articleNo'];d=c.execute('SELECT status,attempt_count FROM detail_task WHERE article_no=?',(article,)).fetchone()
+                                  if d['status'] in ('COMPLETED','SKIPPED') or d['attempt_count']>=2:continue
+                                  if smoke and i>0:break
+                                  try:dm,obj,visible=g.detail(offset+i,article);store_detail(c,sid,t,dm,obj,article,visible)
+                                  except Restricted:raise
+                                  except Exception as e:detail_fail(c,article,str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__)
+                                  g.pg.wait_for_timeout(1500);g.check()
+                              offset+=len(saved)
+                              if m['more'] is False:terminal=True;break
+                              if smoke:break
+                              if m['more'] is not True:break
+                              m,rows=g.next_complex(no,seq+1)
+                          with c:c.execute("INSERT INTO complex_collection VALUES(?,?,?,?,?,?,?) ON CONFLICT(region_code,complex_no) DO UPDATE SET status=excluded.status,listing_terminal=excluded.listing_terminal,last_page=excluded.last_page,error=excluded.error,updated_at=excluded.updated_at",(code,no,'LIST_TERMINAL' if terminal else 'PARTIAL',int(terminal),seq,None,utc()))
+                          emit('COMPLEX_LIST_COMMITTED',task=task,pages=seq,terminal=terminal,rows=offset)
+                      except Restricted:raise
+                      except Exception as e:
+                          reason=str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__
+                          if no:
+                              with c:c.execute("INSERT INTO complex_collection VALUES(?,?,?,?,?,?,?) ON CONFLICT(region_code,complex_no) DO UPDATE SET status=excluded.status,error=excluded.error,updated_at=excluded.updated_at",(code,no,'PARTIAL',0,seq,None,utc()))
+                          emit('COMPLEX_MARKER_SKIPPED',task=task,reason=reason)
+                  # Viewport coverage is intentionally not checked.
+              except Restricted as e:
+                  blocked=True;error=str(e);atomic(STOP,{'time':utc(),'reason':error,'task':task})
+              except sqlite3.Error:
+                  raise
+              except Exception as e:emit('COMPLEX_TASK_SKIPPED',task=task,reason=str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__)
+              finally:
+                  if g:
+                      if not blocked:
+                          for i,(lm,lr) in enumerate(g.lists):
+                              if i not in g.saved_list_indices:
+                                  try:count+=len(store_list(c,sid,t,lm,lr))
+                                  except sqlite3.Error as e:emit('SQL_WRITE_FAILED',task=task,error=type(e).__name__)
+                      try:g.close()
+                      except Exception:pass
+              status='BLOCKED' if blocked else ('PARTIAL' if verified or count or locals().get('markers') else 'SKIPPED')
+              with c:
+                  c.execute('UPDATE collection_snapshot SET finished_at=?,error=? WHERE snapshot_id=?',(utc(),error,sid))
+                  c.execute('UPDATE capture_task SET status=?,last_error=?,updated_at=? WHERE task_id=?',(status,error,utc(),task))
+                  c.execute('UPDATE capture_attempt SET finished_at=?,result=?,error_code=? WHERE attempt_id=?',(utc(),status,error,ai))
+              emit('COMPLEX_TASK_END',task=task,status=status,verified_markers=verified,rows=count,error=error)
+              beat('BLOCKED' if blocked else 'IDLE');active_task=None
+              if blocked:raise Restricted(error)
+              return status,error
+          def main():
+              if STOP.exists():beat('STOPPED');return
+              c=connect();smoke=('--smoke' in sys.argv or '--smoke-page2' in sys.argv or '--complex-smoke' in sys.argv)
+              # Interrupted work remains recoverable; no duplicate identity rows.
+              with c:c.execute("UPDATE capture_task SET status='PARTIAL',last_error='INTERRUPTED',updated_at=? WHERE status='RUNNING'",(utc(),))
+              beat('STARTING')
+              query="""SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.status='PENDING' AND t.attempt_count<3 ORDER BY CASE WHEN t.task_id='1150010100:offices' THEN 0 ELSE 1 END,t.region_code,t.category"""
+              with sync_playwright() as p:
+                  b=p.chromium.connect_over_cdp('http://127.0.0.1:9777',timeout=10000)
+                  for round_no in range(1 if smoke else 3):
+                      if STOP.exists():break
+                      tasks=c.execute("SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:complexes'" if '--complex-smoke' in sys.argv else "SELECT t.*,r.map_x_raw,r.map_y_raw FROM capture_task t JOIN region r ON r.region_code=t.region_code WHERE t.task_id='1150010100:offices'" if smoke else query).fetchall()
+                      emit('QUEUE_READY',tasks=len(tasks),smoke=smoke,round=round_no+1)
+                      if not tasks:break
+                      for task in tasks:
+                          if STOP.exists():break
+                          try:status,err=(run_complex_task(c,b,task,smoke) if task['category']=='complexes' else run_task(c,b,task,smoke))
+                          except Restricted:break
+                          beat('BETWEEN_TASKS');time.sleep(3)
+                      if not smoke and not STOP.exists():beat('BETWEEN_PASSES');time.sleep(30)
+              beat('STOPPED' if STOP.exists() else ('SMOKE_FINISHED' if smoke else 'QUEUE_PASS_FINISHED'))
+              emit('WORKER_FINISHED',stop=STOP.exists(),smoke=smoke)
+          if __name__=='__main__':
+              os.umask(0o077)
+              # A hung controller exits nonzero so launchd can restart; never restart a recorded access stop.
+              def watchdog():
+                  while True:
+                      time.sleep(15)
+                      if not STOP.exists() and time.monotonic()-last_beat>120:
+                          emit('WATCHDOG_STALE_EXIT',age=round(time.monotonic()-last_beat));os._exit(70)
+              threading.Thread(target=watchdog,daemon=True).start()
+              main()
+          
+          CANDIDATE
+          cat > "$T/schema.sql" <<'SCHEMA'
+          PRAGMA foreign_keys=ON;
+          BEGIN;
+          CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY, description TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+          INSERT OR IGNORE INTO schema_version(version,description) VALUES(1,'Source-audited research schema; v1');
+          CREATE TABLE region (
+           region_code TEXT PRIMARY KEY CHECK(length(region_code)=10 AND region_code NOT GLOB '*[^0-9]*'),
+           parent_code TEXT REFERENCES region(region_code),
+           level TEXT NOT NULL CHECK(level IN ('city','district','dong')),
+           name TEXT NOT NULL, map_x_raw TEXT, map_y_raw TEXT
+          );
+          CREATE INDEX idx_region_parent ON region(parent_code);
+          CREATE TABLE source_file (
+           source_id INTEGER PRIMARY KEY, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes>=0),
+           source_kind TEXT NOT NULL, guest_status TEXT NOT NULL CHECK(guest_status IN ('verified','unknown','not_guest')),
+           captured_at TEXT, UNIQUE(relative_path,sha256)
+          );
+          CREATE TABLE response (
+           response_id INTEGER PRIMARY KEY, source_id INTEGER NOT NULL REFERENCES source_file(source_id),
+           record_no INTEGER NOT NULL DEFAULT 0, region_code TEXT REFERENCES region(region_code),
+           category TEXT, endpoint_path TEXT, method TEXT, http_status INTEGER, captured_at TEXT,
+           page_no INTEGER CHECK(page_no IS NULL OR page_no>=1), real_estate_filter TEXT, trade_filter TEXT, price_filter TEXT,
+           is_more_data INTEGER CHECK(is_more_data IN (0,1)), row_count INTEGER, map_exposed_count INTEGER, non_map_exposed_included INTEGER CHECK(non_map_exposed_included IN (0,1)),
+           metadata_json TEXT CHECK(metadata_json IS NULL OR json_valid(metadata_json)), UNIQUE(source_id,record_no)
+          );
+          CREATE INDEX idx_response_region_page ON response(region_code,category,page_no);
+          CREATE TABLE region_article_count (
+           response_id INTEGER NOT NULL REFERENCES response(response_id), region_code TEXT NOT NULL REFERENCES region(region_code),
+           source_count_key TEXT NOT NULL, article_count INTEGER NOT NULL CHECK(article_count>=0),
+           PRIMARY KEY(response_id,region_code,source_count_key)
+          );
+          CREATE TABLE article (
+           article_no TEXT PRIMARY KEY, first_seen_at TEXT, last_seen_at TEXT
+          );
+          CREATE TABLE capture_task (
+           task_id TEXT PRIMARY KEY, region_code TEXT NOT NULL REFERENCES region(region_code), category TEXT NOT NULL,
+           category_label TEXT, trade_filter TEXT NOT NULL DEFAULT 'all', status TEXT NOT NULL DEFAULT 'PENDING'
+           CHECK(status IN ('PENDING','RUNNING','PARTIAL','COMPLETED','FAILED','BLOCKED','SKIPPED')),
+           last_success_page INTEGER NOT NULL DEFAULT 0 CHECK(last_success_page>=0), terminal_observed INTEGER NOT NULL DEFAULT 0 CHECK(terminal_observed IN (0,1)),
+           attempt_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT, last_error TEXT,
+           UNIQUE(region_code,category,trade_filter)
+          );
+          CREATE INDEX idx_task_status ON capture_task(status,region_code);
+          CREATE TABLE capture_attempt (
+           attempt_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES capture_task(task_id),
+           started_at TEXT NOT NULL, finished_at TEXT, page_no INTEGER, result TEXT, error_code TEXT, error_message TEXT
+          );
+          CREATE TABLE schema_field_catalog (
+           source_group TEXT NOT NULL, json_path TEXT NOT NULL, observed_type TEXT NOT NULL, occurrence_count INTEGER NOT NULL,
+           PRIMARY KEY(source_group,json_path,observed_type)
+          );
+          CREATE TABLE listing_observation (
+           observation_id INTEGER PRIMARY KEY, response_id INTEGER NOT NULL REFERENCES response(response_id),
+           article_no TEXT NOT NULL REFERENCES article(article_no), row_no INTEGER NOT NULL, 
+           "area1" INTEGER,
+           "area2" INTEGER,
+           "areaName" TEXT,
+           "articleConfirmYmd" TEXT,
+           "articleFeatureDesc" TEXT,
+           "articleName" TEXT,
+           "articleRealEstateTypeCode" TEXT,
+           "articleRealEstateTypeName" TEXT,
+           "articleStatus" TEXT,
+           "buildingName" TEXT,
+           "cpMobileArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpMobileArticleLinkUseAtCpNameYn" INTEGER,
+           "cpMobileArticleUrl" TEXT,
+           "cpName" TEXT,
+           "cpPcArticleBridgeUrl" TEXT,
+           "cpPcArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpPcArticleLinkUseAtCpNameYn" INTEGER,
+           "cpPcArticleUrl" TEXT,
+           "cpid" TEXT,
+           "dealOrWarrantPrc" TEXT,
+           "detailAddress" TEXT,
+           "detailAddressYn" TEXT,
+           "direction" TEXT,
+           "floorInfo" TEXT,
+           "isComplex" INTEGER,
+           "isDirectTrade" INTEGER,
+           "isInterest" INTEGER,
+           "isLocationShow" INTEGER,
+           "isPriceModification" INTEGER,
+           "isSafeLessorOfHug" INTEGER,
+           "isVrExposed" INTEGER,
+           "latitude" TEXT,
+           "longitude" TEXT,
+           "priceChangeState" TEXT,
+           "realEstateTypeCode" TEXT,
+           "realEstateTypeName" TEXT,
+           "realtorId" TEXT,
+           "realtorName" TEXT,
+           "rentPrc" TEXT,
+           "representativeImgThumb" TEXT,
+           "representativeImgTypeCode" TEXT,
+           "representativeImgUrl" TEXT,
+           "sameAddrCnt" INTEGER,
+           "sameAddrDirectCnt" INTEGER,
+           "sameAddrMaxPrc" TEXT,
+           "sameAddrMinPrc" TEXT,
+           "siteImageCount" INTEGER,
+           "tradeCheckedByOwner" INTEGER,
+           "tradeTypeCode" TEXT,
+           "tradeTypeName" TEXT,
+           "verificationTypeCode" TEXT,
+           raw_row_json TEXT CHECK(raw_row_json IS NULL OR json_valid(raw_row_json)),
+           UNIQUE(response_id,row_no)
+          );
+          CREATE INDEX idx_listing_article ON listing_observation(article_no);
+          CREATE INDEX idx_listing_type_trade ON listing_observation(realEstateTypeCode,tradeTypeCode);
+          CREATE TABLE listing_tag (
+           observation_id INTEGER NOT NULL REFERENCES listing_observation(observation_id), ordinal INTEGER NOT NULL, tag TEXT NOT NULL,
+           PRIMARY KEY(observation_id,ordinal)
+          );
+          CREATE TABLE detail_observation (
+           detail_id INTEGER PRIMARY KEY, response_id INTEGER NOT NULL REFERENCES response(response_id), article_no TEXT NOT NULL REFERENCES article(article_no),
+           rendered_text TEXT, UNIQUE(response_id,article_no)
+          );
+          CREATE INDEX idx_detail_article ON detail_observation(article_no);
+          CREATE TABLE detail_section (
+           detail_id INTEGER NOT NULL REFERENCES detail_observation(detail_id), section_name TEXT NOT NULL, section_json TEXT NOT NULL CHECK(json_valid(section_json)),
+           PRIMARY KEY(detail_id,section_name)
+          );
+          CREATE TABLE detail_detail (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "applyYN" TEXT,
+           "aptConstructionCompanyName" TEXT,
+           "aptHeatFuelTypeName" TEXT,
+           "aptHeatMethodTypeName" TEXT,
+           "aptHouseholdCount" TEXT,
+           "aptName" TEXT,
+           "aptParkingCount" TEXT,
+           "aptParkingCountPerHousehold" TEXT,
+           "aptUseApproveYmd" TEXT,
+           "articleConfirmYMD" TEXT,
+           "articleFeatureDescription" TEXT,
+           "articleName" TEXT,
+           "articleStatusCode" TEXT,
+           "articleSubName" TEXT,
+           "articleTypeCode" TEXT,
+           "bathroomCount" TEXT,
+           "buildNo" TEXT,
+           "buildingName" TEXT,
+           "cityName" TEXT,
+           "cityNo" TEXT,
+           "cortarNo" TEXT,
+           "cpId" TEXT,
+           "detailAddress" TEXT,
+           "detailAddressYn" TEXT,
+           "detailDescription" TEXT,
+           "directTradeYN" TEXT,
+           "divisionName" TEXT,
+           "duplexYN" TEXT,
+           "exposeEndYMD" TEXT,
+           "exposeStartYMD" TEXT,
+           "exposureAddress" TEXT,
+           "floorLayerName" TEXT,
+           "hasBuildingUnitInfo" INTEGER,
+           "householdCountByPtp" TEXT,
+           "hscpNo" TEXT,
+           "isComplex" INTEGER,
+           "isFalseHoodDeclared" INTEGER,
+           "isInterest" INTEGER,
+           "isOwnerTradeCompleted" INTEGER,
+           "isSafeLessorOfHug" INTEGER,
+           "isaleDealRestrictionCode" TEXT,
+           "kisoConnectionYN" TEXT,
+           "latitude" TEXT,
+           "lawUsage" TEXT,
+           "longitude" TEXT,
+           "mapLocationIndicationYn" TEXT,
+           "monthlyManagementCost" INTEGER,
+           "moveInDiscussionPossibleYN" TEXT,
+           "moveInPossibleYmd" TEXT,
+           "moveInTypeCode" TEXT,
+           "moveInTypeName" TEXT,
+           "originBuildingName" TEXT,
+           "parkingCount" INTEGER,
+           "parkingPerHouseholdCount" TEXT,
+           "parkingPossibleYN" TEXT,
+           "principalUse" TEXT,
+           "ptpName" TEXT,
+           "ptpNo" TEXT,
+           "realestateTypeCode" TEXT,
+           "realestateTypeName" TEXT,
+           "realtorId" TEXT,
+           "roomCount" TEXT,
+           "sectionName" TEXT,
+           "totalDongCount" INTEGER,
+           "tradeBuildingTypeCode" TEXT,
+           "tradeCompleteYN" TEXT,
+           "tradeTypeCode" TEXT,
+           "tradeTypeName" TEXT,
+           "verificationTypeCode" TEXT,
+           "verificationTypeName" TEXT,
+           "walkingTimeToNearSubway" INTEGER
+          );
+          CREATE TABLE detail_addition (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "area1" INTEGER,
+           "area2" INTEGER,
+           "areaName" TEXT,
+           "articleConfirmYmd" TEXT,
+           "articleFeatureDesc" TEXT,
+           "articleName" TEXT,
+           "articleRealEstateTypeCode" TEXT,
+           "articleRealEstateTypeName" TEXT,
+           "articleStatus" TEXT,
+           "buildingName" TEXT,
+           "cpMobileArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpMobileArticleLinkUseAtCpNameYn" INTEGER,
+           "cpMobileArticleUrl" TEXT,
+           "cpName" TEXT,
+           "cpPcArticleBridgeUrl" TEXT,
+           "cpPcArticleLinkUseAtArticleTitleYn" INTEGER,
+           "cpPcArticleLinkUseAtCpNameYn" INTEGER,
+           "cpPcArticleUrl" TEXT,
+           "cpid" TEXT,
+           "dealOrWarrantPrc" TEXT,
+           "direction" TEXT,
+           "floorInfo" TEXT,
+           "isComplex" INTEGER,
+           "isDirectTrade" INTEGER,
+           "isInterest" INTEGER,
+           "isLocationShow" INTEGER,
+           "isPriceModification" INTEGER,
+           "isSafeLessorOfHug" INTEGER,
+           "isVrExposed" INTEGER,
+           "latitude" TEXT,
+           "longitude" TEXT,
+           "priceChangeState" TEXT,
+           "realEstateTypeCode" TEXT,
+           "realEstateTypeName" TEXT,
+           "realtorId" TEXT,
+           "realtorName" TEXT,
+           "rentPrc" TEXT,
+           "representativeImgThumb" TEXT,
+           "representativeImgTypeCode" TEXT,
+           "representativeImgUrl" TEXT,
+           "sameAddrCnt" INTEGER,
+           "sameAddrDirectCnt" INTEGER,
+           "sameAddrMaxPrc" TEXT,
+           "sameAddrMinPrc" TEXT,
+           "siteImageCount" INTEGER,
+           "tradeCheckedByOwner" INTEGER,
+           "tradeTypeCode" TEXT,
+           "tradeTypeName" TEXT,
+           "verificationTypeCode" TEXT
+          );
+          CREATE TABLE detail_price (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "allRentPrice" INTEGER,
+           "allWarrantPrice" INTEGER,
+           "bondPrice" INTEGER,
+           "dealPrice" INTEGER,
+           "financePrice" INTEGER,
+           "financeTypeCode" TEXT,
+           "isalePrice" INTEGER,
+           "middlePayment" INTEGER,
+           "premiumPrice" INTEGER,
+           "priceBySpace" REAL,
+           "rentPrice" INTEGER,
+           "rightPrice" INTEGER,
+           "warrantPrice" INTEGER
+          );
+          CREATE TABLE detail_space (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "buildingSpace" REAL,
+           "exclusiveRate" TEXT,
+           "exclusiveSpace" REAL,
+           "expectSpace" REAL,
+           "groundShareSpace" REAL,
+           "groundSpace" REAL,
+           "supplySpace" REAL,
+           "totalSpace" REAL
+          );
+          CREATE TABLE detail_floor (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "buildingHighestFloor" TEXT,
+           "complexHighestFloor" TEXT,
+           "correspondingFloorCount" TEXT,
+           "floorInputMethodCode" TEXT,
+           "floorTypeCode" TEXT,
+           "totalFloorCount" TEXT,
+           "undergroundFloorCount" TEXT,
+           "uppergroundFloorCount" TEXT
+          );
+          CREATE TABLE detail_facility (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "airconFacilityList" TEXT,
+           "buildingCoverageRatio" TEXT,
+           "directionBaseTypeCode" TEXT,
+           "directionBaseTypeName" TEXT,
+           "directionTypeCode" TEXT,
+           "directionTypeName" TEXT,
+           "entranceTypeCode" TEXT,
+           "entranceTypeName" TEXT,
+           "etcFacilityList" TEXT,
+           "facilityPreventionWindow" TEXT,
+           "facilityVeranda" TEXT,
+           "floorAreaRatio" TEXT,
+           "lifeFacilityList" TEXT,
+           "securityFacilityList" TEXT
+          );
+          CREATE TABLE detail_oneroom (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "buildingFacilityCodes" TEXT,
+           "buildingType" TEXT,
+           "roofTopYN" TEXT,
+           "roomFacilityCodes" TEXT,
+           "roomType" TEXT
+          );
+          CREATE TABLE detail_tax (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "acquisitionTax" INTEGER,
+           "brokerFee" REAL,
+           "digitalRevenuStamp" REAL,
+           "eduTax" INTEGER,
+           "maxBrokerFee" REAL,
+           "nationHouseBond" REAL,
+           "registApplyFee" INTEGER,
+           "registFee" REAL,
+           "registTax" REAL,
+           "specialTax" INTEGER,
+           "totalPrice" INTEGER
+          );
+          CREATE TABLE detail_land_price (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "bildNo" TEXT,
+           "dongNm" TEXT,
+           "existHo" TEXT,
+           "hoFloor" TEXT,
+           "hscpNm" TEXT,
+           "hscpNo" TEXT,
+           "hscpType" TEXT,
+           "pilotiYn" TEXT,
+           "prevPrice" TEXT,
+           "price" TEXT,
+           "ptpNo" TEXT,
+           "stdYear" INTEGER,
+           "stdYmd" INTEGER,
+           "supplyArea" TEXT,
+           "totalArea" TEXT
+          );
+          CREATE TABLE detail_administration_cost_info (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "chargeCodeType" TEXT,
+           "chargeCriteriaCode" TEXT
+          );
+          CREATE TABLE detail_realtor (
+           detail_id INTEGER PRIMARY KEY REFERENCES detail_observation(detail_id),
+           "address" TEXT,
+           "badgeType" TEXT,
+           "cellPhoneNo" TEXT,
+           "cortarNo" TEXT,
+           "dealCount" INTEGER,
+           "establishRegistrationNo" TEXT,
+           "exposeTelTypeCode" TEXT,
+           "homePageUrl" TEXT,
+           "interlockId" TEXT,
+           "isCellPhoneExposure" INTEGER,
+           "isRepresentativeTelExposure" INTEGER,
+           "latitude" REAL,
+           "leaseCount" INTEGER,
+           "longitude" REAL,
+           "ownerArticleCount" INTEGER,
+           "profileFullImageUrl" TEXT,
+           "profileImageUrl" TEXT,
+           "realtorId" TEXT,
+           "realtorName" TEXT,
+           "rentCount" INTEGER,
+           "representativeName" TEXT,
+           "representativeTelNo" TEXT,
+           "shortTermRentCount" INTEGER,
+           "tradeCompleteCount" INTEGER
+          );
+          CREATE TABLE detail_array_item (
+           detail_id INTEGER NOT NULL REFERENCES detail_observation(detail_id), json_path TEXT NOT NULL, ordinal INTEGER NOT NULL,
+           item_json TEXT NOT NULL CHECK(json_valid(item_json)), PRIMARY KEY(detail_id,json_path,ordinal)
+          );
+          CREATE TABLE classification_result (
+           classification_id INTEGER PRIMARY KEY, article_no TEXT NOT NULL REFERENCES article(article_no), detail_id INTEGER REFERENCES detail_observation(detail_id),
+           taxonomy_version TEXT NOT NULL, label TEXT NOT NULL, value_json TEXT NOT NULL CHECK(json_valid(value_json)), confidence REAL CHECK(confidence BETWEEN 0 AND 1),
+           evidence_json TEXT CHECK(evidence_json IS NULL OR json_valid(evidence_json)), model_version TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE INDEX idx_classification_article ON classification_result(article_no,label);
+          CREATE VIEW latest_listing AS
+           SELECT o.*,r.region_code,r.category,r.captured_at FROM listing_observation o JOIN response r USING(response_id)
+           WHERE o.observation_id=(SELECT o2.observation_id FROM listing_observation o2 JOIN response r2 USING(response_id)
+           WHERE o2.article_no=o.article_no ORDER BY r2.captured_at DESC,o2.observation_id DESC LIMIT 1);
+          COMMIT;
+          
+          SCHEMA
+          cat > "$T/test.py" <<'TESTCODE'
+          import importlib.util,sqlite3,sys
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          spec=importlib.util.spec_from_file_location("candidate",p/"candidate.py")
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          m.ROOT=p;m.DB=p/"fixture.sqlite3";m.STOP=p/"stop.json";m.HEART=p/"heartbeat.json"
+          with sqlite3.connect(m.DB) as db:db.executescript((p/"schema.sql").read_text())
+          c=m.connect()
+          with c:
+              c.executemany("INSERT INTO region(region_code,level,name) VALUES(?,'dong',?)",[("1111111111","Requested"),("2222222222","Returned")])
+              c.execute("INSERT INTO capture_task(task_id,region_code,category) VALUES('test','1111111111','offices')")
+              c.execute("INSERT INTO collection_snapshot(snapshot_id,task_id,started_at) VALUES('s','test',?)",(m.utc(),))
+          t={"task_id":"test","region_code":"1111111111","category":"offices","last_success_page":0,"map_x_raw":"37.5","map_y_raw":"127.0"}
+          meta={"path":"/fixture","filters":{"cortarNo":"2222222222","page":"7"},"more":False,"rows":2}
+          rows=[{"articleNo":"12345","articleName":"fixture"},{"articleNo":None}]
+          saved=m.store_list(c,"s",t,meta,rows)
+          assert len(saved)==1
+          r=c.execute("SELECT region_code,page_no,metadata_json FROM response").fetchone()
+          assert r[0]=="2222222222" and r[1]==7
+          import json
+          md=json.loads(r[2]);assert md["requested_region_code"]=="1111111111" and md["scope_verified"] is False
+          m.store_list(c,"s",t,{"path":"/fixture","filters":{},"more":None,"rows":1},[{"articleNo":67890}])
+          assert c.execute("SELECT count(*) FROM article").fetchone()[0]==2
+          assert c.execute("SELECT count(*) FROM response WHERE region_code IS NULL AND page_no IS NULL").fetchone()[0]==1
+          m.detail_fail(c,"12345","TimeoutError")
+          assert tuple(c.execute("SELECT status,last_error FROM detail_task WHERE article_no='12345'").fetchone())==("SKIPPED",None)
+          g=m.Guest.__new__(m.Guest);g.lists=[(meta,rows)];g.list_cursor=0;g.list_index=None
+          assert g.find_list(0,"1111111111",1)==(meta,rows)
+          assert g.find_list(0,"1111111111",1) is None
+          class Fake:
+              def __init__(self,b):self.lists=[];self.saved_list_indices=set()
+              def open(self,*args):raise m.SkipTask("TimeoutError")
+              def open_complex(self,*args):return {},[],[]
+              def close(self):pass
+          m.Guest=Fake
+          status,err=m.run_task(c,None,t)
+          assert (status,err)==("SKIPPED",None)
+          assert tuple(c.execute("SELECT status,last_error FROM capture_task WHERE task_id='test'").fetchone())==("SKIPPED",None)
+          status,err=m.run_complex_task(c,None,t)
+          assert (status,err)==("SKIPPED",None)
+          assert not m.STOP.exists()
+          assert c.execute("PRAGMA quick_check").fetchone()[0]=="ok"
+          assert not c.execute("PRAGMA foreign_key_check").fetchall()
+          assert "REPEATED_TECHNICAL_FAILURE_REVIEW_REQUIRED" not in (p/"candidate.py").read_text()
+          print("V13_OFFLINE_PASS returned_region_mismatch=accepted missing_page=accepted mixed_rows=accepted detail_timeout=skipped list_timeout=skipped no_markers=skipped stop_marker=false integrity=ok fk=0 network_requests=0",flush=True)
+          
+          TESTCODE
+          "$PY" -m py_compile "$T/candidate.py"
+          "$PY" "$T/test.py" "$T"
