@@ -1,0 +1,44 @@
+name: Mac 9999 actual source and database status
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-status.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read new environment only, do not start a collector
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          "$BASE/.venv/bin/python" -u - <<'PY'
+          import json,sqlite3,hashlib
+          from pathlib import Path
+          from urllib.request import urlopen
+          base=Path.home()/'HITEL-NaverPlace-9999'
+          src=base/'source'
+          names=['README-MAC.txt','README-V13.txt','SOURCE_SHA256.txt','category_routes_v5.py','cdp_attach.py','database-v1/collector-v1.py','database-v1/collector-windows-v4.py','database-v1/collector-windows-v5.py','database-v1/detail-state-v7.py','database-v1/direct-sql-v1.py','database-v1/direct-sql-v10.py','database-v1/direct-sql-v2.py','database-v1/direct-sql-v3.py','database-v1/direct-sql-v4.py','database-v1/direct-sql-v5.py','database-v1/direct-sql-v8.py','database-v1/evidence-stage-v9.py','database-v1/graphql_get_v4.py','database-v1/graphql_get_v5.py','database-v1/ops-v1.py','database-v1/place-controller-v1.py','database-v1/progress_watchdog.py','database-v1/queue-engine-v1.py','database-v1/region-queue-v1.py','database-v1/split-queue-v6.py','database-v1/worker-v2.py','database-v1/worker-v3.py','detail_post_next.py','detail_post_probe.py','detail_post_v9.py','detail_public_v13.py','post_response_diagnostic.py','requirements.txt','run-mac.sh','schema-only.sql','test_optional_review_v12.py','test_pagination_v9.py','test_post_next.py','test_post_v9.py','test_public_v13.py','trace_diagnostics.py','windows_client.py','windows_run.py']
+          present=[n for n in names if (src/n).is_file()]
+          print('PACKAGE_STATUS',json.dumps({'expected':len(names),'installed':len(present),'present':present,'missing':len(names)-len(present)}),flush=True)
+          db=base/'database-v1'/'place-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              c.execute('PRAGMA query_only=ON')
+              counts={t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('place_identity','capture_response','search_page','search_page_member','place_detail_task','place_detail_section')}
+              q=dict(c.execute('SELECT state,count(*) FROM collection_task GROUP BY state'))
+              print('DB_STATUS',json.dumps({'counts':counts,'queue':q,'integrity':c.execute('PRAGMA quick_check').fetchone()[0],'foreign_key_errors':len(c.execute('PRAGMA foreign_key_check').fetchall())}),flush=True)
+          for p in (9555,9777,9999):
+              try:
+                  with urlopen('http://127.0.0.1:'+str(p)+'/json/version',timeout=3) as r:print('CDP_STATUS',p,json.load(r)['Browser'],flush=True)
+              except Exception as e:print('CDP_STATUS',p,type(e).__name__,flush=True)
+          for n in ('collector-stop.json','site-probe-stop.json','worker-v3-stop.json'):
+              print('NEW_LOCAL_STOP',n,(db.parent/n).exists())
+          print('READ_ONLY_COMPLETE')
+          PY
