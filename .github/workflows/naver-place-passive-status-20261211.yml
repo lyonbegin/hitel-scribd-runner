@@ -1,0 +1,37 @@
+name: HITEL Chrome passive status check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-passive-status-20261211.yml]
+permissions: {}
+jobs:
+  observe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Observe user-operated Chrome without sending site requests
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import time
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp("http://127.0.0.1:9555")
+              result=[]
+              def observe(r):
+                  host=urlsplit(r.url).hostname or ""
+                  if host not in ("pcmap.place.naver.com","pcmap-api.place.naver.com"):return
+                  if r.request.resource_type not in ("xhr","fetch"):return
+                  if "json" not in r.headers.get("content-type","") and r.status not in (401,403,429):return
+                  if not result:
+                      result.append(r.status)
+                      print("OBSERVED_HTTP_STATUS",r.status,flush=True)
+              for c in b.contexts:
+                  c.on("response",observe)
+              print("READY_FOR_MANUAL_SEARCH",flush=True)
+              deadline=time.monotonic()+90
+              while not result and time.monotonic()<deadline:
+                  p._impl_obj._connection._loop.run_until_complete(__import__("asyncio").sleep(0.25)) if False else b.contexts[0].pages[0].wait_for_timeout(250)
+              print("RESULT",result[0] if result else "NO_RESPONSE_OBSERVED",flush=True)
+          PY
