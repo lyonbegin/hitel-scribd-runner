@@ -1,0 +1,61 @@
+name: Mac 9566 observer port repair and live connection check
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9566-port-fix-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  repair:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666
+          path: portfix
+      - name: Install port fix and verify live local CDP connection
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$GITHUB_WORKSPACE/portfix/naverplace-mac-9666/observe-public.py"
+          test -f "$TARGET/observe-public.py"
+          "$PY" -m py_compile "$SRC"
+          "$PY" -u "$SRC" --self-test
+          "$PY" - "$SRC" "$TARGET/observe-public.py" <<'PYCODE'
+          import os,sys
+          from pathlib import Path
+          src,dst=map(Path,sys.argv[1:])
+          old=dst.read_text()
+          new=src.read_text()
+          expected=old.replace('connect_over_cdp("http://127.0.0.1:9666",timeout=10000)','connect_over_cdp("http://127.0.0.1:9566",timeout=10000)').replace('port=9666,host=HOST','port=9566,host=HOST')
+          assert new==expected, "Unexpected changes beyond port configuration"
+          if old!=new:
+              tmp=dst.with_suffix(".portfix.tmp")
+              tmp.write_text(new)
+              tmp.chmod(dst.stat().st_mode & 0o777)
+              os.replace(tmp,dst)
+          print("PORT_FIX_INSTALLED 9566",flush=True)
+          PYCODE
+          "$PY" -u "$TARGET/collector-mac.py" status
+          "$PY" - <<'PYCODE'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=10000)
+              pages=[page for c in b.contexts for page in c.pages if urlsplit(page.url).hostname=="pcmap.place.naver.com"]
+              print("LIVE_CDP_CONNECTED port=9566",flush=True)
+              print("PCMAP_OPEN_TABS",len(pages),flush=True)
+              for page in pages:
+                  status=page.evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0")
+                  print("EXISTING_NAVIGATION_STATUS",status,flush=True)
+          PYCODE
+          echo "PORT_REPAIR_COMPLETE"
