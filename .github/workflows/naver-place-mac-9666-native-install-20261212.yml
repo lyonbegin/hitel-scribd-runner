@@ -1,0 +1,84 @@
+name: Mac 9666 native source installation and local SQL verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9666-native-install-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666
+          path: source9666
+      - name: Install source directly and verify isolated SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          OLD="$HOME/HITEL-NaverPlace-mac/database-v1"
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          export OLD TARGET
+          mkdir -p "$TARGET/data" "$TARGET/authorized-inbox"
+          "$PY" - <<'PY'
+          import os,hashlib,shutil
+          from pathlib import Path
+          src=Path(os.environ["OLD"]);dst=Path(os.environ["TARGET"])
+          expected={"worker-v3.py":"5003e0ecef3d95597f06914fa01e759d40797db7960171543b46918f2272efd3","region-queue-v1.py":"4d17d3ef0c039d425e8fcfd37d7700c833b6368991c059177c1e9d84896a8b32"}
+          for name,h in expected.items():
+              p=src/name;actual=hashlib.sha256(p.read_bytes()).hexdigest()
+              print("ORIGINAL_SOURCE",name,actual,flush=True)
+              if actual!=h:raise RuntimeError("Original source differs from uploaded resource: "+name)
+              if (dst/name).exists() and hashlib.sha256((dst/name).read_bytes()).hexdigest()!=h:raise RuntimeError("Existing destination source differs")
+              if not (dst/name).exists():shutil.copyfile(p,dst/name)
+          print("ORIGINAL_STOP_MARKER_PRESENT",(src/"site-probe-stop.json").exists(),flush=True)
+          PY
+          SRC="$GITHUB_WORKSPACE/source9666/naverplace-mac-9666/collector-mac.py"
+          if [ -e "$TARGET/collector-mac.py" ]; then cmp "$SRC" "$TARGET/collector-mac.py"; else install -m 700 "$SRC" "$TARGET/collector-mac.py"; fi
+          "$PY" -m py_compile "$TARGET/collector-mac.py"
+          "$PY" -u "$TARGET/collector-mac.py" self-test
+          if [ ! -e "$TARGET/data/place-research-v1.sqlite3" ]; then
+            "$PY" -u "$TARGET/collector-mac.py" init
+          else
+            "$PY" -u "$TARGET/collector-mac.py" status
+          fi
+          echo "NATIVE_SOURCE_INSTALLED $TARGET/collector-mac.py"
+      - name: Verify independent local Chrome 9666 without provider navigation
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          if /usr/sbin/lsof -nP -iTCP:9666 -sTCP:LISTEN >/dev/null 2>&1; then
+            echo "9666_ALREADY_IN_USE_NOT_MODIFIED"
+            exit 1
+          fi
+          mkdir -p "$TARGET/chrome-cdp-profile"
+          open -na "Google Chrome" --args --remote-debugging-address=127.0.0.1 --remote-debugging-port=9666 --user-data-dir="$TARGET/chrome-cdp-profile" --new-window about:blank
+          "$PY" -u - <<'PY'
+          import time,json,urllib.request
+          from playwright.sync_api import sync_playwright
+          for i in range(25):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:9666/json/version",timeout=1) as r:
+                      info=json.load(r)
+                  break
+              except Exception:
+                  time.sleep(1)
+          else:raise RuntimeError("CDP_9666_NOT_READY")
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp("http://127.0.0.1:9666",timeout=10000)
+              assert b.contexts
+              print("MAC9666_CDP_READY",info.get("Browser"),"contexts",len(b.contexts),flush=True)
+          PY
