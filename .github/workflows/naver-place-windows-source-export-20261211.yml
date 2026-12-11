@@ -1,0 +1,78 @@
+name: Naver Place Windows source-only handoff
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-windows-source-export-20261211.yml]
+permissions: {}
+concurrency:
+  group: hitel-naverplace-mac
+  cancel-in-progress: false
+jobs:
+  export:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Package exact local Python source and aggregate task scope without execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          export SOURCE="$HOME/HITEL-NaverPlace-mac/database-v1"
+          export OUT="$RUNNER_TEMP/naverplace-windows-source-encrypted-${GITHUB_RUN_ID}"
+          mkdir -p "$OUT"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" - <<'PY'
+          import ast, csv, hashlib, hmac, io, json, os, secrets, sqlite3, subprocess, tempfile, zipfile
+          from pathlib import Path
+          source=Path(os.environ["SOURCE"])
+          out=Path(os.environ["OUT"])
+          names=("collector-v1.py","detail-state-v7.py","direct-sql-v1.py","direct-sql-v10.py","direct-sql-v2.py","direct-sql-v3.py","direct-sql-v4.py","direct-sql-v5.py","direct-sql-v8.py","evidence-stage-v9.py","ops-v1.py","place-controller-v1.py","progress_watchdog.py","queue-engine-v1.py","region-queue-v1.py","split-queue-v6.py","worker-v2.py","worker-v3.py")
+          pub="""-----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA5z93SfuOWhNaa1myGug4
+          JihKd3zTjvn1M2/gMSrzjsMw4IOp2aLmXyelZI90oiC1Ps/Szm+7cd1d082CRwlw
+          5tpv0Do+rFIge2n/r0X2lDsu8fPGw6bRPX3labQ8fM6LRFwqVza0XXmHUju64Dp4
+          tgfu9w8xuPqDEprp5rk7FCvXuiU1eHcLznwWQ2qUr0xdhqRB7r779wZk0kLpxfX0
+          DwAgoZAKBB9pJ66gAOKBqCgjBJH5I06p/YXgGqWeDYaGYYLckIVDSOK8T/kbqybT
+          ETNhy60RChqrOk3ax6GErqMIeZEBYO/QRSML6MEKu2WQjMEfJrrEbDu7GAI821sh
+          3+0LhNZzOeHYrNDpeJPiM9KZBNXO2eAByDpbKa4EI2XFFAbqDorKU++llzCs8WxN
+          a7ms2DQ4OBTe9WXQmLkjisfhE6Vp3z+WILuLTkqlIW9KwZuS81f1RTUyeFHuwVyF
+          XC5X7GyRu19ltutur+V9OnaN9h52EfCfpejky9Db+QhJAgMBAAE=
+          -----END PUBLIC KEY-----
+          """
+          manifest=[]
+          buf=io.BytesIO()
+          with zipfile.ZipFile(buf,"w",zipfile.ZIP_DEFLATED) as z:
+              for name in names:
+                  data=(source/name).read_bytes()
+                  ast.parse(data,filename=name)
+                  manifest.append((name,len(data),hashlib.sha256(data).hexdigest()))
+                  z.writestr("database-v1/"+name,data)
+              z.writestr("SOURCE_SHA256.txt","".join(f"{h}  database-v1/{n}\n" for n,_,h in manifest))
+              with sqlite3.connect((source/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+                  schema=db.execute("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 WHEN 'view' THEN 2 ELSE 3 END,name").fetchall()
+                  z.writestr("schema-only.sql","\n".join(row[0].rstrip(";")+";" for row in schema))
+                  report=io.StringIO()
+                  writer=csv.writer(report)
+                  writer.writerow(["kind","state","count"])
+                  writer.writerows(db.execute("SELECT kind,state,count(*) FROM collection_task GROUP BY kind,state ORDER BY kind,state"))
+                  z.writestr("queue-summary.csv",report.getvalue().encode("utf-8-sig"))
+              z.writestr("README-source.txt","Exact local Python source, empty schema and aggregate queue counts only. No database records, raw responses, cookies, credentials, operational logs or runner configuration are exported. Original Mac-specific runtime checks are unchanged.\n")
+          keys=secrets.token_bytes(64)
+          iv=secrets.token_bytes(16)
+          encrypted=subprocess.run(["/usr/bin/openssl","enc","-aes-256-cbc","-K",keys[:32].hex(),"-iv",iv.hex()],input=buf.getvalue(),capture_output=True,check=True).stdout
+          with tempfile.TemporaryDirectory() as t:
+              pk=Path(t)/"public.pem"
+              pk.write_text(pub)
+              sealed=subprocess.run(["/usr/bin/openssl","pkeyutl","-encrypt","-pubin","-inkey",str(pk),"-pkeyopt","rsa_padding_mode:oaep"],input=keys,capture_output=True,check=True).stdout
+          payload=b"NVP1"+iv+encrypted
+          (out/"source.enc").write_bytes(payload+hmac.new(keys[32:],payload,hashlib.sha256).digest())
+          (out/"key.enc").write_bytes(sealed)
+          print("SOURCE_EXPORT_OK",len(manifest),"python_files",sum(n for _,n,_ in manifest),"source_bytes","archive_bytes",len(buf.getvalue()))
+          PY
+      - name: Upload encrypted source archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: naverplace-windows-source-encrypted
+          path: ${{ runner.temp }}/naverplace-windows-source-encrypted-${{ github.run_id }}/
+          retention-days: 3
+          if-no-files-found: error
