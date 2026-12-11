@@ -1,0 +1,36 @@
+name: Mac 9566 existing visible business list import test
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9566-visible-list-import-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666
+          path: visiblelist
+      - name: Test bounded existing visible list import
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$GITHUB_WORKSPACE/visiblelist/naverplace-mac-9666/import-visible-list.py"
+          test ! -e "$TARGET/data/observer-access-stop"
+          test ! -e "$TARGET/data/worker-v3-stop.json"
+          test ! -e "$HOME/HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"
+          "$PY" -m py_compile "$SRC"
+          install -m 700 "$SRC" "$TARGET/import-visible-list.py"
+          "$PY" -u "$TARGET/import-visible-list.py"
+          "$PY" -u "$TARGET/collector-mac.py" status
