@@ -1,0 +1,91 @@
+name: Mac 9999 V13 source and DB staging
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-stage-v13-db.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  stage:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Verify pinned V13 source and create fresh local SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          PY="$BASE/.venv/bin/python"
+          test -x "$PY"
+          test ! -e "$BASE/database-v1/place-research-v1.sqlite3"
+          T="$(mktemp -d "$BASE/.stage.XXXXXX")"
+          trap 'rm -rf "$T"' EXIT
+          RAW="https://raw.githubusercontent.com/lyonbegin/hitel-scribd-runner/c6b860ccb37457fb40caaa2aa5ff687edf8c69ea/naverplace-9999/source"
+          for f in detail_public_v13.py schema-only.sql.gz.b64 region-queue-v1.py.gz.b64; do
+            curl -fsSL --max-time 20 "$RAW/$f" -o "$T/$f"
+          done
+          "$PY" -u - "$T" "$BASE" <<'PYCODE'
+          import sys,base64,gzip,hashlib,sqlite3,importlib.util,json,os
+          from pathlib import Path
+          from urllib.request import urlopen
+          from playwright.sync_api import sync_playwright
+          stage,base=map(Path,sys.argv[1:])
+          for port in (9555,9777,9999):
+              with urlopen('http://127.0.0.1:'+str(port)+'/json/version',timeout=5) as r:
+                  print('CDP_READY',port,json.load(r)['Browser'],flush=True)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=10000)
+              print('CDP_9999_ATTACHED',b.version,flush=True)
+          expected={
+              'detail_public_v13.py':'a5bd80a4102dd75912ec60dbd90a84f90616ffc4d0ff89dc4124be8c1f31f0bf',
+              'schema-only.sql':'1fd0af7747e014f1c1d1073a1ef1963415d93721eddab7e7f8eb541a83962d58',
+              'region-queue-v1.py':'4d17d3ef0c039d425e8fcfd37d7700c833b6368991c059177c1e9d84896a8b32',
+          }
+          for name,digest in expected.items():
+              dest=stage/name
+              if not dest.exists():
+                  dest.write_bytes(gzip.decompress(base64.b64decode((stage/(name+'.gz.b64')).read_text().strip(),validate=True)))
+              actual=hashlib.sha256(dest.read_bytes()).hexdigest()
+              assert actual==digest, 'SOURCE_MISMATCH '+name
+              if name.endswith('.py'): compile(dest.read_bytes(),str(dest),'exec')
+              print('SOURCE_VERIFIED',name,actual,flush=True)
+          def load(name,filename):
+              spec=importlib.util.spec_from_file_location(name,stage/filename)
+              mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod);return mod
+          public=load('v13_public','detail_public_v13.py')
+          assert callable(public.capture)
+          r=load('v13_region','region-queue-v1.py')
+          # Same effective initial queue limit as the V13 Windows runner.
+          r.MAX_RESULTS=400
+          db=stage/'place-research-v1.sqlite3'
+          c=sqlite3.connect(db)
+          try:
+              c.execute('PRAGMA foreign_keys=ON')
+              c.executescript((stage/'schema-only.sql').read_text(encoding='utf-8'))
+              with c:
+                  for d in r.DISTRICTS:
+                      for cat in r.CATEGORIES:
+                          r.seed_page(c,d,cat,1)
+              q=dict(c.execute('SELECT state,count(*) FROM collection_task GROUP BY state'))
+              counts={t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('place_identity','capture_response','search_page','place_detail_task')}
+              integrity=c.execute('PRAGMA quick_check').fetchone()[0]
+              fk=len(c.execute('PRAGMA foreign_key_check').fetchall())
+              tables=c.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+              assert q=={'PENDING':150} and not any(counts.values()) and integrity=='ok' and fk==0
+              print('NEW_DB_VERIFIED',json.dumps({'tables':tables,'queue':q,'records':counts,'integrity':integrity,'foreign_key_errors':fk,'districts':len(r.DISTRICTS),'categories':list(r.CATEGORIES),'scope_cap':400},ensure_ascii=False),flush=True)
+          finally:c.close()
+          source=base/'source'
+          targets={'detail_public_v13.py':source/'detail_public_v13.py','schema-only.sql':source/'schema-only.sql','region-queue-v1.py':source/'database-v1'/'region-queue-v1.py'}
+          destdb=base/'database-v1'/'place-research-v1.sqlite3'
+          assert not destdb.exists() and not any(p.exists() for p in targets.values())
+          (source/'database-v1').mkdir(exist_ok=True)
+          for name,dest in targets.items():os.link(stage/name,dest)
+          os.link(db,destdb)
+          print('STAGED_V13_MODULE_AND_FRESH_DB',flush=True)
+          print('COLLECTOR_NOT_STARTED no_provider_requests',flush=True)
+          PYCODE
