@@ -1,0 +1,62 @@
+name: Mac 9666 install and offline-test stop guard
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-9666-stop-guard-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666
+          path: guard9666
+      - name: Verify stop conditions offline and replace passive observer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          umask 077
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          LABEL=com.hitel.naverplace9666.passive-observer
+          DOMAIN="gui/$(id -u)"
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          SRC="$GITHUB_WORKSPACE/guard9666/naverplace-mac-9666/observe-public.py"
+          "$PY" -m py_compile "$SRC"
+          "$PY" -u "$SRC" --self-test
+          test -f "$TARGET/observe-public.py"
+          WAS_RUNNING=0
+          if launchctl print "$DOMAIN/$LABEL" > /dev/null 2>&1; then
+            if launchctl print "$DOMAIN/$LABEL" | grep -q 'state = running'; then WAS_RUNNING=1; fi
+            launchctl bootout "$DOMAIN/$LABEL"
+          fi
+          install -m 700 "$SRC" "$TARGET/observe-public.py.new"
+          mv "$TARGET/observe-public.py.new" "$TARGET/observe-public.py"
+          shasum -a 256 "$TARGET/observe-public.py"
+          echo "STOP_GUARD_INSTALLED"
+          if [ -e "$TARGET/data/observer-access-stop" ] || [ -e "$TARGET/data/worker-v3-stop.json" ] || [ -e "$HOME/HITEL-NaverPlace-mac/database-v1/site-probe-stop.json" ]; then
+            echo "STOP_MARKER_PRESERVED_NO_RESTART"
+          elif [ "$WAS_RUNNING" = 1 ]; then
+            # Only restore the previously running passive observer; no browser navigation.
+            OFFSET=0
+            if [ -f "$TARGET/observer.stdout.log" ]; then OFFSET=$(wc -l < "$TARGET/observer.stdout.log" | tr -d ' '); fi
+            launchctl bootstrap "$DOMAIN" "$PLIST"
+            for i in $(seq 1 12); do
+              if tail -n "+$((OFFSET+1))" "$TARGET/observer.stdout.log" | grep -q '^OBSERVER_READY '; then break; fi
+              sleep 1
+            done
+            tail -n "+$((OFFSET+1))" "$TARGET/observer.stdout.log" | grep '^OBSERVER_READY ' | tail -1
+            launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid ='
+          else
+            echo "PREVIOUSLY_STOPPED_NO_RESTART"
+          fi
+          "$PY" -u "$TARGET/collector-mac.py" status
