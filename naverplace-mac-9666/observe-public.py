@@ -58,7 +58,7 @@ def main():
     m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
     worker,_=m.modules()
     if not m.DB.is_file():raise RuntimeError("DB missing")
-    stopped=False; accepted=0
+    stopped=False; accepted=0; counts={"response":0,"finished":0,"json":0,"matched":0,"commits":0,"error":0}
     with sync_playwright() as pw:
         b=pw.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=10000)
         if len(b.contexts)!=1:raise RuntimeError("Expected isolated browser context")
@@ -74,11 +74,16 @@ def main():
                 f.write(reason+"\n");f.flush();os.fsync(f.fileno())
             emit("ACCESS_STOP",reason=reason,status=status)
         def on_response(r):
+            if scope(r.url) and r.request.resource_type in ("document","xhr","fetch"):
+                counts["response"]+=1
+                emit("RESPONSE_SEEN",kind=r.request.resource_type,status=r.status,content_type=r.headers.get("content-type","").split(";")[0])
             reason=stop_reason(r.status,r.url,r.request.resource_type)
             if reason:halt(reason,r.status)
         def on_finished(req):
             nonlocal accepted
             if stopped or STOP.exists() or not scope(req.url) or req.resource_type not in ("document","xhr","fetch"):return
+            counts["finished"]+=1
+            emit("REQUEST_FINISHED",kind=req.resource_type)
             try:
                 resp=req.response()
                 if not resp or not scope(resp.url):return
@@ -90,8 +95,10 @@ def main():
                     reason=stop_reason(resp.status,resp.url,req.resource_type,resp.text())
                     if reason:halt(reason,resp.status)
                     return
-                if "json" not in ctype:return
+                if "json" not in ctype:
+                    emit("NON_JSON_RESPONSE",content_type=ctype.split(";")[0]);return
                 body=resp.json()
+                counts["json"]+=1
                 reason=stop_reason(resp.status,resp.url,req.resource_type,body)
                 if reason:halt(reason,resp.status);return
                 rows=[]
@@ -99,14 +106,21 @@ def main():
                     if not isinstance(entry,dict) or entry.get("errors") or not isinstance(entry.get("data"),dict):continue
                     clean={k:worker.project(v) for k,v in entry["data"].items() if k in ROOTS}
                     if clean:rows.append({"data":clean})
-                if not rows or stopped or STOP.exists():return
+                if not rows:
+                    emit("JSON_NO_SUPPORTED_ROOT",entries=len(body) if isinstance(body,list) else 1);return
+                if stopped or STOP.exists():return
+                counts["matched"]+=1
+                emit("JSON_MATCHED",entries=len(rows))
                 # Temporary projected payload only, no retained raw capture file.
                 with tempfile.TemporaryDirectory(prefix="place9666-") as t:
                     f=Path(t)/"public-response.jsonl"
                     f.write_text(json.dumps({"event":"AJAX_BODY","status":200,"body":rows},ensure_ascii=False)+"\n",encoding="utf-8")
                     n=m.ingest(m.DB,f)
+                counts["commits"]+=1
                 accepted+=n;emit("SQL_COMMITTED",roots=n,total_roots=accepted)
-            except Exception as e:emit("INGEST_ERROR",type=type(e).__name__)
+            except Exception as e:
+                counts["error"]+=1
+                emit("INGEST_ERROR",type=type(e).__name__)
         context.on("response",on_response);context.on("requestfinished",on_finished)
         emit("OBSERVER_READY",pid=os.getpid(),port=9566,host=HOST,mode="passive",counts=m.status(m.DB)["counts"])
         last=time.monotonic()
@@ -116,7 +130,7 @@ def main():
             try:context.wait_for_event("page",timeout=3000)
             except PWTimeout:pass
             if time.monotonic()-last>=15:
-                emit("HEARTBEAT",roots=accepted);last=time.monotonic()
+                emit("HEARTBEAT",roots=accepted,stages=counts);last=time.monotonic()
         emit("OBSERVER_END",roots=accepted,restricted=stopped)
         return 2 if stopped else 0
 if __name__=="__main__":
