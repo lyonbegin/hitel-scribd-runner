@@ -1,0 +1,74 @@
+name: Mac 9999 isolated environment installation
+on:
+  push:
+    branches: [feature/naverplace-mac-9999]
+    paths: [.github/workflows/naverplace-9999-install-environment.yml]
+permissions: {}
+concurrency:
+  group: hitel-mac-9999-preflight
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 8
+    steps:
+      - name: Install separate environment and verify real CDP
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          BASE="$HOME/HITEL-NaverPlace-9999"
+          test ! -e "$BASE" || { echo "NEW_ROOT_ALREADY_EXISTS"; exit 2; }
+          if /usr/sbin/lsof -nP -iTCP:9999 -sTCP:LISTEN >/dev/null 2>&1; then echo "PORT_9999_OCCUPIED"; exit 2; fi
+          for port in 9555 9777; do
+            curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$port/json/version" | python3 -c 'import json,sys;print("EXISTING_CDP_BEFORE",json.load(sys.stdin)["Browser"])'
+          done
+          mkdir -p "$BASE"/{source,database-v1,logs,backup,chrome-profile}
+          if command -v python3.12 >/dev/null; then PY="$(command -v python3.12)"; else PY="$(command -v python3)"; fi
+          "$PY" -m venv "$BASE/.venv"
+          "$BASE/.venv/bin/python" --version
+          "$BASE/.venv/bin/python" -m pip install --disable-pip-version-check playwright==1.57.0
+          cat > "$BASE/start-chrome.sh" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          BASE="$(cd "$(dirname "$0")" && pwd)"
+          if /usr/sbin/lsof -nP -iTCP:9999 -sTCP:LISTEN >/dev/null 2>&1; then
+            echo "PORT_9999_ALREADY_LISTENING"
+            exit 2
+          fi
+          /usr/bin/open -na "Google Chrome" --args --remote-debugging-port=9999 --remote-debugging-address=127.0.0.1 --user-data-dir="$BASE/chrome-profile" --no-first-run --no-default-browser-check about:blank
+          SH
+          chmod 700 "$BASE/start-chrome.sh"
+          "$BASE/start-chrome.sh"
+          "$BASE/.venv/bin/python" -u - <<'PY'
+          import json, time, sqlite3, importlib.metadata
+          from urllib.request import urlopen
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          base=Path.home()/'HITEL-NaverPlace-9999'
+          for _ in range(100):
+              try:
+                  with urlopen('http://127.0.0.1:9999/json/version',timeout=2) as r:
+                      meta=json.load(r)
+                  break
+              except OSError:
+                  time.sleep(.2)
+          else: raise RuntimeError('CDP_NOT_READY')
+          print('NEW_CHROME_9999',meta['Browser'],flush=True)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=10000)
+              assert b.contexts
+              pages=[pg for ctx in b.contexts for pg in ctx.pages]
+              print('PLAYWRIGHT',importlib.metadata.version('playwright'),'CDP_CONNECTED',b.version,'pages',len(pages),flush=True)
+              # Disconnect Playwright on exit; leave the independently launched Chrome open.
+          db=sqlite3.connect(':memory:')
+          print('SQLITE_VERSION',sqlite3.sqlite_version,'INTEGRITY',db.execute('PRAGMA integrity_check').fetchone()[0])
+          db.close()
+          assert not list((base/'database-v1').glob('*.sqlite3'))
+          print('NEW_ENVIRONMENT_READY no_provider_navigation no_old_db_changes')
+          PY
+          for port in 9555 9777 9999; do
+            curl --noproxy '*' -fsS --max-time 5 "http://127.0.0.1:$port/json/version" | python3 -c 'import json,sys;print("CDP_AFTER",sys.argv[1],json.load(sys.stdin)["Browser"])' "$port"
+          done
