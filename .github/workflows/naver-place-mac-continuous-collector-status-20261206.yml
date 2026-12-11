@@ -26,6 +26,24 @@ jobs:
           DOMAIN="gui/$(id -u)"
           if ! launchctl print "$DOMAIN" >/dev/null 2>&1; then DOMAIN="user/$(id -u)"; fi
           launchctl print "$DOMAIN/com.hitel.naverplace.live-collector" >/dev/null
+          echo "SCOPE_300_READ_ONLY_SOURCE_AUDIT"
+          "$PY" - "$DIR" <<'SCOPE300'
+          import re,sqlite3,sys,json
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          pat=re.compile(r'(?<!\d)300(?!\d)|USER_SCOPE_MAX|MAX_(?:ROWS|ITEMS|RESULTS|PAGES|TOTAL|OFFSET)|max_(?:rows|items|results|pages|total|offset)',re.I)
+          for q in sorted(p.glob("*.py")):
+              lines=q.read_text(errors="replace").splitlines()
+              hits=[i for i,line in enumerate(lines) if pat.search(line)]
+              print("SCOPE_SOURCE_FILE",q.name,"lines",len(lines),"matches",len(hits))
+              for i in hits:
+                  print("SCOPE_CODE",q.name,i+1,lines[i][:400])
+          with sqlite3.connect((p/"place-research-v1.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=10) as db:
+              for row in db.execute("SELECT task_id,state,attempt_count,last_error,updated_at FROM collection_task WHERE last_error LIKE 'USER_SCOPE_MAX%' ORDER BY task_id"):
+                  print("SCOPE_DB_ROW",json.dumps(row,ensure_ascii=False))
+              for row in db.execute("SELECT type,name,sql FROM sqlite_master WHERE type IN ('table','trigger','view') AND sql IS NOT NULL"):
+                  if pat.search(row[2]): print("SCOPE_DB_DEFINITION",row[0],row[1],row[2][:600])
+          SCOPE300
           echo "STATUS_REVISION_20261206H_VERIFY_PAGINATION_PATCH"
           echo "LOCK_OWNER_DIAGNOSTIC"
           /usr/sbin/lsof -nP "$DIR/place-db-writer.lock" || true
