@@ -1,0 +1,41 @@
+name: Four Mac collector status
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'dashboard/collect_status.py'
+      - '.github/workflows/collector-dashboard.yml'
+permissions:
+  contents: write
+concurrency:
+  group: collector-dashboard-status
+  cancel-in-progress: false
+jobs:
+  sample:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner'
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read current collector statuses on Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          python3 -m py_compile dashboard/collect_status.py
+          python3 dashboard/collect_status.py "$out"
+          git fetch --no-tags origin collector-live-status
+          work="$(mktemp -d)"
+          rmdir "$work"
+          git worktree add --detach "$work" FETCH_HEAD
+          trap 'git worktree remove --force "$work" || true; rm -rf "$out"' EXIT
+          mkdir -p "$work/dashboard"
+          cp "$out/status.json" "$out/README.md" "$work/dashboard/"
+          git -C "$work" add dashboard/status.json dashboard/README.md
+          git -C "$work" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Refresh four collector status snapshot"
+          git -C "$work" push origin HEAD:collector-live-status
+          cat "$out/README.md" >> "$GITHUB_STEP_SUMMARY"
