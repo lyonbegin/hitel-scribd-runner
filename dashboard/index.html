@@ -3,7 +3,7 @@
 <style>
 :root{font-family:system-ui,-apple-system,"Noto Sans KR",sans-serif;color:#152237;background:#f3f6fa;font-size:15px}*{box-sizing:border-box}body{margin:0}.wrap{max-width:1150px;margin:auto;padding:32px 22px}header{display:flex;align-items:center;justify-content:space-between;gap:18px;flex-wrap:wrap}h1{font-size:30px;margin:5px 0 8px;letter-spacing:-1px}h2{font-size:20px;margin:0}.muted{color:#64748b;font-size:13px}.actions{display:flex;gap:8px;flex-wrap:wrap}button,a.button{font:inherit;font-weight:650;border:1px solid #cbd5e1;border-radius:9px;padding:10px 16px;cursor:pointer;text-decoration:none;color:#18334b;background:white}button.primary{background:#113b67;color:white;border-color:#113b67}button:disabled{opacity:.55;cursor:wait}.summary{display:flex;gap:10px;margin:24px 0;flex-wrap:wrap}.chip{background:white;border:1px solid #dbe3eb;border-radius:8px;padding:10px 14px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.card{background:white;border:1px solid #d9e2ed;border-radius:13px;padding:20px;box-shadow:0 3px 9px #12345609}.head{display:flex;align-items:center;justify-content:space-between;gap:10px}.badge{display:inline-block;border-radius:30px;padding:4px 10px;font-size:12px;font-weight:700;background:#e2e8f0;color:#475569}.RUNNING{background:#d9f6e6;color:#086738}.IDLE{background:#fef3c7;color:#855900}.ERROR,.STOPPED,.BLOCKED{background:#ffe4e4;color:#ad2020}.STALE,.DEGRADED,.RECOVERING{background:#ffebcf;color:#a54e00}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin:14px 0}.metric{background:#f7f9fc;border-radius:8px;padding:10px}.metric span{display:block;color:#65758a;font-size:12px;overflow-wrap:anywhere}.metric strong{font-size:22px;font-variant-numeric:tabular-nums}dl{margin:14px 0 0}dl div{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-top:1px solid #ebeff5}dt{color:#67768a;font-size:13px}dd{margin:0;text-align:right;overflow-wrap:anywhere;font-size:13px}details{margin:12px 0}summary{cursor:pointer;font-weight:600;color:#365779;font-size:13px}footer{margin-top:20px;line-height:1.6}.warn{padding:10px 14px;border-radius:8px;background:#fff0d1;color:#815500;margin:15px 0}.hide{display:none}@media(max-width:700px){.grid{grid-template-columns:1fr}.wrap{padding:20px 12px}}
 </style></head>
-<body><main class="wrap"><header><div><div class="muted">MAC · 운영 모니터링</div><h1>수집기 통합 현황</h1><div class="muted" id="time" aria-live="polite">상태 조회 중</div></div><div class="actions"><button id="refresh" class="primary">↻ 맥 실시간 새로고침</button><button id="disconnect" class="hide">GitHub 연결 해제</button></div></header><section id="auth" class="card hide" style="margin-top:16px"><h2>GitHub 연결 (탭당 최초 1회)</h2><p>맥 재조회 실행 권한이 필요한 GitHub Pages입니다. <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">세부 권한 토큰 만들기</a>에서 <strong>lyonbegin/hitel-scribd-runner</strong> 저장소만 선택하고 Actions 읽기·쓰기, Contents 읽기를 부여해 주십시오. 토큰은 이 브라우저 탭의 세션에만 보관되며 GitHub API에만 전송됩니다.</p><form id="connect"><input id="token" type="password" autocomplete="off" required placeholder="GitHub 토큰" style="width:min(100%,360px);padding:10px;border:1px solid #cbd5e1;border-radius:8px;margin-right:8px"><button class="primary" type="submit">연결 및 실시간 재조회</button></form></section><div id="warning" class="warn hide" role="status"></div><div id="summary" class="summary"></div><section id="cards" class="grid"></section><footer class="muted">새로고침은 GitHub Actions를 호출하여 맥에서 네 시스템의 상태를 다시 조회한 뒤, 해당 요청 UUID의 결과로 화면 전체를 교체합니다. 이 페이지는 이전 스냅샷을 새 조회 결과로 표시하지 않습니다. 별도 서버 및 Railway를 사용하지 않습니다.</footer></main>
+<body><main class="wrap"><header><div><div class="muted">MAC · 운영 모니터링</div><h1>수집기 통합 현황</h1><div class="muted" id="time" aria-live="polite">상태 조회 중</div></div><div class="actions"><button id="refresh" class="primary">↻ 맥 실시간 새로고침</button></div></header><div id="warning" class="warn hide" role="status"></div><div id="summary" class="summary"></div><section id="cards" class="grid"></section><footer class="muted">맥 실시간 새로고침은 네 수집기의 최신 상태를 조회하고 화면 전체를 교체합니다. 연결이 끊겼을 때에는 이전 저장 자료를 참고용으로 표시합니다.</footer></main>
 <script>
 const raw='https://raw.githubusercontent.com/lyonbegin/hitel-scribd-runner/collector-live-status/dashboard/status.json';
 const labels={RUNNING:'실행 중',IDLE:'대기 / 작업 간 전환',STOPPED:'중지',ERROR:'오류',BLOCKED:'접근 제한',STALE:'상태 지연',DEGRADED:'일부 이상',RECOVERING:'복구 진행 중',UNKNOWN:'확인 불가'};
@@ -19,39 +19,17 @@ for(const [k,v] of Object.entries(data)){if(typeof v!=='number')continue;const m
 const dl=e('dl');field(dl,'수집기 heartbeat',fmtTime(p.worker?.time));field(dl,'수집기 세부 상태',p.worker?.state);field(dl,'왓치독 heartbeat',fmtTime(p.watchdog?.time));field(dl,'왓치독 프로세스',p.watchdog?.process_live?'실행 중':'중지 / 미확인');for(const [k,v] of Object.entries(p.services||{}))field(dl,({collector:'수집기',watchdog:'왓치독',legacy_collector:'이전 방식 수집기(참고)',search:'검색',ingest:'적재'}[k]||k)+' 서비스',v.running?'실행 중':'중지');for(const [k,v] of Object.entries(p.recovery||{}))if(v!==null&&v!==undefined)field(dl,({decision:'복구 판정',result:'복구 결과',phase:'복구 단계',reason:'복구 사유',recent_technical_faults:'최근 연속 기술 오류'}[k]||'복구 '+k),v);if(p.search_health)field(dl,'Scribd 검색',labels[p.search_health]);if(p.ingest_health)field(dl,'Scribd 적재',labels[p.ingest_health]);if(p.detail_stream?.worker)field(dl,'현재 상세·기본 수집 스트림',p.detail_stream.worker.state);if(p.legacy_worker)field(dl,'이전 수집기 마지막 heartbeat',fmtTime(p.legacy_worker.time));if(p.database?.error)field(dl,'DB',p.database.error);card.append(dl);
 if(p.progress?.length){const prog=e('dl');for(const item of p.progress)field(prog,(names[item.metric]||item.metric)+' 마지막 증가',fmtTime(item.last_increase_at));card.append(prog)}if(p.warnings?.length){const warn=e('div',p.warnings.join(' · '),'warn');card.append(warn)}const queues={...(p.database?.queues||{}),...(p.queue&&Object.keys(p.queue).length?{monitor_queue:p.queue}:{}),...(p.detail_queue&&Object.keys(p.detail_queue).length?{monitor_detail:p.detail_queue}:{})};if(Object.keys(queues).length){const details=e('details');details.append(e('summary','작업 상태 및 실패 건수 (펼치기)'));const q=e('dl');for(const [k,vs] of Object.entries(queues))field(q,names[k]||k,Object.entries(vs).map(([a,b])=>a+' '+Number(b).toLocaleString('ko-KR')).join(' · '));details.append(q);card.append(details)}$('cards').append(card)}
 }
-const api='https://api.github.com/repos/lyonbegin/hitel-scribd-runner';
-const key='hitel-collector-dashboard-session-token';
-let token='';try{token=sessionStorage.getItem(key)||''}catch{}
-let busy=false,latestSample=null;const delay=ms=>new Promise(r=>setTimeout(r,ms));
-function message(s){$('warning').classList.remove('hide');$('warning').textContent=s}
-function authView(){ $('auth').classList.toggle('hide',!!token);$('disconnect').classList.toggle('hide',!token)}
-function forget(){token='';try{sessionStorage.removeItem(key)}catch{};$('token').value='';authView()}
-async function gh(path,options={}){return fetch(api+path,{...options,cache:'no-store',headers:{Accept:'application/vnd.github+json',Authorization:'Bearer '+token,'X-GitHub-Api-Version':'2022-11-28',...options.headers},signal:AbortSignal.timeout(20000)})}
-async function backup(){try{const r=await fetch(raw+'?t='+Date.now(),{cache:'no-store',signal:AbortSignal.timeout(8000)});if(r.ok){const d=await r.json();render(d);latestSample=d.sampled_at;message('이전 자동 저장 스냅샷 · 실시간 재조회 전입니다.')}}catch{message('이전 스냅샷을 불러오지 못했습니다.')}}
-async function refresh(){
- if(busy)return;if(!token){authView();$('token').focus();message('GitHub 연결 후 버튼 한 번으로 맥에서 새로 조회할 수 있습니다.');return}
- const button=$('refresh');busy=true;button.disabled=true;$('disconnect').disabled=true;button.textContent='맥 조회 요청 중…';message('맥 실행기에 네 수집기의 새 조회를 요청합니다.');
- try{
-  const rid=crypto.randomUUID();const requested=Date.now();
-  const dispatch=await gh('/actions/workflows/collector-dashboard.yml/dispatches',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ref:'main',inputs:{request_id:rid}})});
-  if(!dispatch.ok){if([401,403].includes(dispatch.status))forget();throw Error('GitHub 실행 요청 HTTP '+dispatch.status)}
-  button.textContent='맥 응답 대기 중…';const deadline=Date.now()+180000;
-  for(;;){
-   if(Date.now()>deadline)throw Error('맥 응답 시간 초과 · 실행기 또는 Actions 대기열 확인 필요');
-   const response=await gh('/contents/dashboard/requests/'+encodeURIComponent(rid)+'.json?ref=collector-live-status&t='+Date.now(),{headers:{Accept:'application/vnd.github.raw+json'}});
-   if(response.ok){
-    const d=await response.json();
-    if(d.request_id!==rid||d.schema!==1||!Array.isArray(d.projects)||d.projects.map(x=>x.id).sort().join(',')!=='kyobo,land,place,scribd'||!Number.isFinite(Date.parse(d.sampled_at)))throw Error('조회 결과 식별자 또는 형식 불일치');
-    if(Date.parse(d.sampled_at)<requested-10000||(latestSample&&Date.parse(d.sampled_at)<Date.parse(latestSample)))throw Error('과거 조회 결과가 반환되었습니다.');
-    render(d);latestSample=d.sampled_at;$('time').textContent='맥 실시간 조회 완료: '+fmtTime(d.sampled_at)+' (KST) · 요청 '+rid.slice(0,8);return
-   }
-   if(response.status!==404){if([401,403].includes(response.status))forget();throw Error('상태 응답 HTTP '+response.status)}
-   message('맥 조회 요청 접수 · 새 결과 대기 중 ('+Math.floor((Date.now()-requested)/1000)+'초, '+rid.slice(0,8)+')');await delay(2500);
-  }
- }catch(err){message('실시간 재조회 실패: '+err.message+(latestSample?' · 아래는 이전 조회 결과입니다.':' · 현재 상태를 확인하지 못했습니다.'))}
- finally{busy=false;button.disabled=false;$('disconnect').disabled=false;button.textContent='↻ 맥 실시간 새로고침'}
-}
-$('connect').onsubmit=ev=>{ev.preventDefault();if(busy)return;token=$('token').value.trim();if(!token)return;try{sessionStorage.setItem(key,token)}catch{};$('token').value='';authView();refresh()};
-$('disconnect').onclick=()=>{forget();message('GitHub 연결 해제 · 이전 결과는 참고용입니다.')};
-$('refresh').onclick=refresh;authView();(async()=>{await backup();if(token)refresh()})();
+const endpointConfig='https://raw.githubusercontent.com/lyonbegin/hitel-scribd-runner/collector-live-status/dashboard/live-endpoint.json';
+let busy=false,latestSample=null;
+function msg(s){$('warning').classList.remove('hide');$('warning').textContent=s}
+async function getJSON(url,timeout=12000){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(timeout)});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
+async function backup(){try{const d=await getJSON(raw+'?t='+Date.now());if(!latestSample||Date.parse(d.sampled_at)>=Date.parse(latestSample)){render(d);latestSample=d.sampled_at}msg('이전 자동 저장 스냅샷 · 실시간 응답이 아닙니다.')}catch{msg('상태 조회 불가')}}
+async function refresh(){if(busy)return;busy=true;const button=$('refresh');button.disabled=true;button.textContent='맥 조회 중…';msg('맥에서 네 수집기의 최신 상태를 조회하고 있습니다.');
+try{const config=await getJSON(endpointConfig+'?t='+Date.now());const endpoint=new URL(config.url);if(endpoint.protocol!=='https:'||!endpoint.hostname.endsWith('.trycloudflare.com')||endpoint.username||endpoint.password)throw Error('INVALID_ENDPOINT');
+const rid=crypto.randomUUID();const r=await fetch(endpoint.origin+'/api/status?request_id='+encodeURIComponent(rid),{cache:'no-store',signal:AbortSignal.timeout(65000)});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();
+if(d.schema!==1||d.request_id!==rid||!Array.isArray(d.projects)||d.projects.map(p=>p.id).sort().join(',')!=='kyobo,land,place,scribd'||!Number.isFinite(Date.parse(d.sampled_at)))throw Error('응답 불일치');
+render(d);latestSample=d.sampled_at;$('time').textContent='맥 실시간 조회 완료: '+fmtTime(d.sampled_at)+' (KST) · 요청 '+rid.slice(0,8);
+}catch(e){await backup();msg('맥 실시간 연결 확인 필요 · 아래는 이전 저장 상태입니다. ('+e.message+')')}
+finally{busy=false;button.disabled=false;button.textContent='↻ 맥 실시간 새로고침'}}
+$('refresh').onclick=refresh;refresh();
 </script></body></html>
