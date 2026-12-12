@@ -1,0 +1,66 @@
+name: V14 visible page adapter Mac install and regression
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-v14-visible-test-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  v14:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-v14
+          path: v14
+      - name: Install V14 from verified original and run isolated browser regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          SRC="$ROOT/source-v13-ccf055c6b23a"
+          DST="$ROOT/source-v14-visible-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - "$SRC" "$DST" "$GITHUB_WORKSPACE/v14/naverplace-v14/pcmap_visible_v14.py" <<'PY'
+          import hashlib,os,shutil,sys,tempfile
+          from pathlib import Path
+          src,dst,adapter=map(Path,sys.argv[1:])
+          assert not dst.exists()
+          with tempfile.TemporaryDirectory(dir=dst.parent) as t:
+              stage=Path(t)/"source";stage.mkdir()
+              for line in (src/"SOURCE_SHA256.txt").read_text().splitlines():
+                  h,rel=line.split("  ",1)
+                  p=src/rel
+                  assert hashlib.sha256(p.read_bytes()).hexdigest()==h
+                  q=stage/rel;q.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,q)
+              for name in ("SOURCE_SHA256.txt","schema-only.sql"):shutil.copy2(src/name,stage/name)
+              shutil.copy2(adapter,stage/adapter.name)
+              compile(adapter.read_bytes(),str(adapter),"exec")
+              os.replace(stage,dst)
+          print("V14_INSTALLED",dst)
+          print("V14_SHA256",hashlib.sha256(adapter.read_bytes()).hexdigest())
+          PY
+          cd "$DST"
+          "$PY" -u windows_client.py verify-source
+          TRIAL="$(mktemp -d "$ROOT/v14-fixture-XXXXXXXX")"
+          "$PY" -u pcmap_visible_v14.py --self-test --db "$TRIAL/fixture.sqlite3"
+      - name: Inspect already open public PCMAP page once and verify isolated SQL
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v14-visible-20261212"
+          TRIAL="$(mktemp -d "$ROOT/v14-visible-XXXXXXXX")"
+          "$PY" -u pcmap_visible_v14.py --current-page --port 9566 --db "$TRIAL/place-research-v1.sqlite3"
+          echo V14_EXISTING_PAGE_INSPECTION_COMPLETE
+          echo NO_NEW_PROVIDER_NAVIGATION_OR_PRODUCTION_DB_WRITE
