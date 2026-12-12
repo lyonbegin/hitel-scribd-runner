@@ -1,0 +1,57 @@
+name: Mac list and detail execution status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-list-detail-status-20261212.yml]
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Inspect current process, queue, and already-open tab
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          date '+MAC_TIME %Y-%m-%d %H:%M:%S %z'
+          launchctl print "gui/$(id -u)/com.hitel.naverplace9666.passive-observer" 2>/dev/null | grep -E 'state =|pid =|last exit code =' || true
+          "$PY" -u - <<'PY'
+          import subprocess,re,json,sqlite3,importlib.util
+          from pathlib import Path
+          from urllib.parse import urlsplit,parse_qs
+          from playwright.sync_api import sync_playwright
+          home=Path.home();root=home/"HITEL-NaverPlace-9666";original=home/"HITEL-NaverPlace-mac/database-v1"
+          names=("observe-public.py","import-visible-list.py","collector-v1.py","original-windows-run.py","windows_run.py","direct-sql-v10.py","direct-sql-v8.py","place-controller-v1.py")
+          rows=[]
+          for line in subprocess.check_output(["ps","-axo","pid=,command="],text=True).splitlines():
+              parts=line.strip().split(None,1)
+              if len(parts)==2 and re.search(r"python",parts[1],re.I):
+                  found=[n for n in names if re.search(r"(?:^|[/ ])"+re.escape(n)+r"(?:$| )",parts[1])]
+                  if found:rows.append({"pid":parts[0],"scripts":found})
+          print("ACTIVE_SCRIPTS",json.dumps(rows))
+          for db in (root/"data/place-research-v1.sqlite3",original/"place-research-v1.sqlite3"):
+              if not db.is_file():continue
+              with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=5) as c:
+                  tables={r[0] for r in c.execute("select name from sqlite_master where type='table'")}
+                  counts={t:c.execute("select count(*) from "+t).fetchone()[0] for t in ("place_identity","search_page","capture_response","place_detail_section","collection_task","place_detail_task") if t in tables}
+                  queues={t:dict(c.execute("select state,count(*) from "+t+" group by state")) for t in ("collection_task","place_detail_task") if t in tables and "state" in {r[1] for r in c.execute("pragma table_info("+t+")")}}
+                  print("DB_STATE",json.dumps({"location":str(db.relative_to(home)),"counts":counts,"queues":queues,"integrity":c.execute("pragma quick_check").fetchone()[0]}))
+          marks=[root/"data/observer-access-stop",root/"data/worker-v3-stop.json",original/"site-probe-stop.json"]
+          print("STOP_MARKERS",json.dumps({m.name:m.exists() for m in marks}))
+          spec=importlib.util.spec_from_file_location("guard",root/"observe-public.py")
+          g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+          with sync_playwright() as p:
+              try:b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=5000)
+              except Exception as e:print("CDP_UNAVAILABLE",type(e).__name__);raise SystemExit(0)
+              for c in b.contexts:
+                  for page in c.pages:
+                      u=urlsplit(page.url)
+                      if u.hostname!=g.HOST:continue
+                      status=page.evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus??0")
+                      print("PUBLIC_TAB",json.dumps({"path":u.path if u.path in ("/restaurant/list","/place/list","/hospital/list") else "[other public page]","query":parse_qs(u.query).get("query",[]),"http":status,"rendered_guard":g.stop_reason(status,page.url,"document") or g.rendered_reason(page),"frames":len(page.frames)},ensure_ascii=False))
+          PY
+          tail -n 8 "$TARGET/observer.stdout.log" || true
