@@ -1,0 +1,174 @@
+name: V13 static asset fix and scoped browser regression
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-v13-static-assets-fix-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Restore exact original callback and verify changes against original
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          ORIGINAL="$ROOT/source-v13-ccf055c6b23a"
+          SCOPED="$ROOT/source-v13-pcmap-scope-20261212"
+          DEST="$ROOT/source-v13-static-assets-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          (cd "$ORIGINAL"; "$PY" -u windows_client.py verify-source)
+          (cd "$SCOPED"; "$PY" -u windows_client.py verify-source)
+          "$PY" -u - "$ORIGINAL" "$SCOPED" "$DEST" <<'PY'
+          import ast, hashlib, os, shutil, tempfile, sys
+          from pathlib import Path
+          original,scoped,dest=map(Path,sys.argv[1:])
+          assert not dest.exists()
+          with tempfile.TemporaryDirectory(dir=dest.parent) as d:
+              stage=Path(d)/"source";stage.mkdir()
+              rows=[line.split("  ",1) for line in (scoped/"SOURCE_SHA256.txt").read_text().splitlines()]
+              for h,rel in rows:
+                  p=scoped/rel
+                  assert hashlib.sha256(p.read_bytes()).hexdigest()==h,rel
+                  q=stage/rel;q.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,q)
+              shutil.copy2(scoped/"schema-only.sql",stage/"schema-only.sql")
+              rel="database-v1/collector-windows-v5.py"
+              old=(original/rel).read_text()
+              anchor='ALLOWED={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}'
+              assert old.count(anchor)==1
+              restored=old.replace(anchor,'ALLOWED={"pcmap.place.naver.com"}',1)
+              (stage/rel).write_text(restored)
+              def cls(text):
+                  return next(x for x in ast.parse(text).body if isinstance(x,ast.ClassDef) and x.name=="Browser")
+              assert ast.dump(cls(old))==ast.dump(cls(restored))
+              print("ORIGINAL_BROWSER_CLASS_EXACT")
+              def fn(text,name):
+                  return next(x for x in ast.parse(text).body if isinstance(x,ast.FunctionDef) and x.name==name)
+              assert ast.dump(fn(old,"commit"))==ast.dump(fn(restored,"commit"))
+              print("ORIGINAL_COMMIT_EXACT")
+              main=(stage/"windows_run.py").read_text()
+              oldmain=(original/"windows_run.py").read_text()
+              for name in ("capture_list","matching","wait_until","run"):
+                  assert ast.dump(fn(main,name))==ast.dump(fn(oldmain,name)),name
+              print("ORIGINAL_QUEUE_LIST_WAIT_EXACT")
+              # Record only host and resource category when enforcing the existing
+              # single-host boundary; never inspect the rejected request body or fetch it.
+              p=stage/"category_routes_v5.py"
+              s=p.read_text()
+              original_check="    if not same_host(url):return False\n    return resource_type!='document' or document_allowed(url)"
+              assert s.count(original_check)==1
+              s=s.replace(original_check,"\n".join([
+                  "    if same_host(url):",
+                  "        return resource_type!='document' or document_allowed(url)",
+                  "    u=urlsplit(url)",
+                  "    return (u.scheme=='https' and u.netloc.lower() in {'g-place.pstatic.net','ncpt.naver.com','ntm.pstatic.net','ssl.pstatic.net'} and resource_type in {'script','stylesheet','image','font'})",
+              ]),1)
+              anchor="        if allow_request(route.request.url,route.request.resource_type):\n            route.continue_()"
+              assert s.count(anchor)==1
+              s=s.replace(anchor,"\n".join([
+                  "        if allow_request(route.request.url,route.request.resource_type) and (same_host(route.request.url) or route.request.method in ('GET','HEAD')):",
+                  "            if not same_host(route.request.url):",
+                  "                print('BROWSER_STATIC_ALLOWED host='+str(urlsplit(route.request.url).hostname)+' kind='+route.request.resource_type,flush=True)",
+                  "            route.continue_()",
+              ]),1)
+              anchor="        else:\n            route.abort('blockedbyclient')"
+              assert s.count(anchor)==1
+              s=s.replace(anchor,"        else:\n            print('SCOPE_EXCLUDED_REQUEST host='+str(urlsplit(route.request.url).hostname)+' kind='+route.request.resource_type,flush=True)\n            route.abort('blockedbyclient')",1)
+              p.write_text(s)
+              out=[]
+              for _,rel in rows:
+                  q=stage/rel
+                  compile(q.read_bytes(),str(q),"exec")
+                  out.append(hashlib.sha256(q.read_bytes()).hexdigest()+"  "+rel)
+              (stage/"SOURCE_SHA256.txt").write_text("\n".join(out)+"\n")
+              os.replace(stage,dest)
+          print("MINIMAL_RESTORE_INSTALLED",dest)
+          print("DATA_SCOPE_RETAINED PCMAP_ONLY; native static resources allowed")
+          PY
+          cd "$DEST"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import category_routes_v5 as r
+          from types import SimpleNamespace as N
+          for h in ('g-place.pstatic.net','ncpt.naver.com','ntm.pstatic.net','ssl.pstatic.net'):
+              assert r.allow_request('https://'+h+'/fixture.js','script')
+              assert r.allow_request('https://'+h+'/fixture.css','stylesheet')
+              for kind in ('xhr','fetch','document','websocket'):
+                  assert not r.allow_request('https://'+h+'/fixture',kind)
+          assert not r.allow_request('https://pcmap-api.place.naver.com/graphql','fetch')
+          assert not r.allow_request('https://map.naver.com/p/search/x','document')
+          assert not r.allow_request('http://g-place.pstatic.net/a.js','script')
+          assert not r.allow_request('https://g-place.pstatic.net.example.org/a.js','script')
+          assert r.allow_request('https://pcmap.place.naver.com/place/list','document')
+          events=[]
+          handler=r.guard_page(N(route=lambda pattern,fn:None))
+          for method,kind,allowed in [('GET','script',True),('POST','script',False),('GET','fetch',False)]:
+              events.clear()
+              handler(N(request=N(url='https://g-place.pstatic.net/a.js',method=method,resource_type=kind),continue_=lambda:events.append('allow'),abort=lambda reason:events.append('block')))
+              assert events==['allow' if allowed else 'block']
+          print("STATIC_RESOURCE_BOUNDARY_TEST_OK",flush=True)
+          PY
+          "$PY" -u windows_run.py --self-test
+          "$PY" -u windows_run.py --browser-test
+          echo ORIGINAL_REGRESSION_OK
+      - name: Compare one real PCMAP search, retaining exact original parser and host boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v13-static-assets-20261212"
+          "$PY" -u - <<'PY'
+          import tempfile,sqlite3,json,sys
+          from pathlib import Path
+          import windows_run as wr
+          import windows_client as wc
+          import category_routes_v5 as routes
+          home=Path.home();root=home/"HITEL-NaverPlace-9999"
+          marks=[root/"database-v1/site-probe-stop.json",home/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json",home/"HITEL-NaverPlace-9666/data/observer-access-stop",home/"HITEL-NaverPlace-9666/data/worker-v3-stop.json"]
+          if any(x.exists() for x in marks):
+              print("EXISTING_STOP_PRESERVED")
+              sys.exit(2)
+          db=Path(tempfile.mkdtemp(prefix="static-assets-check-",dir=root))/"place-research-v1.sqlite3"
+          wc.init(db);m=wr.configure(db)
+          assert m.ALLOWED=={"pcmap.place.naver.com"}
+          key=m.region.key("11110","호텔",1)
+          with sqlite3.connect(db) as c:
+              c.execute("DELETE FROM collection_task WHERE task_id!=?",(key,))
+              assert c.execute("SELECT count(*) FROM collection_task").fetchone()[0]==1
+          print("MATCHED_WINDOWS_QUERY 서울 종로구 가회동 호텔 offset=1",flush=True)
+          print("SCRATCH_DB",db,flush=True)
+          # A single initial navigation only: no repeated page clicks when
+          # the required in-scope response has not arrived. The installed
+          # original pagination function is unchanged; this is a run limit.
+          capture_list=wr.capture_list
+          def bounded_list(g,frame,scope,page_number,inspect=None):
+              assert page_number==1
+              return wr.wait_until(g,lambda:wr.matching(g,scope),timeout=20,label="INITIAL_SCOPED_RESPONSE",inspect=inspect) or []
+          wr.capture_list=bounded_list
+          original_detail=wr.detail_page
+          def one(c,m,g,frame,sid,seq,event):
+              group=event["value"]["businesses"];rows=group["items"]
+              report=original_detail(c,m,g,frame,sid,seq,dict(event,value=dict(event["value"],businesses=dict(group,items=rows[:1]))))
+              print("ONE_DETAIL_REPORT",report,flush=True)
+              if len(rows)>1:raise wr.DetailPageIncomplete("BOUNDED_ONE_DETAIL")
+              return report
+          wr.detail_page=one
+          try:
+              wr.run(db,1,9566)
+          except wr.DetailPageIncomplete as exc:
+              if str(exc)!="BOUNDED_ONE_DETAIL":raise
+              print("ONE_DETAIL_TEST_BOUND_REACHED")
+          finally:
+              with sqlite3.connect(db) as c:
+                  tables=("place_identity","search_page","search_page_member","capture_response","place_detail_section")
+                  print("STATIC_FIX_ACTUAL_COUNTS",json.dumps({t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}),flush=True)
+                  print("INTEGRITY",c.execute("PRAGMA quick_check").fetchone()[0])
+                  print("FK_ERRORS",len(c.execute("PRAGMA foreign_key_check").fetchall()))
+          PY
