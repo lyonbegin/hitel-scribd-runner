@@ -14,18 +14,25 @@ jobs:
       - shell: bash
         run: |
           "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
-          import pathlib,os,json,subprocess,inspect,sys
+          import pathlib,sqlite3,json,os,collections
           root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
-          for n in ['start-chrome.sh','run-local.sh']:
-              p=root/n;print('SCRIPT_BEGIN',n);print(p.read_text());print('SCRIPT_END',n)
-          print('PROCESS_9999')
-          for l in subprocess.check_output(['ps','-axo','pid=,ppid=,command='],text=True).splitlines():
-              if '--remote-debugging-port=9999' in l and 'Google Chrome' in l and 'Helper' not in l:
-                  print(l[:1200])
-          sys.path.insert(0,str(root/'source-v13-windows-exact-original-20261212'))
-          import windows_run as w
-          print('WRITER_LOCK_BEGIN');print(inspect.getsource(w.writer_lock));print('WRITER_LOCK_END')
-          print('RUN_RECOVERY_LINES')
-          for l in inspect.getsource(w.run).splitlines():
-              if any(v in l for v in ('recover_region_jobs','writer_lock','AccessStop','finally','check_stop')):print(l)
+          for base in ['detail-stream-v1','diagnostics','logs','monitor-v1','database-v1']:
+              d=root/base
+              print('DIRECTORY',base)
+              for p in sorted(d.rglob('*')):
+                  if p.is_file() and not p.name.endswith(('.sqlite3-wal','.sqlite3-shm')) and ('backup' not in p.name and '-before-' not in p.name and '-recovery-' not in p.name):
+                      print('FILE',str(p.relative_to(root)),p.stat().st_size)
+          d=root/'detail-stream-v1'
+          events=[json.loads(x) for x in (d/'events.jsonl').read_text().splitlines() if x.strip()]
+          print('COUNTS',collections.Counter(x['event'] for x in events))
+          out=[x for x in events if x['event']=='RESPONSE_NO_DETAIL']
+          print('EXCLUDED_FIRST_146_ROOTS',collections.Counter(tuple(x.get('roots',[])) for x in out[:146]))
+          print('EXCLUDED_FIRST_146_RANGE',out[0]['time'],out[145]['time'] if len(out)>=146 else None)
+          for db in [d/'place-detail-stream.sqlite3',root/'database-v1/place-research-v1.sqlite3']:
+              with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+                  print('DB',db.name)
+                  for (table,) in c.execute("select name from sqlite_master where type='table'"):
+                      if table in ('detail_event','capture_response') or 'response' in table:
+                          print('SCHEMA',table,c.execute("pragma table_info("+table+")").fetchall())
+                          print('ROW_COUNT',table,c.execute("select count(*) from "+table).fetchone()[0])
           PY
