@@ -1,0 +1,54 @@
+name: Verify live Place detail diagnostic evidence without exporting response content
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-diagnostic-verify-20261212.yml]
+permissions: {}
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,time,gzip,hashlib,collections,datetime,sqlite3
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          d=root/'diagnostics/detail-v1'
+          deadline=time.monotonic()+155
+          events=[];p=None
+          while time.monotonic()<deadline:
+              files=sorted(d.glob('*/events.jsonl'),key=lambda v:v.stat().st_mtime,reverse=True)
+              if files:
+                  p=files[0];events=[]
+                  for l in p.read_text().splitlines():
+                      try:events.append(json.loads(l))
+                      except ValueError:pass
+                  n=collections.Counter(e.get('event') for e in events)
+                  if n['DETAIL_VERIFICATION_TIMEOUT'] or n['DETAIL_TRACE_PAGE_EXCEPTION'] or n['DETAIL_RAW_JSON']>=3:break
+              time.sleep(4)
+          if not p:print('NO_LIVE_DIAGNOSTIC_FILES_YET');raise SystemExit()
+          print('LIVE_LOG_PATH',p)
+          n=collections.Counter(e.get('event') for e in events);print('EVENT_COUNTS',dict(n))
+          counts=collections.Counter()
+          for e in events:
+              if e.get('event')=='DETAIL_RAW_JSON':
+                  f=p.parent/e['file']
+                  try:
+                      data=gzip.decompress(f.read_bytes());ok=hashlib.sha256(data).hexdigest()==e['sha256']
+                      counts['hash_valid' if ok else 'hash_mismatch']+=1
+                  except Exception:counts['read_error']+=1
+                  print('RAW_EVIDENCE',e.get('place_id'),e.get('response_trace_id'),e.get('bytes'),e.get('source'),e.get('http_status'),e.get('response_shape',{}).get('type'),e.get('response_shape',{}).get('length'),e.get('sha256'))
+              elif e.get('event') in ('DETAIL_VERIFICATION_TIMEOUT','DETAIL_BODY_EXCEPTION','PARSER_FAILURE','DETAIL_PUBLIC_FAILED','DETAIL_TRACE_PAGE_EXCEPTION','DETAIL_TARGET_MISSING','BODY_REJECTED','PARSER_FINAL','DETAIL_TRACE_PAGE_END'):
+                  keep=('event','place_id','attempt_id','page_trace_id','reason','error','message','roots','expected_id','document_ids','current_frames','pending','denied','elapsed_ms','not_attempted','attempted','http_status','content_type')
+                  print('DIAGNOSTIC_RESULT',json.dumps({k:e[k] for k in keep if k in e},ensure_ascii=False)[:2200])
+              elif e.get('event')=='PARSER_LINE' and any(x in e.get('code','') for x in ('len(raw)','request_id','value.get','not in ROOTS','visitorReviewStats','e.get(\'errors\')')):
+                  v=e.get('vars') or {};safe={k:v[k] for k in ('root','pid') if k in v}
+                  print('PARSER_GATE',e.get('place_id'),e.get('line'),e.get('code'),json.dumps(safe,ensure_ascii=False))
+          print('RAW_HASH_CHECK',dict(counts))
+          for name in ('database-v1/collector-heartbeat.json','monitor-v1/status.json'):
+              p2=root/name
+              if p2.exists():
+                  j=json.loads(p2.read_text());print('CURRENT',name,{k:j.get(k) for k in ('pid','time','timestamp','state','health','queue','counts','detail')})
+          PY
