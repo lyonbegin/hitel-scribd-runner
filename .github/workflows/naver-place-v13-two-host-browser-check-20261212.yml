@@ -1,0 +1,71 @@
+name: V13 two-host native browser verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-v13-two-host-browser-check-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Compare one real PCMAP search, retaining exact original parser and host boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v13-two-host-policy-20261212"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import tempfile,sqlite3,json,sys
+          from pathlib import Path
+          import windows_run as wr
+          import windows_client as wc
+          import category_routes_v5 as routes
+          home=Path.home();root=home/"HITEL-NaverPlace-9999"
+          marks=[root/"database-v1/site-probe-stop.json",home/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json",home/"HITEL-NaverPlace-9666/data/observer-access-stop",home/"HITEL-NaverPlace-9666/data/worker-v3-stop.json"]
+          if any(x.exists() for x in marks):
+              print("EXISTING_STOP_PRESERVED")
+              sys.exit(2)
+          db=Path(tempfile.mkdtemp(prefix="two-host-browser-check-",dir=root))/"place-research-v1.sqlite3"
+          wc.init(db);m=wr.configure(db)
+          assert m.ALLOWED=={"pcmap.place.naver.com","pcmap-api.place.naver.com"}
+          key=m.region.key("11110","호텔",1)
+          with sqlite3.connect(db) as c:
+              c.execute("DELETE FROM collection_task WHERE task_id!=?",(key,))
+              assert c.execute("SELECT count(*) FROM collection_task").fetchone()[0]==1
+          print("MATCHED_WINDOWS_QUERY 서울 종로구 가회동 호텔 offset=1",flush=True)
+          print("SCRATCH_DB",db,flush=True)
+          # A single initial navigation only: no repeated page clicks when
+          # the required in-scope response has not arrived. The installed
+          # original pagination function is unchanged; this is a run limit.
+          capture_list=wr.capture_list
+          def bounded_list(g,frame,scope,page_number,inspect=None):
+              assert page_number==1
+              return wr.wait_until(g,lambda:wr.matching(g,scope),timeout=25,label="INITIAL_SCOPED_RESPONSE",inspect=inspect) or []
+          wr.capture_list=bounded_list
+          original_detail=wr.detail_page
+          def one(c,m,g,frame,sid,seq,event):
+              group=event["value"]["businesses"];rows=group["items"]
+              report=original_detail(c,m,g,frame,sid,seq,dict(event,value=dict(event["value"],businesses=dict(group,items=rows[:1]))))
+              print("ONE_DETAIL_REPORT",report,flush=True)
+              if len(rows)>1:raise wr.DetailPageIncomplete("BOUNDED_ONE_DETAIL")
+              return report
+          wr.detail_page=one
+          try:
+              wr.run(db,1,9566)
+          except wr.DetailPageIncomplete as exc:
+              if str(exc)!="BOUNDED_ONE_DETAIL":raise
+              print("ONE_DETAIL_TEST_BOUND_REACHED")
+          finally:
+              with sqlite3.connect(db) as c:
+                  tables=("place_identity","search_page","search_page_member","capture_response","place_detail_section")
+                  print("TWO_HOST_ACTUAL_COUNTS",json.dumps({t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}),flush=True)
+                  print("INTEGRITY",c.execute("PRAGMA quick_check").fetchone()[0])
+                  print("FK_ERRORS",len(c.execute("PRAGMA foreign_key_check").fetchall()))
+          PY
