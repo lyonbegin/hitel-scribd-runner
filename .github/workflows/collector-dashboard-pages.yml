@@ -1,0 +1,39 @@
+name: Publish collector status GitHub Pages
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'dashboard/index.html'
+      - '.github/workflows/collector-dashboard-pages.yml'
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: collector-dashboard-pages
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - name: Prepare dashboard only
+        run: |
+          mkdir -p _site
+          cp dashboard/index.html _site/index.html
+          touch _site/.nojekyll
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
