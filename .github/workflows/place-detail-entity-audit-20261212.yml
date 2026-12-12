@@ -1,0 +1,57 @@
+name: Check exact place entity IDs inside saved raw response JSON
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-entity-audit-20261212.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,gzip,collections,datetime
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999/diagnostics/detail-v1'
+          print('UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          counters=collections.Counter();attempts={};roots=collections.Counter();paths=collections.Counter()
+          idkeys={'id','placeId','businessId','providerId','place_id','business_id'}
+          public={'placeDetail','visitorReviewStats','announcements','noticeHouseBanners','visitorReviews'}
+          def scan(x,pid,path=()):
+              if isinstance(x,dict):
+                  hits=[k for k,v in x.items() if k in idkeys and isinstance(v,(int,str)) and str(v)==pid]
+                  if hits:yield ('.'.join(path),hits,sorted(x.keys()))
+                  for k,v in x.items():yield from scan(v,pid,path+(k,))
+              elif isinstance(x,list):
+                  for i,v in enumerate(x):yield from scan(v,pid,path+('[]',))
+          for f in sorted(root.glob('*/events.jsonl')):
+              for l in f.read_text().splitlines():
+                  try:e=json.loads(l)
+                  except ValueError:continue
+                  a=e.get('attempt_id')
+                  if e['event']=='ATTEMPT_START':attempts[a]={'pid':e['place_id'],'files':0,'public_matches':[],'other_matches':[],'null_review':0,'roots':[]}
+                  if e['event']!='DETAIL_RAW_JSON':continue
+                  pid=str(e['place_id']);t=attempts.setdefault(a,{'pid':pid,'files':0,'public_matches':[],'other_matches':[],'null_review':0,'roots':[]})
+                  try:obj=json.loads(gzip.decompress((f.parent/e['file']).read_bytes()))
+                  except Exception:counters['unreadable']+=1;continue
+                  t['files']+=1;counters['files']+=1
+                  for row in obj if isinstance(obj,list) else [obj]:
+                      if not isinstance(row,dict) or not isinstance(row.get('data'),dict):continue
+                      for k,v in row['data'].items():
+                          t['roots'].append(k);roots[(k,type(v).__name__)]+=1
+                          if k=='visitorReviewStats' and v is None:t['null_review']+=1
+                          for path,keys,fields in scan(v,pid,(k,)):
+                              hit={'path':path,'id_keys':keys,'fields':fields}
+                              if k in public:t['public_matches'].append(hit);paths[path]+=1
+                              else:t['other_matches'].append({'path':path,'id_keys':keys})
+          done=[v for v in attempts.values() if v['files']]
+          matches=[v for v in done if v['public_matches']]
+          print('TOTAL',len(attempts),'with_raw',len(done),'with_public_id_entity',len(matches),'without_public_id_entity',len(done)-len(matches),'raw_files',counters['files'])
+          print('ROOT_TYPES',roots.most_common(30));print('MATCH_PATHS',paths.most_common(20))
+          print('MATCHED_EXAMPLES',json.dumps(matches[:6],ensure_ascii=False))
+          print('FAILED_SAMPLE',json.dumps([v for v in done if v['pid']=='1557876737'],ensure_ascii=False))
+          print('NULL_REVIEW_ATTEMPTS',sum(v['null_review']>0 for v in done))
+          print('OTHER_ROOT_MATCH_COUNT',sum(bool(v['other_matches']) for v in done))
+          PY
