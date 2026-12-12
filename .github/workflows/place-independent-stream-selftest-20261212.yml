@@ -1,0 +1,46 @@
+name: Offline verify independent Place detail stream against original Mac source
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-independent-stream-selftest-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        env:
+          GH_READ: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TEMP="$(mktemp -d)"
+          trap 'rm -rf "$TEMP"' EXIT
+          curl --fail --silent --show-error --max-time 25 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/place_detail_stream.py?ref=$GITHUB_SHA" > "$TEMP/place_detail_stream.py"
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          PYTHONPATH="$TEMP:$PWD" "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$TEMP" <<'PY'
+          import pathlib,json,sqlite3,sys,hashlib,gzip,windows_run as w,place_detail_stream as s
+          temp=pathlib.Path(sys.argv[1]);before=hashlib.sha256(pathlib.Path(w.__file__).read_bytes()).hexdigest()
+          st=s.install(w,temp)
+          def item(k,data,op,frame):
+              return {'request_id':k,'time':s.utc(),'frame_id':frame,'ops':op,'body':json.dumps(data).encode()}
+          op={'operationName':'ExampleFixture','variables':{'id':'1234567890'}}
+          st.submit(item('test-1',{'data':{'business':{'__typename':'PlaceDetail','id':'1234567890','sports':{'active':True},'advertisement':{'id':'9999999999'}}}},op,'1234567890'))
+          st.submit(item('test-2',{'data':{'business':{'__typename':'PlaceDetail','hairStyles':{'items':[]}}}},op,'1234567890'))
+          st.submit(item('test-3',{'data':{'visitorReviewStats':{'__typename':'VisitorReviewStatsResult','id':'1234567890'},'houseBanners':[{'__typename':'HouseBanner','id':'1234567890'}]}},op,'1234567890'))
+          st.submit(item('test-4',{'data':{'business':{'__typename':'PlaceDetail','id':'9876543210','sports':{}}}},op,'1234567890'))
+          st.submit(item('test-5',{'data':{'business':{'__typename':'PlaceDetail','sports':{'x':1}}}},{'operationName':'Unknown','variables':{}},None))
+          st.q.join();st.close()
+          with sqlite3.connect(st.db) as c:
+              a=c.execute('SELECT identity_state,count(*) FROM detail_event GROUP BY identity_state').fetchall()
+              print('STATES',a);assert dict(a)=={'ENTITY_ID':1,'REQUEST_FRAME_ID':1,'IDENTITY_CONFLICT':1,'UNATTRIBUTED':1}
+              assert c.execute('SELECT count(*) FROM place_entity').fetchone()[0]==1
+              assert c.execute('SELECT count(*) FROM place_component').fetchone()[0]==2
+              assert not c.execute("SELECT count(*) FROM detail_event WHERE payload_json LIKE '%advertisement%'").fetchone()[0]
+              print('COMPONENTS',c.execute('SELECT entity_id,component FROM place_component').fetchall())
+              print('INTEGRITY',c.execute('PRAGMA quick_check').fetchone()[0])
+          print('ORIGINAL_UNCHANGED',before==hashlib.sha256(pathlib.Path(w.__file__).read_bytes()).hexdigest())
+          print('SELFTEST_OK',dict(st.stats))
+          PY
