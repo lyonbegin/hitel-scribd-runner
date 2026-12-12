@@ -1,0 +1,60 @@
+name: Extend Place native click pacing and request diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-detail-cadence-correction.yml']
+permissions:
+  contents: read
+jobs:
+  correction:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Update only independent Place detail module and request its fenced reload
+        run: |
+          python3 - <<'PY'
+          import pathlib,os,json,shutil,hashlib,subprocess,sys,datetime
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; m=root/'monitor-v1'
+          stop=root/'database-v1/site-probe-stop.json'
+          if stop.exists():raise SystemExit('ACCESS_STOP_PRESERVED')
+          stream=m/'place_detail_stream.py'; rec=m/'place_watchdog_recovery.py'
+          a=stream.read_text(); b=rec.read_text()
+          old='def install(w,root,cadence=12.0,observer_port=None):'
+          new='def install(w,root,cadence=20.0,observer_port=None):'
+          if a.count(old)!=1:raise SystemExit('EXPECTED_CADENCE_NOT_FOUND')
+          a=a.replace(old,new,1)
+          old2="            stream.record('DETAIL_REQUEST_STARTED',request_id=x,frame_id=requests[req]['frame_id'])"
+          new2="            opdata=requests[req]['ops']; opitems=opdata if isinstance(opdata,list) else [opdata]\n            stream.record('DETAIL_REQUEST_STARTED',request_id=x,frame_id=requests[req]['frame_id'],operations=[op.get('operationName') for op in opitems if isinstance(op,dict) and isinstance(op.get('operationName'),str)])"
+          if a.count(old2)!=1:raise SystemExit('EXPECTED_OBSERVER_LOG_NOT_FOUND')
+          a=a.replace(old2,new2,1)
+          old3="            if (current.get('counts') or {}).get('BASE_COLLECTION_ENABLED'):"
+          new3="            if (current.get('counts') or {}).get('BASE_COLLECTION_ENABLED') and request.get('reason')!='OPERATOR_DETAIL_PACING_UPDATE':"
+          if b.count(old3)!=1:raise SystemExit('EXPECTED_RELOAD_GUARD_NOT_FOUND')
+          b=b.replace(old3,new3,1)
+          old4="        reason='OPERATOR_BASE_MODULE_ACTIVATION' if planned else data['health']"
+          new4="        reason=('OPERATOR_DETAIL_PACING_UPDATE' if request.get('reason')=='OPERATOR_DETAIL_PACING_UPDATE' else 'OPERATOR_BASE_MODULE_ACTIVATION') if planned else data['health']"
+          if b.count(old4)!=1:raise SystemExit('EXPECTED_RELOAD_REASON_NOT_FOUND')
+          b=b.replace(old4,new4,1)
+          stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+          backups=[]
+          for p,data in [(stream,a),(rec,b)]:
+              q=p.with_suffix('.candidate.py');q.write_text(data)
+              subprocess.run([sys.executable,'-m','py_compile',str(q)],check=True)
+              bk=p.with_name(p.stem+'.before-pacing-'+stamp+'.py');shutil.copy2(p,bk);backups.append((p,bk))
+              shutil.copymode(p,q);os.replace(q,p)
+          try:
+              if stop.exists():raise RuntimeError('ACCESS_STOP_PRESERVED')
+              state=json.loads((root/'detail-stream-v1/status.json').read_text())
+              pid=state.get('pid')
+              if not isinstance(pid,int):raise RuntimeError('STREAM_PID_UNKNOWN')
+              plan=m/'planned-restart.json';temp=plan.with_suffix('.tmp')
+              if plan.exists():raise RuntimeError('EXISTING_RESTART_REQUEST_PRESERVED')
+              temp.write_text(json.dumps({'pid':pid,'module_sha256':hashlib.sha256(stream.read_bytes()).hexdigest(),'reason':'OPERATOR_DETAIL_PACING_UPDATE'}));os.chmod(temp,0o600);os.replace(temp,plan)
+              target='gui/'+str(os.getuid())+'/com.hitel.naverplace.collection-watchdog-v1'
+              q=subprocess.run(['launchctl','kickstart','-k',target],capture_output=True,text=True,timeout=20)
+              if q.returncode:raise RuntimeError('WATCHDOG_RESTART_FAILED')
+              print('PLACE_PACING_12_TO_20_SECONDS; ASYNC_OBSERVER_UNCHANGED; RELOAD_QUEUED',pid)
+          except Exception:
+              for p,bk in backups:shutil.copy2(bk,p)
+              raise
+          PY
