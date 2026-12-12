@@ -1,0 +1,40 @@
+name: V13 Mac installed recovery readiness
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-recovery-readiness-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  readiness:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Read installed manifest, current CDP and production DB metadata without collection
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v13-recovery-20261212"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u cdp_attach.py --cdp-port 9566
+          "$PY" -u - <<'PY'
+          from pathlib import Path
+          import sqlite3,json
+          home=Path.home();root=home/'HITEL-NaverPlace-9999'
+          marks=(root/'database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json',root/'source-v13-recovery-20261212/database-v1/site-probe-stop.json')
+          print('STOP_MARKER_COUNT',sum(p.exists() for p in marks))
+          db=root/'database-v1/place-research-v1.sqlite3'
+          if not db.is_file():raise FileNotFoundError(db)
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              print('PRODUCTION_READ_ONLY_COUNTS',json.dumps({t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('place_identity','search_page','search_page_member','capture_response','place_detail_section','collection_task')}))
+              print('PRODUCTION_QUEUE_STATES',dict(c.execute('SELECT state,count(*) FROM collection_task GROUP BY state')))
+              print('PRODUCTION_INTEGRITY',c.execute('PRAGMA quick_check').fetchone()[0])
+              print('PRODUCTION_FK_ERRORS',len(c.execute('PRAGMA foreign_key_check').fetchall()))
+          print('READINESS_CHECK_OK no navigation, no provider request, no production DB write')
+          PY
