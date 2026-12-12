@@ -1,4 +1,4 @@
-name: V13 item continuation offline verification and install
+name: V13 item and queue continuation offline verification and install
 on:
   push:
     branches: [fix/v13-mac-original-contract-20261212]
@@ -22,7 +22,7 @@ jobs:
           test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
           ROOT="$HOME/HITEL-NaverPlace-9999"
           SRC="$ROOT/source-v13-ccf055c6b23a"
-          DEST="$ROOT/source-v13-recovery-item-continuation-20261212"
+          DEST="$ROOT/source-v13-recovery-item-queue-20261212"
           PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
           WORK="$(mktemp -d "$ROOT/.v13-item.XXXXXX")"
           trap 'rm -rf "$WORK"' EXIT
@@ -30,7 +30,7 @@ jobs:
           test ! -L "$ROOT"
           "$PY" -u recovery-v13/build_recovery.py "$SRC" "$WORK/candidate"
           "$PY" -u recovery-v13/repair_item_failures.py "$WORK/candidate"
-          cp recovery-v13/test_scoped.py recovery-v13/test_item_continuation.py "$WORK/candidate/"
+          cp recovery-v13/test_scoped.py recovery-v13/test_item_continuation.py recovery-v13/test_partial_queue.py "$WORK/candidate/"
           cd "$WORK/candidate"
           "$PY" -u windows_client.py verify-source
           "$PY" -u test_cdp_attach.py
@@ -40,6 +40,7 @@ jobs:
           "$PY" -u test_scoped.py
           "$PY" -u test_item_continuation.py normal
           "$PY" -u test_item_continuation.py restricted
+          "$PY" -u test_partial_queue.py
           cd "$ROOT"
           mv "$WORK/candidate" "$DEST"
           echo "ITEM_RECOVERY_INSTALL_OK $DEST"
