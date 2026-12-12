@@ -1,0 +1,27 @@
+name: Check existing Mac GitHub Action authorization
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-action-auth-check.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Check existing GitHub CLI login without exposing credentials
+        run: |
+          python3 - <<'PY'
+          import shutil, subprocess
+          gh=shutil.which('gh')
+          print('GH_CLI_AVAILABLE',bool(gh))
+          if gh:
+              try:
+                  p=subprocess.run([gh,'auth','status','--hostname','github.com'],capture_output=True,timeout=15)
+                  print('GH_CLI_AUTHENTICATED',p.returncode==0)
+                  if p.returncode==0:
+                      q=subprocess.run([gh,'api','repos/lyonbegin/hitel-scribd-runner/actions/workflows/collector-dashboard.yml','--jq','.state'],capture_output=True,timeout=15)
+                      print('GH_WORKFLOW_READABLE',q.returncode==0)
+              except subprocess.TimeoutExpired:print('GH_CHECK_TIMEOUT')
+          PY
