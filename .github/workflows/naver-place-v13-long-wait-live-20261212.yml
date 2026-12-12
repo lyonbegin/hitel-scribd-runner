@@ -1,0 +1,72 @@
+name: V13 extended list waits actual collection
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-long-wait-live-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  live:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build pinned recovery with only list deadline changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          DEST="$ROOT/source-v13-recovery-long-wait-20261212"
+          WORK="$(mktemp -d "$ROOT/.v13-long-wait.XXXXXX")"
+          trap 'rm -rf "$WORK"' EXIT
+          test ! -e "$DEST"
+          "$PY" -u recovery-v13/build_recovery.py "$ROOT/source-v13-ccf055c6b23a" "$WORK/candidate"
+          "$PY" -u recovery-v13/repair_item_failures.py "$WORK/candidate"
+          "$PY" -u recovery-v13/extend_list_timeouts.py "$WORK/candidate"
+          (cd "$WORK/candidate"; "$PY" -u windows_client.py verify-source)
+          mv "$WORK/candidate" "$DEST"
+          echo LONG_WAIT_INSTALL_OK "$DEST"
+      - name: Run updated native collector on a copy of previously partial actual task
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v13-recovery-long-wait-20261212"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import sqlite3,tempfile,json,contextlib
+          from pathlib import Path
+          import windows_run as wr
+          home=Path.home();root=home/'HITEL-NaverPlace-9999'
+          old=root/'recovery-live-one-p0fp8pq0/place-research-v1.sqlite3'
+          marks=(root/'database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json',root/'source-v13-recovery-20261212/database-v1/site-probe-stop.json',root/'source-v13-recovery-item-queue-20261212/database-v1/site-probe-stop.json',old.parent/'site-probe-stop.json',root/'recovery-item-queue-live-13c4u184/site-probe-stop.json',root/'source-v13-recovery-long-wait-20261212/database-v1/site-probe-stop.json')
+          if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          db=Path(tempfile.mkdtemp(prefix='recovery-long-wait-live-',dir=root))/'place-research-v1.sqlite3'
+          with contextlib.closing(sqlite3.connect(old.as_uri()+'?mode=ro',uri=True)) as a,contextlib.closing(sqlite3.connect(db)) as b:
+              a.backup(b)
+              b.commit()
+              b.execute('PRAGMA journal_mode=DELETE')
+          def report(label):
+              with contextlib.closing(sqlite3.connect(db)) as c:
+                  tables=('place_identity','search_page','search_page_member','capture_response','place_detail_section')
+                  print(label+'_COUNTS',json.dumps({t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in tables}),flush=True)
+                  print(label+'_QUEUE',list(c.execute('SELECT task_id,state,attempt_count,last_error FROM collection_task')),flush=True)
+                  print(label+'_INTEGRITY',c.execute('PRAGMA quick_check').fetchone()[0],flush=True)
+                  print(label+'_FK_ERRORS',len(c.execute('PRAGMA foreign_key_check').fetchall()),flush=True)
+                  print(label+'_TARGET_SECTION',c.execute("SELECT count(*) FROM place_detail_section WHERE place_id='1026225929'").fetchone()[0],flush=True)
+          print('LIVE_TEST_DB',db,flush=True)
+          report('BEFORE')
+          try:
+              wr.run(db,1,9566)
+          finally:
+              report('AFTER')
+              if (db.parent/'site-probe-stop.json').exists():print('LIVE_ACCESS_STOP_PRESERVED',flush=True)
+          PY
