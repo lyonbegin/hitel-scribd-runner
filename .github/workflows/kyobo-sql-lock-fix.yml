@@ -30,11 +30,7 @@ jobs:
           assert s.count('upsert(db,')==5
           s=s.replace('changes+=upsert(db,','changes+=upsert(db,plan,')
           replace('    db.execute("BEGIN IMMEDIATE")\n    try:','    # Read verification data before acquiring any write transaction.\n    try:')
-          replace('        db.commit()\n    except Exception:db.rollback();raise','''        if plan:
-                  db.executemany("INSERT INTO catalog_verification_jobs VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET state=excluded.state,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at",plan)
-              retry_local_lock(db,"job_id","failed")
-              db.commit()
-          except Exception:db.rollback();raise'''.replace('\n          except','\n    except').replace('\n              ','\n        ').replace('\n                  ','\n            '))
+          replace('        db.commit()\n    except Exception:db.rollback();raise',"        if plan:\n            db.executemany(\"INSERT INTO catalog_verification_jobs VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET state=excluded.state,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at\",plan)\n        retry_local_lock(db,\"job_id\",\"failed\")\n        db.commit()\n    except Exception:db.rollback();raise")
           # Replace the expensive repeated all-books write loop with missing-link-only insertion.
           old='''    sdb.execute("BEGIN IMMEDIATE")
           try:
