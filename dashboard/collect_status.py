@@ -97,6 +97,8 @@ def place():
     stream_db=dbread(p/'detail-stream-v1/place-detail-stream.sqlite3',['place_entity','place_base_entity','detail_event','base_event','place_component','excluded_response'],[])
     for key,val in stream_db.get('counts',{}).items():db['counts']['stored_'+key]=val
     warnings=[]
+    sc=stream.get('counts',{})
+    if sc.get('OBSERVER_READY',0) and not (sc.get('CLICK_SENT',0) or sc.get('BASE_STORED',0) or sc.get('ENTITY_STORED',0)) and sc.get('CLICK_SKIPPED',0):warnings.append('현재 실행에서 클릭 대상 확인 실패: '+str(sc['CLICK_SKIPPED']))
     if stream.get('counts',{}).get('BASE_SNAPSHOT_READ_ERROR',0):warnings.append('기본 데이터 읽기 오류 누적: '+str(stream['counts']['BASE_SNAPSHOT_READ_ERROR']))
     if stream.get('counts',{}).get('RESPONSE_ERROR',0):warnings.append('응답 오류 누적: '+str(stream['counts']['RESPONSE_ERROR']))
     rec=recovery(read(p/'monitor-v1/recovery-state.json'))
