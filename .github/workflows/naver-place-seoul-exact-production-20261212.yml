@@ -115,7 +115,7 @@ jobs:
           w.task=task
           print('PRODUCTION_START', 'mode=FULL_QUEUE', 'districts=25', 'legal_dongs=467', 'categories=14', 'initial_scopes=6538', 'original_files_modified=0', 'native_public_only=true',flush=True)
           try:
-              w.run(db,0)
+              w.run(db,0,cdp_port=9999)
           finally:
               with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
                   print('PRODUCTION_FINAL_STATES',c.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall(),flush=True)
