@@ -1,0 +1,119 @@
+name: Seoul original scope production queue and first live batch
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-seoul-production-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  production:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify original scope migration
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$ROOT/source-v13-recovery-dynamic-pagination-20261212"
+          DEST="$ROOT/source-v13-seoul-full-scope-20261212"
+          test ! -e "$DEST"
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          cd "$GITHUB_WORKSPACE"
+          WORK="$(mktemp -d "$ROOT/.v13-seoul.XXXXXX")"
+          trap 'rm -rf "$WORK"' EXIT
+          cp -R "$SRC" "$WORK/candidate"
+          "$PY" -u recovery-v13/expand_seoul_scope.py "$WORK/candidate"
+          cd "$WORK/candidate"
+          "$PY" -u windows_client.py verify-source
+          mv "$WORK/candidate" "$DEST"
+      - name: Backup and seed full Seoul scope then collect three real jobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-seoul-full-scope-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import sqlite3, contextlib, tempfile, json, time
+          from pathlib import Path
+          import windows_run as wr
+          from category_routes_v5 import ROUTES, search_url
+          home=Path.home();root=home/'HITEL-NaverPlace-9999'
+          db=root/'database-v1/place-research-v1.sqlite3'
+          inventory=home/'HITEL-NaverPlace-mac/database-v1/place-research-v1.sqlite3'
+          assert db.is_file() and inventory.is_file()
+          marks=[db.parent/'site-probe-stop.json', inventory.parent/'site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json']
+          marks+=list(root.glob('recovery-*/site-probe-stop.json'))+list(root.glob('source-v13-*/database-v1/site-probe-stop.json'))
+          if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          m=wr.configure(db)
+          assert set(m.region.CATEGORIES)==set(m.CONTRACT) and set(m.region.CATEGORIES)<=set(ROUTES)
+          for code,(district,dong) in m.region.LEGAL_DONGS.items():
+              assert m.region.DISTRICTS[code[:5]]==district
+              for cat in m.region.CATEGORIES:
+                  s=m.region.scope(code[:5],cat,1,code)
+                  assert s['dong']==dong and s['dong_code']==code
+                  assert m.region.scope(code[:5],cat,51,code)['dong_code']==code
+                  assert m.validate_region_job({'scope':s,'task_id':m.region.key(code[:5],cat,1,code)})==s
+                  assert search_url(s['query'],cat).startswith('https://')
+          for district,(name,code) in m.region.FIRST_DONGS.items():
+              assert m.region.LEGAL_DONGS[code]==[m.region.DISTRICTS[district],name]
+          with contextlib.closing(sqlite3.connect(inventory.as_uri()+'?mode=ro',uri=True)) as c:
+              regions=c.execute('SELECT region_code,district_code,source FROM seoul_research_region ORDER BY region_code').fetchall()
+              scopes=c.execute('SELECT region_code,category FROM seoul_research_scope ORDER BY region_code,category').fetchall()
+          assert len(regions)==467 and {(code,d) for code,d,_ in regions}=={(code,code[:5]) for code in m.region.LEGAL_DONGS}
+          assert len(scopes)==6538 and set(scopes)=={(code,cat) for code in m.region.LEGAL_DONGS for cat in m.region.CATEGORIES}
+          def queue(c):
+              old=c.execute("SELECT task_id,state,attempt_count FROM collection_task WHERE kind=?",(m.region.KIND,)).fetchall()
+              if any(s=='RUNNING' for _,s,_ in old):raise RuntimeError('EXISTING_RUNNING_TASK')
+              with c:
+                  c.executemany('INSERT OR IGNORE INTO seoul_research_region(region_code,district_code,source) VALUES(?,?,?)',regions)
+                  c.executemany('INSERT OR IGNORE INTO seoul_research_scope(region_code,category) VALUES(?,?)',scopes)
+              wr.migrate_test_scope(c,m)
+              with c:
+                  added=m.region.seed(c)
+                  assert m.region.seed(c)==0
+                  allrows=c.execute("SELECT task_id,state,attempt_count,scope_json FROM collection_task WHERE kind=?",(m.region.KIND,)).fetchall()
+                  current={key:(state,n) for key,state,n,_ in allrows}
+                  assert all(current[key]==(state,n) for key,state,n in old)
+                  observed=set()
+                  for key,state,n,raw in allrows:
+                      s=json.loads(raw)
+                      m.validate_region_job({'task_id':key,'scope':s})
+                      if s['start_offset']==1:observed.add((s['dong_code'],s['category']))
+                  assert observed==set(scopes)
+              print('QUEUE_SEEDED', 'existing',len(old),'new',added,'initial_scopes',len(observed),'states',m.region.metrics(c),flush=True)
+          with wr.writer_lock(db),contextlib.closing(wr.connect(db)) as c:
+              with tempfile.TemporaryDirectory(prefix='seoul-queue-check-',dir=root) as temp:
+                  check=Path(temp)/'check.sqlite3'
+                  with contextlib.closing(sqlite3.connect(check)) as copy:
+                      c.backup(copy)
+                      queue(copy)
+                      assert copy.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+                  print('COPY_VALIDATION_OK',flush=True)
+              backup=db.with_name('place-research-before-seoul-scope-'+time.strftime('%Y%m%d-%H%M%S')+'.sqlite3')
+              assert not backup.exists()
+              with contextlib.closing(sqlite3.connect(backup)) as dest:
+                  c.backup(dest)
+                  assert dest.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
+              print('PRODUCTION_BACKUP_OK',backup,flush=True)
+              queue(c)
+          print('PRODUCTION_SCOPE_READY',db,flush=True)
+          # Use existing explicit access guards and native Chrome only. No schedule or
+          # concurrent workers. Bounded first production batch; every item stays durable.
+          try:
+              wr.run(db,3,9999)
+          finally:
+              with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+                  print('FINAL_PRODUCTION_QUEUE',c.execute('SELECT state,count(*) FROM collection_task WHERE kind=? GROUP BY state',(m.region.KIND,)).fetchall(),flush=True)
+                  print('FINAL_PRODUCTION_DETAIL',c.execute('SELECT state,count(*) FROM place_detail_task GROUP BY state').fetchall(),flush=True)
+          PY
