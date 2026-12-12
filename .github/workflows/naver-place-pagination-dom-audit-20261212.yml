@@ -1,0 +1,37 @@
+name: Read existing native pagination DOM only
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-pagination-dom-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          import json
+          with sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=10000)
+              for ctx in browser.contexts:
+                  for page in ctx.pages:
+                      for frame in page.frames:
+                          u=urlsplit(frame.url)
+                          if u.hostname!='pcmap.place.naver.com' or not u.path.endswith('/list'):continue
+                          print('EXISTING_LIST_FRAME',u.hostname,u.path)
+                          for number in ('1','2'):
+                              for el in frame.get_by_role('button',name=number,exact=True).all():
+                                  if not el.is_visible():continue
+                                  result=el.evaluate("""e=>{let out=[]; for(let a=e,i=0;a&&i<6;a=a.parentElement,i++){let b=a.getBoundingClientRect();out.push({tag:a.tagName,cls:a.className,role:a.getAttribute('role'),label:a.getAttribute('aria-label'),current:a.getAttribute('aria-current'),pressed:a.getAttribute('aria-pressed'),title:a.getAttribute('title'),x:Math.round(b.x),y:Math.round(b.y),w:Math.round(b.width),h:Math.round(b.height),numbers:[...a.querySelectorAll('button,[role=button],a')].filter(x=>/^\\d+$/.test((x.innerText||'').trim())).slice(0,12).map(x=>({text:(x.innerText||'').trim(),cls:x.className,current:x.getAttribute('aria-current'),pressed:x.getAttribute('aria-pressed')}))})}return out}""")
+                                  print('VISIBLE_NUMBERED_CONTROL',number,json.dumps(result,ensure_ascii=True))
+          PY
