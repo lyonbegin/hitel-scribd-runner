@@ -1,0 +1,136 @@
+name: V13 two-host policy installation and local regression
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-v13-two-host-policy-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Restore exact original callback and verify changes against original
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          ORIGINAL="$ROOT/source-v13-ccf055c6b23a"
+          SCOPED="$ROOT/source-v13-pcmap-scope-20261212"
+          DEST="$ROOT/source-v13-two-host-policy-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          (cd "$ORIGINAL"; "$PY" -u windows_client.py verify-source)
+          (cd "$SCOPED"; "$PY" -u windows_client.py verify-source)
+          "$PY" -u - "$ORIGINAL" "$SCOPED" "$DEST" <<'PY'
+          import ast, hashlib, os, shutil, tempfile, sys
+          from pathlib import Path
+          original,scoped,dest=map(Path,sys.argv[1:])
+          assert not dest.exists()
+          with tempfile.TemporaryDirectory(dir=dest.parent) as d:
+              stage=Path(d)/"source";stage.mkdir()
+              rows=[line.split("  ",1) for line in (scoped/"SOURCE_SHA256.txt").read_text().splitlines()]
+              for h,rel in rows:
+                  p=scoped/rel
+                  assert hashlib.sha256(p.read_bytes()).hexdigest()==h,rel
+                  q=stage/rel;q.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,q)
+              shutil.copy2(scoped/"schema-only.sql",stage/"schema-only.sql")
+              rel="database-v1/collector-windows-v5.py"
+              old=(original/rel).read_text()
+              anchor='ALLOWED={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}'
+              assert old.count(anchor)==1
+              restored=old.replace(anchor,'ALLOWED={"pcmap.place.naver.com","pcmap-api.place.naver.com"}',1)
+              (stage/rel).write_text(restored)
+              def cls(text):
+                  return next(x for x in ast.parse(text).body if isinstance(x,ast.ClassDef) and x.name=="Browser")
+              assert ast.dump(cls(old))==ast.dump(cls(restored))
+              print("ORIGINAL_BROWSER_CLASS_EXACT")
+              def fn(text,name):
+                  return next(x for x in ast.parse(text).body if isinstance(x,ast.FunctionDef) and x.name==name)
+              assert ast.dump(fn(old,"commit"))==ast.dump(fn(restored,"commit"))
+              print("ORIGINAL_COMMIT_EXACT")
+              main=(stage/"windows_run.py").read_text()
+              oldmain=(original/"windows_run.py").read_text()
+              for name in ("capture_list","matching","wait_until","run"):
+                  assert ast.dump(fn(main,name))==ast.dump(fn(oldmain,name)),name
+              print("ORIGINAL_QUEUE_LIST_WAIT_EXACT")
+              # Record only host and resource category when enforcing the existing
+              # single-host boundary; never inspect the rejected request body or fetch it.
+              p=stage/"category_routes_v5.py"
+              s=p.read_text()
+              original_check="    if not same_host(url):return False\n    return resource_type!='document' or document_allowed(url)"
+              assert s.count(original_check)==1
+              s=s.replace(original_check,"\n".join([
+                  "    if same_host(url):",
+                  "        return resource_type!='document' or document_allowed(url)",
+                  "    u=urlsplit(url)",
+                  "    if u.scheme=='https' and u.netloc.lower() in ('pcmap-api.place.naver.com','pcmap-api.place.naver.com:443'):",
+                  "        return u.path=='/graphql' and resource_type in {'xhr','fetch'}",
+                  "    return (u.scheme=='https' and u.netloc.lower() in {'g-place.pstatic.net','ncpt.naver.com','ntm.pstatic.net','ssl.pstatic.net'} and resource_type in {'script','stylesheet','image','font'})",
+              ]),1)
+              anchor="        if allow_request(route.request.url,route.request.resource_type):\n            route.continue_()"
+              assert s.count(anchor)==1
+              s=s.replace(anchor,"\n".join([
+                  "        if allow_request(route.request.url,route.request.resource_type) and (same_host(route.request.url) or route.request.method in ('GET','HEAD') or (urlsplit(route.request.url).hostname=='pcmap-api.place.naver.com' and route.request.method=='POST')):",
+                  "            if not same_host(route.request.url) and urlsplit(route.request.url).hostname!='pcmap-api.place.naver.com':",
+                  "                print('BROWSER_STATIC_ALLOWED host='+str(urlsplit(route.request.url).hostname)+' kind='+route.request.resource_type,flush=True)",
+                  "            route.continue_()",
+              ]),1)
+              anchor="        else:\n            route.abort('blockedbyclient')"
+              assert s.count(anchor)==1
+              s=s.replace(anchor,"        else:\n            print('SCOPE_EXCLUDED_REQUEST host='+str(urlsplit(route.request.url).hostname)+' kind='+route.request.resource_type,flush=True)\n            route.abort('blockedbyclient')",1)
+              p.write_text(s)
+              p=stage/"detail_public_v13.py"
+              s=p.read_text()
+              assert s.count("HOSTS={HOST}")==1
+              s=s.replace("HOSTS={HOST}","HOSTS={HOST,'pcmap-api.place.naver.com'}",1)
+              assert s.count("same_host(req.url)")==1
+              s=s.replace("same_host(req.url)","(same_host(req.url) or (u.scheme=='https' and u.netloc.lower() in ('pcmap-api.place.naver.com','pcmap-api.place.naver.com:443')))",1)
+              p.write_text(s)
+              out=[]
+              for _,rel in rows:
+                  q=stage/rel
+                  compile(q.read_bytes(),str(q),"exec")
+                  out.append(hashlib.sha256(q.read_bytes()).hexdigest()+"  "+rel)
+              (stage/"SOURCE_SHA256.txt").write_text("\n".join(out)+"\n")
+              os.replace(stage,dest)
+          print("MINIMAL_RESTORE_INSTALLED",dest)
+          print("DATA_SCOPE_UPDATED PCMAP + PCMAP_API; native static resources allowed")
+          PY
+          cd "$DEST"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import category_routes_v5 as r
+          from types import SimpleNamespace as N
+          for h in ('g-place.pstatic.net','ncpt.naver.com','ntm.pstatic.net','ssl.pstatic.net'):
+              assert r.allow_request('https://'+h+'/fixture.js','script')
+              assert r.allow_request('https://'+h+'/fixture.css','stylesheet')
+              for kind in ('xhr','fetch','document','websocket'):
+                  assert not r.allow_request('https://'+h+'/fixture',kind)
+          assert r.allow_request('https://pcmap-api.place.naver.com/graphql','fetch')
+          assert r.allow_request('https://pcmap-api.place.naver.com/graphql','xhr')
+          assert not r.allow_request('https://pcmap-api.place.naver.com/graphql','document')
+          assert not r.allow_request('https://pcmap-api.place.naver.com/other','fetch')
+          assert not r.allow_request('https://pcmap-api.place.naver.com.example.org/graphql','fetch')
+          assert not r.allow_request('https://map.naver.com/p/search/x','document')
+          assert not r.allow_request('http://g-place.pstatic.net/a.js','script')
+          assert not r.allow_request('https://g-place.pstatic.net.example.org/a.js','script')
+          assert r.allow_request('https://pcmap.place.naver.com/place/list','document')
+          events=[]
+          handler=r.guard_page(N(route=lambda pattern,fn:None))
+          for method,kind,allowed in [('GET','script',True),('POST','script',False),('GET','fetch',False)]:
+              events.clear()
+              handler(N(request=N(url='https://g-place.pstatic.net/a.js',method=method,resource_type=kind),continue_=lambda:events.append('allow'),abort=lambda reason:events.append('block')))
+              assert events==['allow' if allowed else 'block']
+          for method,kind,allowed in [('POST','fetch',True),('GET','xhr',True),('POST','document',False),('PUT','fetch',False)]:
+              events.clear()
+              handler(N(request=N(url='https://pcmap-api.place.naver.com/graphql',method=method,resource_type=kind),continue_=lambda:events.append('allow'),abort=lambda reason:events.append('block')))
+              assert events==['allow' if allowed else 'block']
+          print("TWO_HOST_POLICY_TEST_OK",flush=True)
+          PY
+          "$PY" -u windows_run.py --self-test
+          "$PY" -u windows_run.py --browser-test
+          echo ORIGINAL_REGRESSION_OK
