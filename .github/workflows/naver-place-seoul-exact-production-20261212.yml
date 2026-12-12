@@ -47,7 +47,7 @@ jobs:
         run: |
           set -euo pipefail
           "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
-          import json,urllib.request,urllib.parse,re
+          import json,urllib.request,urllib.parse,re,time
           base='http://127.0.0.1:9999'
           def targets():
               with urllib.request.urlopen(base+'/json/list',timeout=8) as r:return json.load(r)
@@ -61,7 +61,11 @@ jobs:
               assert len(primary)==1 and len(orphan)==len(tabs)-1,'Ambiguous tabs; refuse automatic close'
               for t in orphan:
                   with urllib.request.urlopen(base+'/json/close/'+urllib.parse.quote(t['id'],safe=''),timeout=8) as r:print('ORPHAN_DETAIL_TAB_CLOSED',r.status)
+          for _ in range(30):
+              if len(map_targets())==1:break
+              time.sleep(.2)
           assert len(map_targets())==1,'Original portal tab not uniquely available'
+          print('PORTAL_TAB_VERIFIED',len(map_targets()))
           PY
       - name: Execute original native collector with independent local detail diagnostics
         shell: bash
