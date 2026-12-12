@@ -1,5 +1,5 @@
 """Place-only recovery; never reset another service or clear a stop marker."""
-import datetime as dt, fcntl, json, os, pathlib, signal, sqlite3, subprocess, time, urllib.request
+import datetime as dt, fcntl, json, os, pathlib, signal, sqlite3, subprocess, time, urllib.request, re
 ROOT=pathlib.Path.home()/'HITEL-NaverPlace-9999'
 OUT=ROOT/'monitor-v1'
 DATA=ROOT/'database-v1'
@@ -21,13 +21,11 @@ def record(event,**kw):
 def stop_marker():
     return (DATA/'site-probe-stop.json').exists()
 def table():
-    out=subprocess.check_output(['ps','-ww','-axo','pid=,ppid=,lstart=,command='],text=True)
+    out=subprocess.check_output(['ps','-ww','-axo','pid=,ppid=,lstart=,command='],text=True,env={**os.environ,'LC_ALL':'C'})
     a={}
     for line in out.splitlines():
-        parts=line.strip().split(None,7)
-        if len(parts)==8 and parts[0].isdigit():
-            # pid, ppid, weekday, month, day, clock, year, command
-            a[int(parts[0])]=(int(parts[1]),' '.join(parts[2:7]),parts[7])
+        m=re.fullmatch(r'\s*(\d+)\s+(\d+)\s+(.+?\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)',line)
+        if m:a[int(m[1])]=(int(m[2]),m[3],m[4])
     return a
 def same(pid,identity):
     found=table().get(pid)
