@@ -61,10 +61,7 @@ jobs:
                   try:
                       v=json.loads(payload);info=inspect_body(v)
                       print('LIST_SHAPE',name,'root_fields',info['root_fields'],'id_paths',info['id_paths'][:6],'core_paths',info['core_paths'][:20])
-                      def find_lists(x,p='
-                  except (ValueError,TypeError):pass
-          PY
-):
+                      def find_lists(x,p=chr(36)):
                           if isinstance(x,dict):
                               for k,a in x.items():find_lists(a,p+'.'+k)
                           elif isinstance(x,list):
