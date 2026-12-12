@@ -44,6 +44,15 @@ jobs:
                           typ=v.get('__typename') if isinstance(v,dict) else None
                           groups[(k,'NULL' if v is None else 'EMPTY' if v==[] or v=={} else 'NONEMPTY',typ)]+=1
           print('ROOT_VALUE_STATES',[(k,state,typename,n) for (k,state,typename),n in groups.items()])
+          photo_rows=[]
+          for row in rejected:
+              for block in parse(row):
+                  v=block.get('photoViewer')
+                  if isinstance(v,dict):photo_rows.append((len(v.get('photos') or []),row,v))
+          print('PHOTO_ACTUAL_ITEMS',[(row['raw_file'],row['frame_id'],n) for n,row,v in photo_rows])
+          if photo_rows:
+              n,row,v=max(photo_rows,key=lambda x:x[0])
+              print('POPULATED_PHOTO_SAMPLE',json.dumps(dict(root='photoViewer',file=row['raw_file'],frame_id=row['frame_id'],photo_count=n,raw_value=clean(v),sha256=row['sha256']),ensure_ascii=False)[:12000])
           for key in ['poiRecommendations','photoViewer','visitorReviewPhotos','visitorReviewStats','visitorReviews','announcements','noticeHouseBanners','houseBanners','onAirLiveCommerceBroadcasts']:
               candidates=[]
               for row in rejected:
