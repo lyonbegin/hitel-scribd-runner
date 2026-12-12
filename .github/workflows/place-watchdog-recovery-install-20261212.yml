@@ -73,8 +73,10 @@ jobs:
           assert before['health']=='RUNNING'
           pid=before['detail_stream']['pid']
           t=r.table()
+          print('LIVE_PROCESS_FENCE',pid,t.get(pid),r.cwd(pid),str(r.SOURCE))
           assert r.collector_owned(pid,t),('collector identity could not be verified',pid,r.cwd(pid))
           chrome=r.pid_listening()
+          print('CHROME_PROCESS_FENCE',[(p,t.get(p)) for p in chrome])
           assert len(chrome)==1 and all(r.chrome_owned(p,t) for p in chrome),chrome
           print('LIVE_IDENTITY_VERIFIED',pid,sorted(chrome))
           root=w.ROOT;out=w.OUT
