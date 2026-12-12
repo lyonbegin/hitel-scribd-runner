@@ -1,0 +1,42 @@
+name: Reload only current Place independent stream and verify recovery
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-evidence-live-reload.yml]
+permissions:
+  contents: read
+jobs:
+  reload:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import pathlib,subprocess,os,signal,json,time,sqlite3
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          status=root/'detail-stream-v1/status.json'
+          guard=root/'database-v1/site-probe-stop.json'
+          monitor=root/'monitor-v1/status.json'
+          source=root/'monitor-v1/place_detail_stream.py'
+          assert 'excluded_response' in source.read_text() and 'BASE_SNAPSHOT_DEFERRED' in source.read_text()
+          assert not guard.exists(),'STOP_MARKER_PRESERVED'
+          mon=json.loads(monitor.read_text())
+          assert not mon.get('access_stop'),'ACCESS_STOP_PRESERVED'
+          j=json.loads(status.read_text());pid=j['pid']
+          cmd=subprocess.run(['ps','-p',str(pid),'-o','command='],capture_output=True,text=True).stdout
+          print('WORKER_BEFORE',pid,j['state'])
+          if cmd:
+              assert 'HITEL-NaverPlace-9999' in cmd or 'place_recovery_launcher.py' in cmd,'PID_IDENTITY_NOT_CONFIRMED'
+              os.kill(pid,signal.SIGTERM)
+          print('OWN_STREAM_RELOAD_REQUESTED')
+          for i in range(12):
+              time.sleep(10)
+              j=json.loads(status.read_text())
+              with sqlite3.connect((root/'detail-stream-v1/place-detail-stream.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+                  exists=c.execute("SELECT count(*) FROM sqlite_master WHERE name='excluded_response'").fetchone()[0]
+                  total=c.execute("SELECT count(*) FROM excluded_response").fetchone()[0] if exists else 0
+              print('AFTER',j.get('pid'),j.get('state'),j.get('time'),j.get('counts'), 'EXCLUDED_ARCHIVED',total)
+              if j.get('pid')!=pid and j.get('state')=='RUNNING' and total>0:break
+          PY
