@@ -1,0 +1,117 @@
+name: Install independent Mac Place collection watchdog and status channel
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-mac-watchdog-install-20261212.yml]
+permissions: {}
+concurrency:
+  group: place-monitor-install
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Install isolated read-only collector watchdog
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          D="$HOME/HITEL-NaverPlace-9999/monitor-v1"
+          DB="$HOME/HITEL-NaverPlace-9999/database-v1/place-research-v1.sqlite3"
+          test -f "$DB"
+          mkdir -p "$D" "$HOME/Library/LaunchAgents"
+          P="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          test -x "$P"
+          cat > "$D/collector_watchdog.py" <<'PY'
+          import datetime as dt
+          import json, os, sqlite3, time
+          from pathlib import Path
+          ROOT=Path.home()/'HITEL-NaverPlace-9999'
+          DATA=ROOT/'database-v1'
+          DB=DATA/'place-research-v1.sqlite3'
+          OUT=ROOT/'monitor-v1'
+          STATE=OUT/'status.json'
+          EVENTS=OUT/'health-events.jsonl'
+          INTERVAL=15
+          STALE_SECONDS=600
+          def stamp():
+              return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
+          def atomic(p,data):
+              temp=p.with_suffix('.tmp')
+              with temp.open('w',encoding='utf-8') as f:
+                  json.dump(data,f,ensure_ascii=False,indent=2)
+                  f.flush();os.fsync(f.fileno())
+              os.replace(temp,p)
+          def mtime(p):
+              return p.stat().st_mtime if p.exists() else None
+          def inspect():
+              now=time.time()
+              with sqlite3.connect(DB.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  c.execute('PRAGMA query_only=ON')
+                  c.execute('BEGIN')
+                  queue=dict(c.execute('SELECT state,count(*) FROM collection_task GROUP BY state'))
+                  detail=dict(c.execute('SELECT state,count(*) FROM place_detail_task GROUP BY state'))
+                  counts={t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('place_identity','capture_response','search_page','search_page_member','place_detail_task')}
+                  current=[dict(task_id=k,updated_at=t) for k,t in c.execute("SELECT task_id,updated_at FROM collection_task WHERE state='RUNNING' ORDER BY updated_at DESC LIMIT 5")]
+                  errors=[dict(code=str(k).split(':')[0][:120],count=n) for k,n in c.execute("SELECT COALESCE(last_error,'UNKNOWN'),count(*) FROM collection_task WHERE state IN ('PARTIAL','FAILED','BLOCKED') GROUP BY 1 ORDER BY 2 DESC LIMIT 10")]
+              observed=mtime(DATA/'collector-heartbeat.json')
+              marker=(DATA/'site-probe-stop.json').exists()
+              progress_signature=[queue,detail,counts,current,observed]
+              prior={}
+              try:prior=json.loads(STATE.read_text())
+              except (OSError,ValueError):pass
+              last_change=prior.get('last_progress_unix',now) if prior.get('progress_signature')==progress_signature else now
+              health='ACCESS_STOP' if marker else 'STALLED' if current and now-last_change>=STALE_SECONDS else 'RUNNING' if current else 'IDLE_OR_BETWEEN_TASKS' if queue.get('PENDING',0) or queue.get('PARTIAL',0) else 'QUEUE_DRAINED'
+              return dict(timestamp=stamp(),monitor_pid=os.getpid(),interval_seconds=INTERVAL,health=health,queue=queue,detail=detail,counts=counts,current=current,errors=errors,access_stop=marker,heartbeat_age_seconds=round(now-observed) if observed is not None else None,last_progress_unix=last_change,progress_age_seconds=round(now-last_change),progress_signature=progress_signature,collector_restart_policy='NO_UNVERIFIED_RESTART')
+          def run():
+              last=None
+              while True:
+                  try:
+                      data=inspect()
+                  except Exception as exc:
+                      data=dict(timestamp=stamp(),monitor_pid=os.getpid(),health='MONITOR_READ_ERROR',error=type(exc).__name__)
+                  atomic(STATE,data)
+                  health=data['health']
+                  if health!=last:
+                      with EVENTS.open('a',encoding='utf-8') as f:
+                          f.write(json.dumps(dict(timestamp=data['timestamp'],health=health,queue=data.get('queue'),counts=data.get('counts')),ensure_ascii=False)+'\n')
+                      last=health
+                  time.sleep(INTERVAL)
+          if __name__=='__main__':run()
+          PY
+          "$P" -m py_compile "$D/collector_watchdog.py"
+          "$P" - "$D" "$P" <<'PY'
+          import plistlib,sys
+          from pathlib import Path
+          d=Path(sys.argv[1]); p=sys.argv[2]
+          label='com.hitel.naverplace.collection-watchdog-v1'
+          config=dict(Label=label,ProgramArguments=[p,'-u',str(d/'collector_watchdog.py')],RunAtLoad=True,KeepAlive=True,ThrottleInterval=10,StandardOutPath=str(d/'watchdog.stdout.log'),StandardErrorPath=str(d/'watchdog.stderr.log'))
+          target=Path.home()/'Library/LaunchAgents'/(label+'.plist')
+          with target.open('wb') as f:plistlib.dump(config,f)
+          print('LAUNCHAGENT_CREATED',target)
+          PY
+          LABEL="com.hitel.naverplace.collection-watchdog-v1"
+          DOMAIN="gui/$(id -u)"
+          PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+          launchctl print "$DOMAIN" >/dev/null
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+            launchctl bootout "$DOMAIN/$LABEL"
+          fi
+          launchctl bootstrap "$DOMAIN" "$PLIST"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            if test -s "$D/status.json"; then break; fi
+            sleep 1
+          done
+          test -s "$D/status.json"
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|runs ='
+          "$P" - "$D/status.json" <<'PY'
+          import json,sys,datetime
+          from pathlib import Path
+          s=json.loads(Path(sys.argv[1]).read_text())
+          assert s['health']!='MONITOR_READ_ERROR',s
+          assert (datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s['timestamp'])).total_seconds()<30
+          s.pop('progress_signature',None)
+          print('LIVE_MONITOR_SNAPSHOT',json.dumps(s,ensure_ascii=False))
+          PY
