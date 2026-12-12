@@ -1,0 +1,34 @@
+name: Read current Mac Place collector status without interrupting collection
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-mac-live-status-20261212.yml]
+permissions: {}
+concurrency:
+  group: place-live-status
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Show fresh independent watchdog snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          D="$HOME/HITEL-NaverPlace-9999/monitor-v1"
+          LABEL="com.hitel.naverplace.collection-watchdog-v1"
+          launchctl print "gui/$(id -u)/$LABEL" | grep -E 'state =|pid =|runs ='
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" - "$D/status.json" <<'PY'
+          import datetime,json,sys
+          from pathlib import Path
+          s=json.loads(Path(sys.argv[1]).read_text())
+          age=(datetime.datetime.now(datetime.timezone.utc)-datetime.datetime.fromisoformat(s['timestamp'])).total_seconds()
+          s.pop('progress_signature',None)
+          print('WATCHDOG_SNAPSHOT_AGE_SECONDS',round(age))
+          print('LIVE_MONITOR_SNAPSHOT',json.dumps(s,ensure_ascii=False))
+          assert 0<=age<45,'STALE_MONITOR_SNAPSHOT'
+          PY
