@@ -1,0 +1,46 @@
+name: Compare pinned Windows map shell and deployed Mac direct list route
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-original-map-shell-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          from pathlib import Path
+          import ast
+          root=Path.home()/'HITEL-NaverPlace-9999'
+          for label,d in [('ORIGINAL',root/'source-v13-ccf055c6b23a'),('CURRENT',root/'source-v13-seoul-first-click-20261212')]:
+              print('SOURCE',label,d)
+              for rel,names in [('windows_run.py',('visible_frame','task','detail_page')),('cdp_attach.py',('attach','is_portal_page','choose_page')),('database-v1/collector-windows-v5.py',('Browser',)),('detail_public_v13.py',())]:
+                  p=d/rel;s=p.read_text();t=ast.parse(s)
+                  for n in t.body:
+                      if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in names:
+                          if n.name=='task':
+                              print('FUNC',n.name,'\n'+'\n'.join(ast.get_source_segment(s,n).splitlines()[:53]))
+                          elif n.name=='Browser':
+                              for m in n.body:
+                                  if isinstance(m,ast.FunctionDef) and m.name in ('check','on_response','response','__init__'):
+                                      print('FUNC',m.name,ast.get_source_segment(s,m)[:12000])
+                          elif n.name=='detail_page':
+                              print('FUNC',n.name,'\n'+'\n'.join(ast.get_source_segment(s,n).splitlines()[:35]))
+                          else: print('FUNC',n.name,ast.get_source_segment(s,n))
+                  if rel=='cdp_attach.py':print('ATTACH_SOURCE',s[:12000])
+                  if rel=='detail_public_v13.py':
+                      for x in s.splitlines():
+                          if any(z in x for z in ('page.goto','HOSTS=','guard_page','document_allowed','entryIframe','searchIframe')):print('DETAIL_LINE',x)
+                  if rel.endswith('collector-windows-v5.py'):
+                      for x in s.splitlines():
+                          if 'ALLOWED=' in x or 'CAPTCHA' in x or 'AccessStop' in x:print('GUARD_LINE',x)
+          PY
