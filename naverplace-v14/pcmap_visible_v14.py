@@ -147,7 +147,7 @@ def self_test(db):
     docs={listurl:"<ul><li><a href='/accommodation/1234567890/home'><span class='place_bluelink'>Fixture A</span></a></li><li><a href='/place/1234567891/home'><span class='TYaxT'>Fixture B</span></a></li><li style='display:none'><a href='/place/1234567892/home'><span class='place_bluelink'>Hidden</span></a></li><li><a href='https://example.org/place/1234567893/home'><span class='place_bluelink'>Off host</span></a></li></ul>",
           detailurl:"<h1>Fixture A</h1>",emptyurl:"<p>검색 결과가 없습니다</p>",blockedurl:"<h1>접근이 제한되었습니다</h1>"}
     with sync_playwright() as p:
-        browser=p.chromium.launch(headless=True)
+        browser=p.chromium.launch(channel="chrome",headless=True)
         context=browser.new_context(service_workers="block")
         # All requests fulfilled or aborted in-process. Never reaches provider.
         context.route("**/*",lambda r:r.fulfill(status=200,content_type="text/html; charset=utf-8",body=docs[r.request.url]) if r.request.url in docs else r.abort())
