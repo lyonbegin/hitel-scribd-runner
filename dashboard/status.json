@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "sampled_at": "2026-12-12T12:36:45.326597+00:00",
-  "run_id": "48974951774",
+  "sampled_at": "2026-12-12T12:38:05.449539+00:00",
+  "run_id": "48975078563",
   "projects": [
     {
       "id": "land",
@@ -9,14 +9,14 @@
       "health": "RUNNING",
       "worker": {
         "state": "RUNNING",
-        "time": "2026-12-12T12:36:43.892342+00:00",
-        "age_seconds": 1,
+        "time": "2026-12-12T12:37:49.949846+00:00",
+        "age_seconds": 15,
         "process_live": true
       },
       "watchdog": {
-        "state": "BETWEEN_TASKS",
-        "time": "2026-12-12T12:36:41.059147+00:00",
-        "age_seconds": 4,
+        "state": "RUNNING",
+        "time": "2026-12-12T12:38:02.337019+00:00",
+        "age_seconds": 3,
         "process_live": true
       },
       "services": {
@@ -36,16 +36,17 @@
           "detail_observation": 21211,
           "region": 493,
           "complex_inventory": 1093,
-          "watchdog_retry_history": 27
+          "watchdog_retry_history": 27,
+          "legal_dongs": 467,
+          "districts": 25
         },
         "queues": {
           "capture_task": {
             "COMPLETED": 90,
             "FAILED": 14,
             "PARTIAL": 480,
-            "PENDING": 2,
             "RUNNING": 1,
-            "SKIPPED": 1281
+            "SKIPPED": 1283
           },
           "detail_task": {
             "COMPLETED": 21211,
@@ -97,17 +98,23 @@
     {
       "id": "place",
       "name": "네이버 플레이스",
-      "health": "STOPPED",
+      "health": "RUNNING",
       "worker": {
         "state": "RUNNING",
+        "time": "2026-12-12T12:37:22.358580+00:00",
+        "age_seconds": 43,
+        "process_live": true
+      },
+      "legacy_worker": {
+        "state": "RUNNING",
         "time": "2026-12-12T11:41:51.538408+00:00",
-        "age_seconds": 3294,
+        "age_seconds": 3374,
         "process_live": false
       },
       "watchdog": {
         "state": "RUNNING",
-        "time": "2026-12-12T12:36:44+00:00",
-        "age_seconds": 1,
+        "time": "2026-12-12T12:38:01+00:00",
+        "age_seconds": 4,
         "process_live": true
       },
       "services": {
@@ -115,7 +122,7 @@
           "running": true,
           "last_exit": -15
         },
-        "collector": {
+        "legacy_collector": {
           "running": false,
           "last_exit": 0
         }
@@ -128,7 +135,18 @@
           "search_page_member": 1890,
           "place_observation": 1890
         },
-        "queues": {},
+        "queues": {
+          "collection_task": {
+            "COMPLETED": 3,
+            "PARTIAL": 98,
+            "PENDING": 6439,
+            "RUNNING": 1
+          },
+          "place_detail_task": {
+            "PARTIAL": 266,
+            "PENDING": 888
+          }
+        },
         "table_names": [
           "beauty_style",
           "beauty_style_option",
@@ -221,21 +239,21 @@
       "detail_stream": {
         "worker": {
           "state": "RUNNING",
-          "time": "2026-12-12T12:36:31.391301+00:00",
-          "age_seconds": 14,
+          "time": "2026-12-12T12:37:22.358580+00:00",
+          "age_seconds": 43,
           "process_live": true
         },
         "counts": {
           "STREAM_START": 1,
           "BASE_COLLECTION_ENABLED": 1,
           "OBSERVER_READY": 1,
-          "CLICK_SENT": 56,
-          "DETAIL_REQUEST_STARTED": 116,
-          "BASE_STORED": 57,
-          "RESPONSE_ENQUEUED": 114,
-          "RESPONSE_NO_DETAIL": 110,
-          "BASE_SNAPSHOT_READ_ERROR": 36,
-          "ENTITY_STORED": 4,
+          "CLICK_SENT": 57,
+          "DETAIL_REQUEST_STARTED": 119,
+          "BASE_STORED": 58,
+          "RESPONSE_ENQUEUED": 117,
+          "RESPONSE_NO_DETAIL": 112,
+          "BASE_SNAPSHOT_READ_ERROR": 37,
+          "ENTITY_STORED": 5,
           "CLICK_SKIPPED": 1,
           "RESPONSE_ERROR": 2
         },
@@ -252,14 +270,14 @@
       "health": "RUNNING",
       "worker": {
         "state": "RUNNING",
-        "time": "2026-12-12T12:36:32.537350+00:00",
+        "time": "2026-12-12T12:37:52.143120+00:00",
         "age_seconds": 13,
         "process_live": true
       },
       "watchdog": {
         "state": null,
-        "time": "2026-12-12T12:36:41+00:00",
-        "age_seconds": 4,
+        "time": "2026-12-12T12:37:41+00:00",
+        "age_seconds": 24,
         "process_live": true
       },
       "services": {
@@ -274,17 +292,17 @@
       },
       "database": {
         "counts": {
-          "books": 29258,
-          "rankings": 44640,
-          "catalog_pages": 3185,
+          "books": 29290,
+          "rankings": 44682,
+          "catalog_pages": 3188,
           "categories": 4588,
           "category_edges": 4557
         },
         "queues": {
           "jobs": {
-            "completed": 6347,
+            "completed": 6352,
             "failed": 126,
-            "pending": 4311,
+            "pending": 4308,
             "running": 1
           }
         },
@@ -302,34 +320,34 @@
         ]
       },
       "monitor_counts": {
-        "books": 29258,
-        "rankings": 44640,
-        "pages": 3185,
+        "books": 29290,
+        "rankings": 44682,
+        "pages": 3188,
         "categories": 4588,
         "edges": 4557,
-        "search_jobs": 28819
+        "search_jobs": 28850
       },
       "controller": {
         "state": "BUDGET_COMPLETE",
         "time": "2026-12-05T12:35:26.654498+00:00",
-        "age_seconds": 604879,
+        "age_seconds": 604959,
         "process_live": false
       }
     },
     {
       "id": "scribd",
       "name": "Scribd",
-      "health": "DEGRADED",
+      "health": "RUNNING",
       "worker": {
         "state": "SEARCHING",
-        "time": "2026-12-12T12:36:28.410042+00:00",
-        "age_seconds": 17,
+        "time": "2026-12-12T12:37:51.736392+00:00",
+        "age_seconds": 14,
         "process_live": true
       },
       "watchdog": {
         "state": null,
-        "time": "2026-12-12T12:36:41+00:00",
-        "age_seconds": 4,
+        "time": "2026-12-12T12:37:41+00:00",
+        "age_seconds": 24,
         "process_live": true
       },
       "services": {
@@ -348,14 +366,15 @@
       },
       "database": {
         "counts": {
-          "candidates": 8033
+          "candidates": 8034,
+          "book_links": 29295
         },
         "queues": {
           "jobs": {
-            "candidates_ready": 2069,
-            "no_result": 8782,
+            "candidates_ready": 2070,
+            "no_result": 8788,
             "partial": 119,
-            "pending": 17849
+            "pending": 17873
           }
         },
         "table_names": [
@@ -370,18 +389,16 @@
       "ingest_health": "IDLE",
       "ingest_worker": {
         "state": "WAITING_SEARCH_RESULTS",
-        "time": "2026-12-12T12:36:36.189033+00:00",
-        "age_seconds": 9,
+        "time": "2026-12-12T12:37:52.507783+00:00",
+        "age_seconds": 13,
         "process_live": true
       },
       "monitor_counts": {
-        "pid": 67483,
-        "candidates": 8033,
+        "candidates": 8034,
         "network_requests": 0
       },
       "search_counts": {
-        "pid": 39142,
-        "processed": 1049
+        "processed": 1056
       }
     }
   ]
