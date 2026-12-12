@@ -1,0 +1,98 @@
+name: Locate native public Place detail initialization data without changing collection
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-origin-audit-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,collections,time,os,hashlib,gzip,re
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          out=root/'diagnostics/detail-origin-audit'/str(int(time.time()));out.mkdir(mode=0o700,parents=True)
+          fields={'name','businessName','address','roadAddress','roadAddr','tel','telephone','phone','phoneNumber','category','categoryName','businessHours','openingHours','coordinate','x','y','latitude','longitude'}
+          def analyze(value,source,fid):
+              matches=[];types=collections.Counter()
+              def walk(v,path):
+                  if isinstance(v,dict):
+                      t=v.get('__typename')
+                      if isinstance(t,str):types[t]+=1
+                      ids={k:str(v[k]) for k in ('id','placeId','businessId','business_id') if isinstance(v.get(k),(int,str)) and re.fullmatch(r'\d{4,20}',str(v[k]))}
+                      core=sorted(k for k in fields if k in v and v[k] not in (None,[],{},''))
+                      if core and (ids or t=='PlaceDetail' or len(core)>=3):matches.append(dict(path=path,typename=t,ids=ids,core=core,fields=sorted(v)))
+                      for k,x in v.items():walk(x,path+'.'+str(k))
+                  elif isinstance(v,list):
+                      for x in v[:100]:walk(x,path+'[]')
+              walk(value,'$')
+              if matches:
+                  matches.sort(key=lambda x:(fid in x['ids'].values(),len(x['core'])),reverse=True)
+                  print('DETAIL_CANDIDATES',source,'FRAME_ID',fid,json.dumps(matches[:8],ensure_ascii=False)[:12000],flush=True)
+              print('JSON_STRUCTURE',source,'FRAME_ID',fid,'TYPES',types.most_common(15),'CANDIDATE_COUNT',len(matches),flush=True)
+              return matches
+          seen=set()
+          def fid(url):
+              m=re.search(r'/[^/]+/(\d{4,20})(?:/|$)',urlsplit(url).path);return m.group(1) if m else None
+          def save(v,source,frame):
+              raw=json.dumps(v,ensure_ascii=False,separators=(',',':')).encode()
+              sha=hashlib.sha256(raw).hexdigest()
+              if sha in seen:return
+              seen.add(sha)
+              p=out/(sha+'.json.gz')
+              with gzip.open(p,'wb') as f:f.write(raw)
+              os.chmod(p,0o600)
+              analyze(v,source,frame)
+          def inspect_frame(page):
+              f=page.frame(name='entryIframe')
+              if not f or not fid(f.url):return
+              frame=fid(f.url)
+              print('DETAIL_FRAME',urlsplit(f.url).hostname,urlsplit(f.url).path,flush=True)
+              try:
+                  scripts=f.evaluate("""() => Array.from(document.querySelectorAll('script[type="application/json"],script#__NEXT_DATA__')).map(s=>({id:s.id,type:s.type,text:s.textContent})).filter(x=>x.text && x.text.length<10000000)""")
+                  print('INITIAL_JSON_SCRIPTS',frame,[(s['id'],s['type'],len(s['text'])) for s in scripts],flush=True)
+                  for s in scripts:
+                      try:save(json.loads(s['text']),'SCRIPT:'+s['id'],frame)
+                      except ValueError:pass
+                  # Observe recognized initialization objects only; no code injection or network requests.
+                  keys=f.evaluate("""() => Object.keys(window).filter(k=>/NEXT_DATA|INITIAL_STATE|APOLLO_STATE|PRELOADED_STATE/i.test(k))""")
+                  print('INITIAL_STATE_KEYS',frame,keys,flush=True)
+                  for k in keys:
+                      try:
+                          v=f.evaluate("(k) => JSON.parse(JSON.stringify(window[k]))",k)
+                          if v is not None:save(v,'WINDOW:'+k,frame)
+                      except Exception:pass
+              except Exception as e:print('FRAME_READ_ERROR',type(e).__name__,flush=True)
+          with sync_playwright() as pw:
+              b=pw.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=15000)
+              pages=[p for c in b.contexts for p in c.pages if urlsplit(p.url).hostname=='map.naver.com']
+              assert len(pages)==1
+              page=pages[0];ctx=page.context
+              def finished(req):
+                  try:
+                      f=req.frame
+                      if f.page!=page or f.name!='entryIframe':return
+                      resp=req.response()
+                      if not resp or resp.status!=200:return
+                      typ=resp.headers.get('content-type','').lower()
+                      host=urlsplit(req.url).hostname or ''
+                      if host!='naver.com' and not host.endswith('.naver.com'):return
+                      if 'json' in typ:
+                          data=resp.body()
+                          if len(data)<10000000:save(json.loads(data),'NETWORK:'+host+urlsplit(req.url).path,fid(f.url))
+                      elif req.resource_type=='document' and 'html' in typ:
+                          print('DETAIL_DOCUMENT',host,urlsplit(req.url).path,flush=True)
+                  except Exception as e:print('RESPONSE_READ_ERROR',type(e).__name__,flush=True)
+              ctx.on('requestfinished',finished)
+              for _ in range(15):
+                  inspect_frame(page);page.wait_for_timeout(4000)
+              ctx.remove_listener('requestfinished',finished)
+          print('AUDIT_ARCHIVE',out,'DISTINCT_JSON',len(seen),flush=True)
+          PY
