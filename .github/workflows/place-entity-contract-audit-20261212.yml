@@ -1,0 +1,62 @@
+name: Inspect actual place detail entity schema and original validation contract
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-entity-contract-audit-20261212.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,gzip,collections,datetime,sqlite3,re,inspect,windows_run as w,detail_public_v13 as p
+          r=pathlib.Path.home()/'HITEL-NaverPlace-9999'; print('UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          print('APPROVED_ROOTS',sorted(p.ROOTS))
+          print('ORIGINAL_VERIFIED_DETAIL_EVENTS',inspect.getsource(w.verified_detail_events))
+          print('ORIGINAL_DETAIL_EVIDENCE',inspect.getsource(w.detail_evidence))
+          db=r/'database-v1/place-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+              print('SECTION_COUNTS',c.execute('SELECT section_name,count(*) FROM place_detail_section GROUP BY section_name').fetchall())
+              for name in ('place_identity','place_detail_section','capture_response'):
+                  print('SCHEMA',name,[x[1] for x in c.execute('PRAGMA table_info('+name+')')])
+              q=c.execute("SELECT place_id,section_name,public_value_json FROM place_detail_section WHERE section_name IN ('placeDetail','business','visitorReviewStats') LIMIT 10")
+              for pid,k,v in q:
+                  try:x=json.loads(v)
+                  except:continue
+                  print('SAVED_ENTITY',pid,k,{'type':type(x).__name__,'typename':x.get('__typename') if isinstance(x,dict) else None,'keys':list(x)[:40] if isinstance(x,dict) else None,'id_matches':str(x.get('id') or x.get('placeId'))==str(pid) if isinstance(x,dict) else None})
+          counts=collections.Counter(); example={}; raw_files=0
+          def walk(x,pid,root,path=()):
+              if isinstance(x,dict):
+                  typ=x.get('__typename')
+                  keys=set(x)
+                  if typ:
+                      ids=[str(x[k]) for k in ('id','placeId','businessId','providerId') if k in x and isinstance(x[k],(str,int))]
+                      own=pid in ids
+                      key=(root,str(typ),own,tuple(sorted(keys)))
+                      counts[key]+=1
+                      example.setdefault(key,{'pid':pid,'path':'.'.join(path),'id_present':bool(ids),'keys':sorted(keys),'matched':own})
+                  for k,v in x.items():walk(v,pid,root,path+(k,))
+              elif isinstance(x,list):
+                  for v in x:walk(v,pid,root,path+('[]',))
+          for f in sorted((r/'diagnostics/detail-v1').glob('*/events.jsonl')):
+              for l in f.read_text().splitlines():
+                  try:e=json.loads(l)
+                  except ValueError:continue
+                  if e.get('event')!='DETAIL_RAW_JSON':continue
+                  try:obj=json.loads(gzip.decompress((f.parent/e['file']).read_bytes()))
+                  except Exception:continue
+                  raw_files+=1;pid=str(e.get('place_id'))
+                  for row in obj if isinstance(obj,list) else [obj]:
+                      if not isinstance(row,dict) or not isinstance(row.get('data'),dict):continue
+                      for k,v in row['data'].items():walk(v,pid,k,(k,))
+          print('RAW_FILES',raw_files)
+          for k,n in counts.most_common(70):
+              root,typ,matched,fields=k
+              if root in ('user','naverTalk','unifiedCoupons','visitorReviews','visitorReviewPhotos','photoViewer'):continue
+              print('ENTITY_SCHEMA',root,typ,'matched',matched,'count',n,json.dumps(example[k],ensure_ascii=False))
+          PY
