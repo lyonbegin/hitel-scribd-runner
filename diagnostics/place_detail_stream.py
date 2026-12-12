@@ -105,44 +105,84 @@ class Stream:
         if self.worker.is_alive():
             self.q.put(self.stop,timeout=10);self.worker.join(timeout=30)
         self.record('STREAM_STOP',writer_alive=self.worker.is_alive())
-def install(w,root,cadence=12.0):
+def attach_listener(stream,ctx,page):
+    requests={}
+    def on_request(req):
+        try:
+            u=urlsplit(req.url);rf=req.frame
+            if u.hostname!='pcmap-api.place.naver.com' or u.path!='/graphql' or req.method!='POST' or rf.page!=page or rf.name!='entryIframe':return
+            x=uuid.uuid4().hex
+            requests[req]={'request_id':x,'time':utc(),'frame_id':frame_id(rf.url),'ops':req.post_data_json}
+            stream.record('DETAIL_REQUEST_STARTED',request_id=x,frame_id=requests[req]['frame_id'])
+        except Exception as exc:stream.record('RESPONSE_ERROR',reason='REQUEST_METADATA',error=type(exc).__name__)
+    def on_finished(req):
+        item=requests.pop(req,None)
+        if item is None:return
+        try:
+            resp=req.response()
+            if resp is None or resp.status!=200 or 'json' not in resp.headers.get('content-type','').lower():
+                stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='NON_JSON_OR_HTTP',status=resp.status if resp else None);return
+            if int(resp.headers.get('content-length','0') or 0)>2000000:
+                stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='BODY_SIZE_LIMIT');return
+            item['body']=resp.body()
+            if len(item['body'])>2000000:stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='BODY_SIZE_LIMIT');return
+            stream.submit(item)
+        except Exception as exc:stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='BODY_READ',error=type(exc).__name__)
+    def on_failed(req):
+        item=requests.pop(req,None)
+        if item:stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='NATIVE_REQUEST_FAILED')
+    ctx.on('request',on_request);ctx.on('requestfinished',on_finished);ctx.on('requestfailed',on_failed)
+    def detach():
+        ctx.remove_listener('request',on_request);ctx.remove_listener('requestfinished',on_finished);ctx.remove_listener('requestfailed',on_failed)
+        if requests:stream.record('INFLIGHT_AT_OBSERVER_END',count=len(requests))
+    return detach
+
+class BrowserObserver:
+    def __init__(self,stream,port):
+        self.stream=stream;self.port=port;self.stop=threading.Event();self.ready=threading.Event();self.error=None
+        self.thread=threading.Thread(target=self.run,daemon=True,name='place-browser-observer');self.thread.start()
+        if not self.ready.wait(20) or self.error:raise RuntimeError('DETAIL_OBSERVER_START_FAILED:'+str(self.error))
+    def run(self):
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                browser=pw.chromium.connect_over_cdp('http://127.0.0.1:'+str(self.port),timeout=15000)
+                candidates=[(ctx,p) for ctx in browser.contexts for p in ctx.pages if urlsplit(p.url).hostname=='map.naver.com']
+                if len(candidates)!=1:raise RuntimeError('DETAIL_OBSERVER_PORTAL_NOT_UNIQUE')
+                ctx,page=candidates[0];detach=attach_listener(self.stream,ctx,page)
+                self.stream.record('OBSERVER_READY',port=self.port);self.ready.set()
+                try:
+                    while not self.stop.is_set():
+                        page.wait_for_timeout(250)
+                finally:detach()
+                # Detach the Playwright client only; never close the browser, context or portal.
+        except Exception as e:
+            self.error=type(e).__name__+':'+str(e)[:180]
+            self.stream.record('OBSERVER_ERROR',error=self.error);self.ready.set()
+    def close(self):
+        self.stop.set();self.thread.join(10)
+
+def install(w,root,cadence=12.0,observer_port=None):
     stream=Stream(root)
+    observer=BrowserObserver(stream,observer_port) if observer_port else None
+    if observer:
+        original_close=stream.close
+        def close_stream():
+            observer.close();original_close()
+        stream.close=close_stream
     def producer(c,m,g,frame,sid,seq,event):
         rows=event['value']['businesses']['items'];targets={}
         for row in rows:
             x=m.w.pid(row.get('id') or row.get('placeId'));title=str(row.get('name') or '').strip()
             if x and title:targets[x]=title
         names=collections.Counter(targets.values());contract=m.CONTRACT.get(m.CURRENT_CATEGORY)
-        requests={};clicked=0;errors=0;ctx=g.page.context
-        def on_request(req):
-            try:
-                u=urlsplit(req.url);rf=req.frame
-                if u.hostname!='pcmap-api.place.naver.com' or u.path!='/graphql' or req.method!='POST' or rf.page!=g.page or rf.name!='entryIframe':return
-                x=uuid.uuid4().hex
-                requests[req]={'request_id':x,'time':utc(),'frame_id':frame_id(rf.url),'ops':req.post_data_json}
-                stream.record('DETAIL_REQUEST_STARTED',request_id=x,frame_id=requests[req]['frame_id'])
-            except Exception as exc:stream.record('RESPONSE_ERROR',reason='REQUEST_METADATA',error=type(exc).__name__)
-        def on_finished(req):
-            item=requests.pop(req,None)
-            if item is None:return
-            try:
-                resp=req.response()
-                if resp is None or resp.status!=200 or 'json' not in resp.headers.get('content-type','').lower():
-                    stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='NON_JSON_OR_HTTP',status=resp.status if resp else None);return
-                if int(resp.headers.get('content-length','0') or 0)>2000000:
-                    stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='BODY_SIZE_LIMIT');return
-                item['body']=resp.body()
-                if len(item['body'])>2000000:stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='BODY_SIZE_LIMIT');return
-                stream.submit(item)
-            except Exception as exc:stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='BODY_READ',error=type(exc).__name__)
-        def on_failed(req):
-            item=requests.pop(req,None)
-            if item:stream.record('RESPONSE_ERROR',request_id=item['request_id'],reason='NATIVE_REQUEST_FAILED')
-        ctx.on('request',on_request);ctx.on('requestfinished',on_finished);ctx.on('requestfailed',on_failed)
+        clicked=0;errors=0;detach=None
+        if observer is None:detach=attach_listener(stream,g.page.context,g.page)
         try:
             g.phase='detail'
             for i,(x,title) in enumerate(targets.items(),1):
                 g.check()
+                if observer and observer.error:raise RuntimeError('DETAIL_OBSERVER_FAILED:'+observer.error)
                 if not contract:
                     stream.record('CLICK_SKIPPED',index=i,reason='NO_CATEGORY_UI_SELECTOR');errors+=1;continue
                 try:
@@ -166,8 +206,7 @@ def install(w,root,cadence=12.0):
                     errors+=1;stream.record('CLICK_SKIPPED',index=i,reason=type(exc).__name__,message=str(exc)[:180]);continue
             g.check()
         finally:
-            ctx.remove_listener('request',on_request);ctx.remove_listener('requestfinished',on_finished);ctx.remove_listener('requestfailed',on_failed)
-            if requests:stream.record('INFLIGHT_AT_PAGE_END',count=len(requests))
+            if detach:detach()
         result={'target_rows':len(rows),'unique_targets':len(targets),'clicks_sent':clicked,'click_errors':errors}
         stream.record('PAGE_PRODUCER_DONE',**result);return result
     # Replace only the in-process task gate and old detail resume plan. Do not alter original source files.
