@@ -1,0 +1,39 @@
+name: Verify detail retry scheduling and observer failures
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-detail-retry-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Read current retry scheduler and aggregate recent errors
+        run: |
+          python3 - <<'PY'
+          import pathlib,sqlite3,json,collections,re,datetime
+          h=pathlib.Path.home(); land=h/'HITEL-NaverLand/database-v1'; place=h/'HITEL-NaverPlace-9999'
+          p=land/'sqlite-progress-watchdog.py'; lines=p.read_text().splitlines()
+          for i in range(100,164):print('LAND_CODE',i+1,lines[i])
+          with sqlite3.connect((land/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              print('DETAIL_RETRY_COUNTS',c.execute("select prior_status,coalesce(prior_error,''),count(*) from watchdog_retry_history where kind='detail' group by 1,2 order by 3 desc limit 10").fetchall())
+              print('SCOPE_RETRY_COUNTS',c.execute("select prior_status,count(*) from watchdog_retry_history where kind='scope' group by 1").fetchall())
+              print('RECENT_DETAIL_COMMITS',c.execute("select count(*) from detail_task where status='COMPLETED' and julianday(updated_at)>=julianday('now','-30 minutes')").fetchone())
+          p=place/'monitor-v1/place_detail_stream.py'; lines=p.read_text().splitlines()
+          for i in range(140,min(250,len(lines))):print('PLACE_CODE',i+1,lines[i])
+          d=place/'detail-stream-v1'
+          for p in d.glob('*.jsonl'):
+              tally=collections.Counter(); total=0
+              with p.open(errors='replace') as f:
+                  for line in f:
+                      try:o=json.loads(line)
+                      except ValueError:continue
+                      event=o.get('event')
+                      if event in ('CLICK_SKIPPED','RESPONSE_ERROR','OBSERVER_ERROR','BASE_SNAPSHOT_DEFERRED'):
+                          reason=str(o.get('reason') or o.get('error') or o.get('message') or '')[:120]
+                          reason=re.sub(r'https?://[^\s]+','[URL]',reason);reason=re.sub(r'\b\d{7,}\b','[ID]',reason)
+                          tally[(event,reason)]+=1;total+=1
+              print('PLACE_LOG',p.name,'ERRORS',tally.most_common(15))
+          PY
