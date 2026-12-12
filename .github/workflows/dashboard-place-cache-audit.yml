@@ -1,0 +1,45 @@
+name: Inspect currently displayed Place detail JSON cache without new requests
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-place-cache-audit.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Inspect current visible frame schema only
+        run: |
+          python3 - <<'PY'
+          import pathlib,subprocess,sys,os
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          p=subprocess.run(['ps','-axo','pid=,command='],capture_output=True,text=True)
+          for line in p.stdout.splitlines():
+              if 'place_detail_stream.py' in line and 'python' in line.lower():
+                  print('ACTIVE_STREAM_PROCESS',line.strip().split()[0])
+          for path in [root/'.venv/bin/python',root/'venv/bin/python',pathlib.Path(sys.executable)]:
+              if not path.exists():continue
+              result=subprocess.run([str(path),'-c','import playwright'],capture_output=True,timeout=5)
+              if result.returncode==0:
+                  print('PLAYWRIGHT_AVAILABLE',str(path.relative_to(root)) if path.is_relative_to(root) else path.name)
+                  code="""from playwright.sync_api import sync_playwright
+          from urllib.parse import urlsplit
+          import json
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=8000)
+              pages=[x for c in b.contexts for x in c.pages if urlsplit(x.url).hostname=='map.naver.com']
+              print('PORTAL_COUNT',len(pages))
+              if len(pages)==1:
+                  f=pages[0].frame(name='entryIframe')
+                  if f:
+                      result=f.evaluate('''()=>{const s=window.__APOLLO_STATE__;if(!s)return {available:false};const entries=Object.entries(s);return {available:true,total:entries.length,detail:entries.filter(([k,v])=>v&&v.__typename==='PlaceDetail').map(([k,v])=>({field_names:Object.keys(v).sort(),key_kind:k.split(':')[0]})).slice(0,5),base:entries.filter(([k,v])=>v&&v.__typename==='PlaceDetailBase').length,root_fields:Object.keys(s.ROOT_QUERY||{}).map(k=>k.split('(')[0]).slice(0,35)}}''')
+                      print('CURRENT_CACHE_SHAPE',json.dumps(result,ensure_ascii=False))
+              """
+                  q=subprocess.run([str(path),'-c',code],capture_output=True,text=True,timeout=20)
+                  print(q.stdout)
+                  print('CACHE_PROBE_EXIT',q.returncode)
+                  if q.returncode:print('CACHE_PROBE_ERROR',q.stderr.splitlines()[-1][:160] if q.stderr else 'unknown')
+                  break
+          PY
