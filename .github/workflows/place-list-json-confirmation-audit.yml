@@ -1,0 +1,30 @@
+name: Inspect Place list JSON confirmation diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-list-json-confirmation-audit.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Read current list confirmation failure code and logged reasons
+        run: |
+          python3 - <<'PY'
+          import pathlib,re
+          r=pathlib.Path.home()/'HITEL-NaverPlace-9999'; source=r/'source-v13-windows-exact-original-20261212/windows_run.py'
+          lines=source.read_text().splitlines(); hits=set()
+          for i,l in enumerate(lines):
+              if 'LIST_JSON_NOT_CONFIRMED' in l or 'def list_reasons' in l or 'def matching' in l or 'def wait_until' in l:
+                  hits.update(range(max(0,i-15),min(len(lines),i+24)))
+          for i in sorted(hits):print('CODE',i+1,lines[i][:350])
+          p=r/'monitor-v1/recovery-collector.log'
+          if p.exists():
+              with p.open('rb') as f:f.seek(max(0,p.stat().st_size-160000));s=f.read().decode(errors='replace')
+              for l in s.splitlines():
+                  if '2026-12-13T00:2' not in l:continue
+                  if any(k in l for k in ('LIST_JSON','PAGE_CONTROL','LIST_RESPONSE','LIST_REJECT','SHAPE','SCOPE','WAIT_','GRAPHQL','NATIVE_REQUEST')):
+                      l=re.sub(r'https?://[^\s]+','[URL]',l);l=re.sub(r'\b\d{7,}\b','[ID]',l);print('RECENT',l[:400])
+          PY
