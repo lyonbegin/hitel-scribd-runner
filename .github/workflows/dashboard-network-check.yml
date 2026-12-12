@@ -1,0 +1,26 @@
+name: Check credential-free Mac dashboard connectivity
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-network-check.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Check existing network tool availability without changing Mac
+        run: |
+          for x in cloudflared tailscale ngrok brew; do
+            if command -v "$x" >/dev/null 2>&1; then printf '%s AVAILABLE\n' "$x"; else printf '%s ABSENT\n' "$x"; fi
+          done
+          echo "STATUS_PORT_CHECK"
+          python3 - <<'PY'
+          import socket
+          for port in (18784,18785):
+              s=socket.socket()
+              try:s.bind(('127.0.0.1',port));print(port,'FREE')
+              except OSError:print(port,'IN_USE')
+              finally:s.close()
+          PY
