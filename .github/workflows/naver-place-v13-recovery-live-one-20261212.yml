@@ -1,0 +1,56 @@
+name: V13 recovery single live task verification
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-recovery-live-one-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  verify-live:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 12
+    steps:
+      - name: Run installed unmodified recovery candidate using one existing search task
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v13-recovery-20261212"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import sqlite3,tempfile,json
+          from pathlib import Path
+          import windows_client as wc
+          import windows_run as wr
+          home=Path.home();root=home/'HITEL-NaverPlace-9999'
+          marks=(root/'database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json',root/'source-v13-recovery-20261212/database-v1/site-probe-stop.json')
+          if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          db=Path(tempfile.mkdtemp(prefix='recovery-live-one-',dir=root))/'place-research-v1.sqlite3'
+          wc.init(db)
+          m=wr.configure(db)
+          key=m.region.key('11110','호텔',1)
+          with sqlite3.connect(db) as c:
+              c.execute('DELETE FROM collection_task WHERE task_id!=?',(key,))
+              assert c.execute('SELECT count(*) FROM collection_task').fetchone()[0]==1
+          print('LIVE_TEST_DB',db,flush=True)
+          print('LIVE_TEST_SCOPE 서울 종로구 가회동 호텔 offset=1 jobs=1 original_runtime_functions=true',flush=True)
+          try:
+              wr.run(db,1,9566)
+          finally:
+              with sqlite3.connect(db) as c:
+                  tables=('place_identity','search_page','search_page_member','capture_response','place_detail_section')
+                  print('LIVE_ACTUAL_COUNTS',json.dumps({t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in tables}),flush=True)
+                  print('LIVE_QUEUE_STATES',dict(c.execute('SELECT state,count(*) FROM collection_task GROUP BY state')),flush=True)
+                  print('LIVE_INTEGRITY',c.execute('PRAGMA quick_check').fetchone()[0],flush=True)
+                  print('LIVE_FK_ERRORS',len(c.execute('PRAGMA foreign_key_check').fetchall()),flush=True)
+              if (db.parent/'site-probe-stop.json').exists():print('LIVE_ACCESS_STOP_PRESERVED',db.parent/'site-probe-stop.json',flush=True)
+          with sqlite3.connect(db) as c:
+              assert c.execute('SELECT count(*) FROM search_page').fetchone()[0]>=1, 'LIVE_LIST_NOT_CONFIRMED'
+              assert c.execute('SELECT state FROM collection_task WHERE task_id=?',(key,)).fetchone()[0]=='COMPLETED','LIVE_TASK_NOT_COMPLETED'
+              print('LIVE_TASK_CONFIRMED no production DB write',flush=True)
+          PY
