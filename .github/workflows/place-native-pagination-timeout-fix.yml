@@ -1,0 +1,58 @@
+name: Extend normal Place pagination action timeouts at runtime
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-native-pagination-timeout-fix.yml']
+permissions:
+  contents: read
+jobs:
+  correction:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Patch only Mac stream runtime wrapper; keep original source intact
+        run: |
+          python3 - <<'PY'
+          import pathlib,os,json,shutil,hashlib,subprocess,sys,datetime
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; m=root/'monitor-v1'; stop=root/'database-v1/site-probe-stop.json'
+          if stop.exists():raise SystemExit('ACCESS_STOP_PRESERVED')
+          stream=m/'place_detail_stream.py'; a=stream.read_text()
+          source=root/'source-v13-windows-exact-original-20261212/windows_run.py'
+          before=hashlib.sha256(source.read_bytes()).hexdigest()
+          needle='    # Replace only the in-process task gate and old detail resume plan. Do not alter original source files.'
+          if a.count(needle)!=1:raise SystemExit('EXPECTED_RUNTIME_PATCH_ANCHOR_NOT_FOUND')
+          patch='\n'.join([
+              '    # Normal native actionability checks remain; only allow more time for a slow renderer.',
+              '    for func,old_timeout,new_timeout in ((w.click_page,"timeout=7000","timeout=20000"),(w.eligible_page_controls,"timeout=1500","timeout=5000")):',
+              '        source_code=inspect.getsource(func)',
+              '        if source_code.count(old_timeout)!=1:raise RuntimeError("PAGINATION_CONTRACT_CHANGED:"+func.__name__)',
+              '        exec(compile(source_code.replace(old_timeout,new_timeout,1),w.__file__,"exec"),w.__dict__)',
+              '    stream.record("PAGINATION_TIMEOUTS_CONFIGURED",click_ms=20000,attribute_ms=5000)',
+              ''
+          ])
+          a=a.replace(needle,patch+needle,1)
+          candidate=stream.with_suffix('.candidate.py');candidate.write_text(a)
+          subprocess.run([sys.executable,'-m','py_compile',str(candidate)],check=True)
+          # Independently verify exact original function shapes (no import, no website action).
+          import ast
+          tree=ast.parse(source.read_text())
+          for name,old in [('click_page','timeout=7000'),('eligible_page_controls','timeout=1500')]:
+              fn=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name==name)
+              fragment=ast.get_source_segment(source.read_text(),fn)
+              assert fragment.count(old)==1
+          stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+          bk=stream.with_name(stream.stem+'.before-pagination-timeout-'+stamp+'.py')
+          shutil.copy2(stream,bk);shutil.copymode(stream,candidate);os.replace(candidate,stream)
+          try:
+              if stop.exists():raise RuntimeError('ACCESS_STOP_PRESERVED')
+              st=json.loads((root/'detail-stream-v1/status.json').read_text());pid=st.get('pid')
+              if not isinstance(pid,int):raise RuntimeError('STREAM_PID_UNKNOWN')
+              plan=m/'planned-restart.json';temp=plan.with_suffix('.tmp')
+              if plan.exists():raise RuntimeError('EXISTING_RESTART_REQUEST_PRESERVED')
+              temp.write_text(json.dumps({'pid':pid,'module_sha256':hashlib.sha256(stream.read_bytes()).hexdigest(),'reason':'OPERATOR_DETAIL_PACING_UPDATE'}))
+              os.chmod(temp,0o600);os.replace(temp,plan)
+              assert hashlib.sha256(source.read_bytes()).hexdigest()==before
+              print('NATIVE_PAGINATION_TIMEOUT_PATCH_QUEUED',pid,'ORIGINAL_SOURCE_UNCHANGED',True)
+          except Exception:
+              shutil.copy2(bk,stream);raise
+          PY
