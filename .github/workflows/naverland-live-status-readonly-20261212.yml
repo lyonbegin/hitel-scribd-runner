@@ -39,3 +39,5 @@ jobs:
               j={k:v for k,v in j.items() if k not in ('progress_signature','query')}
               print('OTHER_STATUS',p.name,json.dumps(j,ensure_ascii=False)[:2600])
           PY
+
+# Verify actual collection evidence after original-source resume.
