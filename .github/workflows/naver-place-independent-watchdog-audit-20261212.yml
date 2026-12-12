@@ -1,0 +1,57 @@
+name: Audit independent Mac watchdogs and live Place progress
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-independent-watchdog-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: place-monitor-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Read existing Mac watchdog architecture and current Place SQLite progress
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          python3 -u - <<'PY'
+          import ast, json, sqlite3, datetime, subprocess
+          from pathlib import Path
+          h=Path.home()
+          for label in ('naverland','naverplace'):
+              p=h/('actions-runner-'+label)/'runner_watchdog.py'
+              print('WATCHDOG_SOURCE',label,'exists',p.exists(),flush=True)
+              if p.exists():
+                  tree=ast.parse(p.read_text())
+                  print('WATCHDOG_FUNCTIONS',label,[n.name for n in ast.walk(tree) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))])
+                  for n in ast.walk(tree):
+                      if isinstance(n,ast.Call):
+                          f=ast.unparse(n.func) if hasattr(ast,'unparse') else ''
+                          if f in ('time.sleep','subprocess.Popen','subprocess.run','os.kill'):
+                              print('WATCHDOG_CALL',label,f,'line',n.lineno)
+              app=h/('HITEL-NaverLand-mac' if label=='naverland' else 'HITEL-NaverPlace-mac')
+              for f in (app/'runner_watchdog.log',h/('HITEL-NaverLand' if label=='naverland' else 'HITEL-NaverPlace-9999')/'live.log'):
+                  if f.exists(): print('LOG_METADATA',str(f),f.stat().st_size,datetime.datetime.fromtimestamp(f.stat().st_mtime).isoformat())
+          out=subprocess.run(['ps','-axo','pid,etime,command'],text=True,capture_output=True,check=True).stdout
+          for line in out.splitlines():
+              if 'runner_watchdog.py' in line and 'python' in line and 'ps -axo' not in line:
+                  parts=line.split(None,2);print('WATCHDOG_PROCESS',parts[0],parts[1], 'place' if 'naverplace' in line.lower() else 'land' if 'naverland' in line.lower() else 'other')
+          root=h/'HITEL-NaverPlace-9999/database-v1'
+          db=root/'place-research-v1.sqlite3'
+          print('PRODUCTION_DB_EXISTS',db.exists())
+          if not db.exists(): raise SystemExit('PLACE_DATABASE_NOT_ON_THIS_MAC')
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              c.execute('PRAGMA query_only=ON')
+              print('LIVE_QUEUE',c.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall())
+              for t in ('place_identity','capture_response','search_page','place_detail_task'):
+                  print('LIVE_COUNT',t,c.execute('SELECT count(*) FROM '+t).fetchone()[0])
+              print('LIVE_RUNNING',c.execute("SELECT task_id,updated_at FROM collection_task WHERE state='RUNNING' LIMIT 3").fetchall())
+              print('LIVE_DETAIL_STATES',c.execute('SELECT state,count(*) FROM place_detail_task GROUP BY state').fetchall())
+          for name in ('collector-heartbeat.json','collector-events.jsonl','site-probe-stop.json'):
+              p=root/name
+              print('LIVE_STATUS_FILE',name,p.exists(),datetime.datetime.fromtimestamp(p.stat().st_mtime).isoformat() if p.exists() else None)
+          PY
