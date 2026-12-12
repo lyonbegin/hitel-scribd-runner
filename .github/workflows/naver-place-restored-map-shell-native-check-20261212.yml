@@ -1,0 +1,70 @@
+name: One native map shell check with restored source
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-restored-map-shell-native-check-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  native-check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Verify map parent, native iframe and first-page response without production DB writes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-seoul-map-shell-restored-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          import windows_run as wr
+          from category_routes_v5 import guard_page,map_search_url,map_shell_document_allowed,document_allowed,LIST_PATHS
+          home=Path.home();root=home/'HITEL-NaverPlace-9999';db=root/'database-v1/place-research-v1.sqlite3'
+          marks=[db.parent/'site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json']
+          marks+=list(root.glob('recovery-*/site-probe-stop.json'))+list(root.glob('source-v13-*/database-v1/site-probe-stop.json'))
+          if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          m=wr.configure(db)
+          scope={'query':'\uc11c\uc6b8 \uc885\ub85c\uad6c \uccad\uc6b4\ub3d9 \ub9c8\ud2b8','category':'\ub9c8\ud2b8','start_offset':1}
+          with sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=10000)
+              options=[p for c in browser.contexts for p in c.pages if urlsplit(p.url).hostname=='map.naver.com' or (document_allowed(p.url) and urlsplit(p.url).path in LIST_PATHS)]
+              if len(options)!=1:raise RuntimeError('EXPECTED_SINGLE_DEDICATED_PORTAL_TAB:'+str(len(options)))
+              page=options[0]
+              guard_page(page,map_shell=True)
+              from trace_diagnostics import BrowserTrace
+              diag=BrowserTrace(page,wr.log,m.ALLOWED)
+              g=m.Browser(page);g.diagnostics=diag
+              try:
+                  g.check()
+                  url=map_search_url(scope['query'],scope['category'])
+                  print('MAP_SHELL_NATIVE_START',urlsplit(url).hostname,'/p/search/',flush=True)
+                  response=page.goto(url,wait_until='commit',timeout=30000)
+                  g.check()
+                  print('MAP_SHELL_NATIVE_HTTP',response.status if response else None,flush=True)
+                  if response is None or response.status!=200 or not map_shell_document_allowed(response.url):
+                      raise RuntimeError('MAP_SHELL_DOCUMENT_NOT_CONFIRMED')
+                  frame=wr.wait_until(g,lambda:wr.visible_frame(page),timeout=30,label='MAP_SEARCH_IFRAME')
+                  if frame is None:
+                      print('MAP_FRAME_INVENTORY',[(f.name,urlsplit(f.url).hostname,urlsplit(f.url).path) for f in page.frames],flush=True)
+                      raise RuntimeError('LIST_FRAME_NOT_FOUND')
+                  print('MAP_SEARCH_IFRAME_CONFIRMED',frame.name,urlsplit(frame.url).hostname,urlsplit(frame.url).path,flush=True)
+                  def inspect_list():
+                      g.check()
+                  events=wr.capture_list(g,frame,scope,1,inspect_list)
+                  g.check()
+                  if not events:
+                      print('MAP_LIST_ROOTS',[(e.get('root'),wr.list_reasons(e,scope)) for e in g.events],flush=True)
+                      raise RuntimeError('LIST_JSON_NOT_CONFIRMED')
+                  rows=events[0]['value']['businesses']['items']
+                  print('MAP_NATIVE_LIST_JSON_CONFIRMED',len(rows),'reported_total',events[0]['value']['businesses'].get('total'),flush=True)
+              finally:
+                  diag.report('MAP_NATIVE_FINAL_NETWORK')
+          PY
