@@ -1,0 +1,49 @@
+name: Seoul legal dong and production category scope audit
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-seoul-dong-scope-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          cd "$ROOT/source-v13-recovery-dynamic-pagination-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import inspect,tempfile,sqlite3,json,re
+          from pathlib import Path
+          import windows_run as wr,category_routes_v5 as routes
+          root=Path.home()/'HITEL-NaverPlace-9999'
+          with tempfile.TemporaryDirectory() as d:
+              m=wr.configure(Path(d)/'inspection.sqlite3')
+              for label,v in [('REGION_CATEGORIES',m.region.CATEGORIES),('REGION_DISTRICTS',m.region.DISTRICTS),('FIRST_DONGS',m.region.FIRST_DONGS),('CATEGORY_ROUTES',routes.ROUTES),('CATEGORY_CONTRACT',m.CONTRACT)]:
+                  print(label,json.dumps(v,ensure_ascii=False,default=str))
+              print('REGION_SOURCE_START')
+              print(inspect.getsource(m.region))
+              print('REGION_SOURCE_END')
+          db=root/'database-v1/place-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              print('PROD_QUEUE',c.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall())
+              print('PROD_CATEGORY_COUNTS',c.execute("SELECT json_extract(scope_json,'$.category'),count(*) FROM collection_task GROUP BY 1").fetchall())
+              print('PROD_DB_TABLES',c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall())
+          home=Path.home()
+          for p in sorted(home.iterdir()):
+              if p.is_dir() and re.search(r'HITEL.*(?:Naver|Place|RealEstate)',p.name,re.I):
+                  for f in p.iterdir():
+                      if f.is_file() and re.search(r'(region|dong|category|catalog|법정동|업종)',f.name,re.I):print('SCOPE_FILE',f)
+                      if f.is_dir() and f.name in ('data','database-v1','config','regions','source'):
+                          for x in f.iterdir():
+                              if x.is_file() and re.search(r'(region|dong|category|catalog|법정동|업종)',x.name,re.I):print('SCOPE_FILE',x)
+          for p in (root/'database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json'):
+              print('STOP_STATUS',p,p.exists())
+          PY
