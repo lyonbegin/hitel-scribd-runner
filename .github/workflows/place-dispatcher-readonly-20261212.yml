@@ -1,0 +1,29 @@
+name: Read current Place dispatcher and source hashes
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-dispatcher-readonly-20261212.yml]
+permissions:
+  actions: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        env:
+          GH_READ: ${{ github.token }}
+        run: |
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib as P,json,subprocess,re,urllib.request,os,hashlib
+          h=P.Path.home();root=h/'HITEL-NaverPlace-9999'
+          req=urllib.request.Request('https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/runs/48950396114',headers={'Authorization':'Bearer '+os.environ['GH_READ'],'Accept':'application/vnd.github+json','User-Agent':'place-diagnostics'})
+          with urllib.request.urlopen(req,timeout=12) as r:j=json.load(r)
+          print('WORKFLOW',j.get('path'),j.get('head_sha'),j.get('head_branch'),j.get('status'))
+          path=h/'actions-runner-naverplace/_work/_temp/4347233d-9bd0-45c1-b97d-fe684cdb4196.sh'
+          if path.is_file():
+              for i,l in enumerate(path.read_text().splitlines(),1):
+                  if re.search(r'(?i)token|password|cookie|authorization|secret',l):print('SCRIPT',i,'[REDACTED]');continue
+                  print('SCRIPT',i,l)
+          PY
