@@ -1,0 +1,50 @@
+name: Audit Kyobo linked Scribd discovery and ingest current state
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-linked-scribd-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect local discovery queue, candidate links, ingest and service state
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" -u - <<'PY'
+          import ast,json,datetime,sqlite3,plistlib,subprocess,os
+          from pathlib import Path
+          r=Path.home()/'HITEL-Kyobo-mac';d=r/'domestic-db'
+          print('AUDIT_TIME_UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          for label in ('com.hitel.kyobo.ddg-search-v1','com.hitel.kyobo.scribd-result-ingest-v1','com.hitel.kyobo.progress-watchdog','com.hitel.kyobo.catalog-collector-v3'):
+              res=subprocess.run(['launchctl','print','gui/'+str(os.getuid())+'/'+label],text=True,capture_output=True)
+              print('SERVICE',label,*[x.strip() for x in res.stdout.splitlines() if any(k in x for k in ('state =','pid =','runs =','last exit code'))])
+          for p in (d/'ddg-search-status.json',d/'ddg-search-stop.json',d/'scribd-ranked-ingest-status.json',d/'collector-status.json',d/'access-stop.json',d/'operator-stop.json'):
+              print('STATUS_FILE',p.name,p.read_text()[:1500] if p.is_file() else 'MISSING')
+          with sqlite3.connect((d/'scribd.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              c.execute('PRAGMA query_only=ON')
+              print('SQL_TABLES',c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY 1").fetchall())
+              for t in ('jobs','book_links','candidates'):
+                  print('TABLE',t,'count',c.execute('SELECT count(*) FROM '+t).fetchone()[0],'columns',[x[1] for x in c.execute('PRAGMA table_info('+t+')')])
+              print('JOB_STATES',c.execute('SELECT status,count(*) FROM jobs GROUP BY status').fetchall())
+              print('DISTINCT_DOCUMENT_IDS',c.execute('SELECT count(DISTINCT document_id) FROM candidates').fetchone()[0])
+              print('LAST_JOB_UPDATE',c.execute('SELECT max(updated_at) FROM jobs').fetchone()[0])
+              print('FAILED_CODES',[(str(x).split(' at https:')[0][:160],n) for x,n in c.execute("SELECT last_error,count(*) FROM jobs WHERE status IN ('failed','partial','blocked') GROUP BY last_error ORDER BY 2 DESC LIMIT 12")])
+              print('DB_HEALTH',c.execute('PRAGMA quick_check').fetchone(),len(c.execute('PRAGMA foreign_key_check').fetchall()))
+          for name in ('ddg_search_v2.py','scribd_result_ingest_v1.py'):
+              p=d/name;s=p.read_text();t=ast.parse(s)
+              print('SOURCE',name,len(s.splitlines()),[n.name for n in ast.walk(t) if isinstance(n,ast.FunctionDef)])
+              needles=('THREE_CONSECUTIVE_SEARCH_ERRORS','ddg-search-stop','WAITING_SEARCH_RESULTS','NO_VALID_DOCUMENT_LINKS','database is locked','search_result','candidates_ready','document_id','network_requests','book_links','download','connect_over_cdp','time.sleep','status(','INSERT','ON CONFLICT','BEGIN IMMEDIATE')
+              for i,l in enumerate(s.splitlines(),1):
+                  if any(k in l for k in needles):print('CODE_MARKER',name,i,l.strip()[:350])
+          for p in (d/'ddg-search.stdout.log',d/'ddg-search.stderr.log'):
+              if p.exists():
+                  print('LOG_METADATA',p.name,p.stat().st_size,datetime.datetime.fromtimestamp(p.stat().st_mtime).isoformat())
+          PY
