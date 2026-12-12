@@ -26,7 +26,6 @@ jobs:
           PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
           SRC="$ROOT/source-v13-recovery-dynamic-pagination-20261212"
           DEST="$ROOT/source-v13-seoul-full-scope-20261212"
-          test ! -e "$DEST"
           cd "$SRC"
           "$PY" -u windows_client.py verify-source
           cd "$GITHUB_WORKSPACE"
@@ -36,7 +35,13 @@ jobs:
           "$PY" -u recovery-v13/expand_seoul_scope.py "$WORK/candidate"
           cd "$WORK/candidate"
           "$PY" -u windows_client.py verify-source
-          mv "$WORK/candidate" "$DEST"
+          if test -d "$DEST"; then
+            cmp "$WORK/candidate/SOURCE_SHA256.txt" "$DEST/SOURCE_SHA256.txt"
+            cd "$DEST"
+            "$PY" -u windows_client.py verify-source
+          else
+            mv "$WORK/candidate" "$DEST"
+          fi
       - name: Backup and seed full Seoul scope then collect three real jobs
         shell: bash
         run: |
@@ -70,12 +75,16 @@ jobs:
           with contextlib.closing(sqlite3.connect(inventory.as_uri()+'?mode=ro',uri=True)) as c:
               regions=c.execute('SELECT region_code,district_code,source FROM seoul_research_region ORDER BY region_code').fetchall()
               scopes=c.execute('SELECT region_code,category FROM seoul_research_scope ORDER BY region_code,category').fetchall()
+              routes=c.execute('SELECT keyword,list_path,detail_path_pattern,title_selector,verified_at,evidence_source FROM category_route ORDER BY keyword').fetchall()
+          assert len(routes)==14 and {r[0] for r in routes}==set(m.region.CATEGORIES)
           assert len(regions)==467 and {(code,d) for code,d,_ in regions}=={(code,code[:5]) for code in m.region.LEGAL_DONGS}
           assert len(scopes)==6538 and set(scopes)=={(code,cat) for code in m.region.LEGAL_DONGS for cat in m.region.CATEGORIES}
           def queue(c):
               old=c.execute("SELECT task_id,state,attempt_count FROM collection_task WHERE kind=?",(m.region.KIND,)).fetchall()
               if any(s=='RUNNING' for _,s,_ in old):raise RuntimeError('EXISTING_RUNNING_TASK')
               with c:
+                  print('SCOPE_FOREIGN_KEYS',c.execute('PRAGMA foreign_key_list(seoul_research_scope)').fetchall(),flush=True)
+                  c.executemany('INSERT OR IGNORE INTO category_route(keyword,list_path,detail_path_pattern,title_selector,verified_at,evidence_source) VALUES(?,?,?,?,?,?)',routes)
                   c.executemany('INSERT OR IGNORE INTO seoul_research_region(region_code,district_code,source) VALUES(?,?,?)',regions)
                   c.executemany('INSERT OR IGNORE INTO seoul_research_scope(region_code,category) VALUES(?,?)',scopes)
               wr.migrate_test_scope(c,m)
@@ -97,7 +106,10 @@ jobs:
                   check=Path(temp)/'check.sqlite3'
                   with contextlib.closing(sqlite3.connect(check)) as copy:
                       c.backup(copy)
+                      copy.execute('PRAGMA foreign_keys=ON')
+                      assert copy.execute('PRAGMA foreign_keys').fetchone()[0]==1
                       queue(copy)
+                      assert not copy.execute('PRAGMA foreign_key_check(seoul_research_scope)').fetchall()
                       assert copy.execute('PRAGMA integrity_check').fetchone()[0]=='ok'
                   print('COPY_VALIDATION_OK',flush=True)
               backup=db.with_name('place-research-before-seoul-scope-'+time.strftime('%Y%m%d-%H%M%S')+'.sqlite3')
@@ -117,5 +129,3 @@ jobs:
                   print('FINAL_PRODUCTION_QUEUE',c.execute('SELECT state,count(*) FROM collection_task WHERE kind=? GROUP BY state',(m.region.KIND,)).fetchall(),flush=True)
                   print('FINAL_PRODUCTION_DETAIL',c.execute('SELECT state,count(*) FROM place_detail_task GROUP BY state').fetchall(),flush=True)
           PY
-
-# Retry after ASCII-safe catalogue source correction.
