@@ -1,0 +1,26 @@
+name: Verify DOM-only independent stream on Mac
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-dom-only-live-verify.yml']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Observe current process and actual SQLite changes
+        run: |
+          python3 - <<'PY'
+          import pathlib,sqlite3,json,time,datetime
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; p=root/'detail-stream-v1'; stop=root/'database-v1/site-probe-stop.json'
+          for i in range(6):
+              try:
+                  st=json.loads((p/'status.json').read_text())
+                  with sqlite3.connect((p/'place-detail-stream.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as db:
+                      counts={t:db.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ['detail_event','place_entity','place_component','base_event','place_base_entity','excluded_response']}
+                  print('REAL_STREAM',datetime.datetime.now().astimezone().isoformat(),json.dumps({'pid':st.get('pid'),'time':st.get('time'),'state':st.get('state'),'counts':st.get('counts'),'db':counts,'access_stop':stop.exists()},ensure_ascii=False),flush=True)
+              except Exception as e:print('OBSERVE_ERROR',type(e).__name__,str(e)[:150],flush=True)
+              if i<5:time.sleep(12)
+          PY
