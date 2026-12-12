@@ -18,7 +18,7 @@ jobs:
           import os,json,time,pathlib,sqlite3,collections,hashlib
           root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
           d=root/'detail-stream-v1'; db=d/'place-detail-stream.sqlite3'
-          for j in range(24):
+          for j in range(15):
               if (d/'status.json').exists() and db.exists():
                   try:
                       s=json.loads((d/'status.json').read_text())
@@ -39,7 +39,7 @@ jobs:
           if (d/'events.jsonl').exists():
               data=[json.loads(x) for x in (d/'events.jsonl').read_text().splitlines() if x.strip()]
               print('EVENT_COUNTS',collections.Counter(x['event'] for x in data))
-              for r in data[-20:]:print('EVENT',r)
+              for r in data[-30:]:print('EVENT',r)
           src=root/'source-v13-windows-exact-original-20261212'
           for f in ['windows_run.py','detail_public_v13.py']:
               matches=list(src.rglob(f))
