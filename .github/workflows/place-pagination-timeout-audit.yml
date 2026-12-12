@@ -1,0 +1,29 @@
+name: Diagnose native Place pagination timeout
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-pagination-timeout-audit.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Read existing failure reason and source location
+        run: |
+          python3 - <<'PY'
+          import pathlib,sqlite3,re
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; source=root/'source-v13-windows-exact-original-20261212'
+          with sqlite3.connect((root/'database-v1/place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              for e, in c.execute("select last_error from collection_task where last_error like '%Locator.click:%' order by updated_at desc limit 3"):
+                  e=re.sub(r'https?://[^\s]+','[URL]',str(e));e=re.sub(r'\b\d{7,}\b','[ID]',e);print('NATIVE_CLICK_FAILURE',e[:2400])
+          for p in source.glob('*.py'):
+              lines=p.read_text(errors='replace').splitlines()
+              hits=[i for i,l in enumerate(lines) if 'PAGE_CONTROL_CLICK_ERROR' in l or 'PAGE_CONTROL_CLICK' in l]
+              if not hits:continue
+              print('PAGINATION_SOURCE',p.name)
+              selected=set()
+              for i in hits:selected.update(range(max(0,i-18),min(len(lines),i+12)))
+              for i in sorted(selected):print('CODE',i+1,lines[i][:400])
+          PY
