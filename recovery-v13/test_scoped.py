@@ -89,10 +89,12 @@ with tempfile.TemporaryDirectory(prefix='v13-scoped-fixture-') as d:
                 context.close();browser.close()
         assert c.execute('SELECT count(*) FROM place_identity').fetchone()[0]==2
         assert c.execute('SELECT count(*) FROM search_page_member').fetchone()[0]==2
-        assert c.execute('SELECT count(*) FROM place_detail_section').fetchone()[0]==2
+        assert {x[0] for x in c.execute("SELECT DISTINCT place_id FROM place_detail_section WHERE section_name='placeDetail'")}==set(ids)
+        assert c.execute('SELECT count(*) FROM capture_response').fetchone()[0]==3
+        assert {x[0] for x in c.execute('SELECT DISTINCT place_id FROM place_detail_section')}==set(ids)
         assert c.execute('SELECT state FROM collection_task').fetchone()[0]=='COMPLETED'
         assert c.execute("SELECT count(*) FROM capture_source WHERE mode!='fixture'").fetchone()[0]==0
         assert c.execute('PRAGMA quick_check').fetchone()[0]=='ok'
         assert not c.execute('PRAGMA foreign_key_check').fetchall()
         assert len([x for x in observed if x[1].endswith('/home')])==2
-        print('DIRECT_SCOPED_BROWSER_OK list=2 detail=2 queue=COMPLETED synthetic_only=true')
+        print('DIRECT_SCOPED_BROWSER_OK list=2 detail_ids=2 sections='+str(c.execute('SELECT count(*) FROM place_detail_section').fetchone()[0])+' queue=COMPLETED synthetic_only=true')
