@@ -1,0 +1,35 @@
+name: Review installed pagination and queue contracts
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-pagination-source-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-recovery-long-wait-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import inspect,tempfile,re
+          from pathlib import Path
+          import windows_run as wr
+          with tempfile.TemporaryDirectory() as d:
+              m=wr.configure(Path(d)/'inspection.sqlite3')
+              for module,names in ((wr,('capture_list','reach_page','matching','list_reasons','click_page','eligible_page_controls','wait_until','limit_event')),(m,('verified_page_plan','trace_candidate')),(m.region,('scope','decision','seed_page','claim','complete_page'))):
+                  for n in names:
+                      print('PAGINATION_SOURCE',n)
+                      print(inspect.getsource(getattr(module,n)))
+              for path in (Path.cwd()/'windows_run.py',Path(inspect.getsourcefile(m.region)),Path(inspect.getsourcefile(m))):
+                  for i,line in enumerate(path.read_text().splitlines(),1):
+                      if re.search(r'(?<!\d)(70|71)(?!\d)|PAGE_SIZE|start_offset.*[+*\/]|display.*70',line):
+                          print('PAGINATION_CONSTANT',path.name,i,line[:500])
+          PY
