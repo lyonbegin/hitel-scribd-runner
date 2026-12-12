@@ -1,0 +1,107 @@
+name: Install Place-only automatic recovery and validate without interrupting production
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-watchdog-recovery-install-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          GH_READ: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TEMP="$(mktemp -d)"
+          trap 'rm -rf "$TEMP"' EXIT
+          for file in place_collection_watchdog.py place_watchdog_recovery.py place_recovery_launcher.py place_detail_stream.py; do
+            curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/$file?ref=$GITHUB_SHA" > "$TEMP/$file"
+          done
+          export PYTHONDONTWRITEBYTECODE=1
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u "$TEMP/place_recovery_launcher.py" --check
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$TEMP" <<'PY'
+          import sys,pathlib,json,os,time,sqlite3,subprocess,shutil,datetime,hashlib,tempfile,threading
+          src=pathlib.Path(sys.argv[1]);sys.path.insert(0,str(src))
+          for p in src.glob('*.py'):compile(p.read_text(),str(p),'exec')
+          import place_watchdog_recovery as r
+          import place_collection_watchdog as w
+          # Actual Mac process termination test, scoped only to a fixture child.
+          child=subprocess.Popen(['/bin/sleep','60'])
+          reaper=threading.Thread(target=child.wait,daemon=True);reaper.start()
+          try:
+              table=r.table();assert child.pid in table;r.terminate_tree(child.pid,table)
+              child.wait(timeout=5);print('REAL_FIXTURE_PROCESS_TERMINATED',child.pid,child.returncode)
+          finally:
+              if child.poll() is None:child.terminate();child.wait()
+          # Full recovery state machine test with temporary DB, synthetic process/Chrome and a real SQLite queue.
+          real={k:getattr(r,k) for k in ('ROOT','OUT','DATA','STATE','SKIP','LOG','table','collector_owned','terminate_tree','wait_lock','backup','reset_browser','launch')}
+          with tempfile.TemporaryDirectory() as td:
+              r.ROOT=pathlib.Path(td);r.OUT=r.ROOT/'monitor-v1';r.DATA=r.ROOT/'database-v1'
+              r.OUT.mkdir();r.DATA.mkdir();(r.ROOT/'detail-stream-v1').mkdir()
+              r.STATE=r.OUT/'recovery-state.json';r.SKIP=r.OUT/'recovery-skip-scopes.json';r.LOG=r.OUT/'recovery-events.jsonl'
+              with sqlite3.connect(r.DATA/'place-research-v1.sqlite3') as c:
+                  c.execute('create table collection_task(task_id text,state text)')
+                  c.executemany('insert into collection_task values(?,?)',[('failed-scope','RUNNING'),('next-scope','PENDING')])
+              r.atomic(r.ROOT/'detail-stream-v1/status.json',{'pid':987654,'time':'fixture'})
+              trace=[]
+              r.table=lambda:{987654:(1,'fixture','python')}
+              r.collector_owned=lambda pid,t:True
+              r.terminate_tree=lambda pid,t:trace.append('terminate')
+              r.wait_lock=lambda:trace.append('lock')
+              r.backup=lambda:trace.append('backup')
+              r.reset_browser=lambda:trace.append('browser')
+              r.launch=lambda:trace.append('launch') or 987655
+              data={'health':'RUNNING','detail_stream':{'pid':987654,'last_event_time':'fixture'},'current':[{'task_id':'failed-scope'}]}
+              r.recover(data);assert not trace
+              (r.DATA/'site-probe-stop.json').touch()
+              data['health']='STALLED';r.recover(data);assert not trace
+              (r.DATA/'site-probe-stop.json').unlink()
+              r.recover(data);assert trace==['terminate','lock','backup','browser','launch'],trace
+              assert r.read(r.SKIP,[])==['failed-scope']
+              assert r.read(r.STATE,{})['new_pid']==987655
+              r.recover(data);assert len(trace)==5
+              r.recover({'health':'RUNNING','detail_stream':{'pid':987655}})
+              assert r.read(r.STATE,{})['phase']=='RECOVERED'
+              print('RECOVERY_FIXTURE_OK',trace,'NEXT_SCOPE_PRESERVED',True,'ACCESS_STOP_RESPECTED',True,'HEALTHY_NO_RESTART',True)
+          for k,v in real.items():setattr(r,k,v)
+          # Live preflight: validate actual identities without touching the running collector or Chrome.
+          before=w.inspect();print('LIVE_BEFORE',before['health'],before['detail_stream'])
+          assert before['health']=='RUNNING'
+          pid=before['detail_stream']['pid']
+          t=r.table()
+          assert r.collector_owned(pid,t),('collector identity could not be verified',pid,r.cwd(pid))
+          chrome=r.pid_listening()
+          assert len(chrome)==1 and all(r.chrome_owned(p,t) for p in chrome),chrome
+          print('LIVE_IDENTITY_VERIFIED',pid,sorted(chrome))
+          root=w.ROOT;out=w.OUT
+          original=root/'source-v13-windows-exact-original-20261212'
+          files=[p for name in ('windows_run.py','detail_public_v13.py') for p in original.rglob(name)]
+          hashes=lambda:{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+          pristine=hashes()
+          old=json.loads(w.STATE.read_text());oldpid=old['monitor_pid']
+          target=out/'collector_watchdog.py';assert 'detail-stream-v1/status.json' in target.read_text()
+          backup=target.with_name(target.name+'.before-recovery-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
+          shutil.copy2(target,backup)
+          def replace(p,d):
+              tmp=d.with_suffix('.install.tmp');shutil.copy2(p,tmp);os.chmod(tmp,0o600);os.replace(tmp,d)
+          label='com.hitel.naverplace.collection-watchdog-v1'
+          service=next((d+'/'+label for d in ('gui/'+str(os.getuid()),'user/'+str(os.getuid())) if subprocess.run(['launchctl','print',d+'/'+label],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0),None)
+          assert service
+          try:
+              for n in ('place_watchdog_recovery.py','place_recovery_launcher.py','place_detail_stream.py'):replace(src/n,out/n)
+              replace(src/'place_collection_watchdog.py',target)
+              subprocess.run(['launchctl','kickstart','-k',service],check=True,timeout=20)
+              for _ in range(25):
+                  time.sleep(1);v=json.loads(w.STATE.read_text())
+                  if v.get('monitor_pid')!=oldpid and v.get('collector_restart_policy')=='PLACE_ONLY_VERIFIED_RESTART':break
+              assert v['health']=='RUNNING' and v['detail_stream']['pid']==pid and v['monitor_pid']!=oldpid,v
+              assert hashes()==pristine and r.pid_listening()==chrome
+              print('LIVE_AFTER',v['health'],v['collector_restart_policy'],v['detail_stream'],'WATCHDOG_PID',v['monitor_pid'])
+              print('PRODUCTION_UNINTERRUPTED',pid,'CHROME_UNCHANGED',sorted(chrome),'ORIGINAL_UNCHANGED',True)
+          except Exception:
+              replace(backup,target);subprocess.run(['launchctl','kickstart','-k',service],check=False,timeout=20);raise
+          PY
