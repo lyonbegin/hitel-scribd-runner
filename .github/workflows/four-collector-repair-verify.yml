@@ -14,19 +14,15 @@ jobs:
       - shell: bash
         run: |
           python3 -u - <<'PY'
-          import pathlib,json,re,subprocess
-          p=pathlib.Path.home()/'HITEL-NaverPlace-9999'
-          for name in ('monitor-v1/status.json','monitor-v1/recovery-state.json','detail-stream-v1/status.json','database-v1/collector-heartbeat.json'):
-              j=json.loads((p/name).read_text())
-              print('STATE',name,{k:j[k] for k in ('time','timestamp','pid','state','health','heartbeat_source','progress_age_seconds','access_stop','error','phase','reason','current_task','last_event','counts','detail_stream') if k in j})
-          for name in ('monitor-v1/recovery-collector.log','monitor-v1/recovery-events.jsonl'):
-              f=p/name
-              if f.exists():
-                  with f.open('rb') as q:
-                      q.seek(max(0,f.stat().st_size-16000));lines=q.read().decode(errors='replace').splitlines()
-                  print('LOG',name,'\n'.join(re.sub(r'https?://\S+','[url]',x)[:350] for x in lines[-30:]))
-          for f in ['collector_watchdog.py','place_watchdog_recovery.py']:
-              print('WATCHDOG_SOURCE',f)
-              for i,l in enumerate((p/'monitor-v1'/f).read_text().splitlines(),1):
-                  if re.search('stale|HEARTBEAT|observer|progress_age|RECOVERY|cooldown|BLOCKED|recover\(',l,re.I):print(i,l[:220])
+          import pathlib,re
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          for p in [root/'source/database-v1/worker-v3.py',root/'monitor-v1/place_detail_stream.py',root/'monitor-v1/place_recovery_launcher.py']:
+              ls=p.read_text().splitlines()
+              print('SOURCE',p.name)
+              for i,line in enumerate(ls):
+                  if 'def resolve_detail_link' in line:
+                      for j in range(i,min(i+70,len(ls))):print(j+1,ls[j])
+                  if 'link=w.resolve_detail_link' in line:
+                      for j in range(max(i-8,0),min(i+30,len(ls))):print(j+1,ls[j])
+                  if p.name=='place_recovery_launcher.py' and re.search('source|worker|import|install\(',line,re.I):print(i+1,line[:200])
           PY
