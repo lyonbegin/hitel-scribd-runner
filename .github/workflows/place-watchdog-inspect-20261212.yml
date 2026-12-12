@@ -14,14 +14,18 @@ jobs:
       - shell: bash
         run: |
           "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
-          import pathlib,json,subprocess,shutil
+          import pathlib,os,json,subprocess,inspect,sys
           root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
-          p=root/'monitor-v1/collector_watchdog.py'
-          print('WATCHDOG_SOURCE_BEGIN');print(p.read_text());print('WATCHDOG_SOURCE_END')
-          print('CURRENT_WATCHDOG_STATUS',json.loads((root/'monitor-v1/status.json').read_text()))
-          p=root/'source/status-monitor-9999.py'
-          print('STATUS_MONITOR_REFERENCES')
-          for i,l in enumerate(p.read_text().splitlines(),1):
-              if any(x in l for x in ['monitor-v1','heartbeat','status.json','detail-stream','watchdog']):print(i,l[:300])
-          print('GH_CLI_EXISTS',bool(shutil.which('gh')))
+          for n in ['start-chrome.sh','run-local.sh']:
+              p=root/n;print('SCRIPT_BEGIN',n);print(p.read_text());print('SCRIPT_END',n)
+          print('PROCESS_9999')
+          for l in subprocess.check_output(['ps','-axo','pid=,ppid=,command='],text=True).splitlines():
+              if '--remote-debugging-port=9999' in l and 'Google Chrome' in l and 'Helper' not in l:
+                  print(l[:1200])
+          sys.path.insert(0,str(root/'source-v13-windows-exact-original-20261212'))
+          import windows_run as w
+          print('WRITER_LOCK_BEGIN');print(inspect.getsource(w.writer_lock));print('WRITER_LOCK_END')
+          print('RUN_RECOVERY_LINES')
+          for l in inspect.getsource(w.run).splitlines():
+              if any(v in l for v in ('recover_region_jobs','writer_lock','AccessStop','finally','check_stop')):print(l)
           PY
