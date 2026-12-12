@@ -19,6 +19,7 @@ for n in ast.walk(fn):
     if t is None and label.value=='PAGE1_CLICK_JSON':
         wait=next(f for f in tree.body if isinstance(f,ast.FunctionDef) and f.name=='wait_until')
         pairs=dict(zip([a.arg for a in wait.args.args][-len(wait.args.defaults):],wait.args.defaults))
+        pairs.update(zip([a.arg for a in wait.args.kwonlyargs],wait.args.kw_defaults))
         assert isinstance(pairs.get('timeout'),ast.Constant) and pairs['timeout'].value==old,ast.dump(wait.args)
         assert label.lineno==label.end_lineno
         # Insert an explicit deadline after the label value, leaving the shared default unchanged.
