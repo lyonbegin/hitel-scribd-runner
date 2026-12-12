@@ -1,0 +1,63 @@
+name: Inspect stored PlaceDetail JSON and derive evidence-based detail criteria
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-entity-reanalysis-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,sqlite3,collections,gzip
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          db=root/'detail-stream-v1/place-detail-stream.sqlite3'
+          def clean(v,depth=0):
+              if depth>5:return '[depth omitted]'
+              if isinstance(v,dict):return {k:clean(x,depth+1) for k,x in v.items() if not any(z in k.lower() for z in ('author','profile','token','password','cookie','reviewer','phone','address','email','url','user','description','text'))}
+              if isinstance(v,list):return [clean(x,depth+1) for x in v[:2]]+(['[remaining items omitted]'] if len(v)>2 else [])
+              if isinstance(v,str):return '[URL omitted]' if v.startswith(('http://','https://')) else v[:150]
+              return v
+          core={'name','businessName','address','roadAddress','tel','telephone','phone','phoneNumber','category','categoryName','businessHours','openingHours','coordinate','x','y','latitude','longitude'}
+          def inspect_body(v):
+              fields=collections.Counter();types=collections.Counter();ids=[];corepaths=[]
+              def walk(x,p):
+                  if isinstance(x,dict):
+                      if isinstance(x.get('__typename'),str):types[x['__typename']]+=1
+                      for k,q in x.items():
+                          if k in ('id','placeId','businessId') and isinstance(q,(str,int)):ids.append((p+'.'+k,str(q)[:40]))
+                          if k in core and q is not None and q!=[] and q!={}:corepaths.append(p+'.'+k)
+                          fields[p+'.'+k]+=1
+                          walk(q,p+'.'+k)
+                  elif isinstance(x,list):
+                      for a in x:walk(a,p+'[]')
+              walk(v,'$')
+              return dict(types=dict(types),id_paths=ids[:15],core_paths=sorted(set(corepaths)),root_fields=sorted(v) if isinstance(v,dict) else [])
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              rows=c.execute('select entity_id,identity_state,frame_id,entity_ids_json,request_ids_json,operation,root,payload_json from detail_event order by observed_at').fetchall()
+              print('DETAIL_TOTAL',len(rows),'DISTINCT_ID',len({x[0] for x in rows if x[0]}),'INTEGRITY',c.execute('pragma quick_check').fetchone()[0])
+          groups=collections.Counter();core_count=0;embedded_id_count=0;samples={}
+          for entity,state,frame,eids,rids,op,rootname,payload in rows:
+              v=json.loads(payload);info=inspect_body(v);keys=tuple(info['root_fields'])
+              groups[(op,rootname,keys)]+=1
+              core_count+=bool(info['core_paths']);embedded_id_count+=bool(json.loads(eids or '[]'))
+              score=sum(x is not None and x!=[] and x!={} for k,x in v.items() if k!='__typename')
+              key=(op,keys)
+              if key not in samples or score>samples[key][0]:
+                  samples[key]=(score,dict(db_entity_id=entity,frame_id=frame,identity_state=state,request_ids=json.loads(rids or '[]'),response_entity_ids=json.loads(eids or '[]'),operation=op,root=rootname,structure=info,payload=clean(v)))
+          print('DETAIL_CLASSES',[(op,rootname,list(keys),n) for (op,rootname,keys),n in groups.most_common()])
+          print('BODY_ENTITY_ID_COUNT',embedded_id_count,'CORE_FIELD_COUNT',core_count)
+          for score,sample in samples.values():print('DETAIL_SAMPLE',json.dumps(sample,ensure_ascii=False)[:9000])
+          # Compare the actual list payload structure from the existing database, without disclosing business data.
+          with sqlite3.connect((root/'database-v1/place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              for name,payload in c.execute("select root,public_payload_json from capture_response where root like '%business%' or root like '%search%' order by response_id desc limit 8"):
+                  try:
+                      v=json.loads(payload);info=inspect_body(v)
+                      print('LIST_SHAPE',name,'root_fields',info['root_fields'],'id_paths',info['id_paths'][:6],'core_paths',info['core_paths'][:20])
+                  except (ValueError,TypeError):pass
+          PY
