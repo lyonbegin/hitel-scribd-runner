@@ -35,7 +35,7 @@ def launch():
 SERV=launch()
 def service(label):return SERV.get(label,{'running':False,'last_exit':None,'not_loaded':True})
 def counts(j):
-    return {str(k):v for k,v in j.items() if isinstance(v,int) and not isinstance(v,bool) and re.fullmatch(r'[a-zA-Z0-9_ -]{1,60}',str(k))} if isinstance(j,dict) else {}
+    return {str(k):v for k,v in j.items() if isinstance(v,int) and not isinstance(v,bool) and k not in ('pid','monitor_pid') and re.fullmatch(r'[a-zA-Z0-9_ -]{1,60}',str(k))} if isinstance(j,dict) else {}
 def dbread(path,tables,queues):
     out={'counts':{},'queues':{}}
     if not path.is_file():return dict(out,error='DB_MISSING')
@@ -69,18 +69,24 @@ def recovery(j):
     return {k:enum(j.get(k)) for k in ('decision','phase','state','health','reason') if enum(j.get(k))}
 def land():
     p=HOME/'HITEL-NaverLand/database-v1'
-    w=beat(read(p/'collector-heartbeat.json')); wd=beat(read(p/'sqlite-progress-watchdog.json'))
+    w=beat(read(p/'collector-heartbeat.json')); wd=beat(read(p/'sqlite-progress-watchdog.json')); wd['state']='RUNNING' if wd['process_live'] and wd['age_seconds'] is not None and wd['age_seconds']<=120 else 'STALE'
     sv={'collector':service('com.hitel.naverland.sqlite-collector'),'watchdog':service('com.hitel.naverland.sqlite-progress-watchdog')}
     db=dbread(p/'naverland-research-v1.sqlite3',['article','listing_observation','detail_observation','region','complex_inventory','watchdog_retry_history'],['capture_task','detail_task'])
+    try:
+        with sqlite3.connect((p/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+            db['counts']['legal_dongs']=c.execute("SELECT count(distinct region_code) FROM capture_task").fetchone()[0]
+            db['counts']['districts']=c.execute("SELECT count(distinct substr(region_code,1,5)) FROM capture_task").fetchone()[0]
+    except sqlite3.Error:pass
     r=read(p/'sqlite-watchdog-recovery.json')
     return {'health':health(w,[sv['collector']],(p/'collector-stop.json').exists()),'worker':w,'watchdog':wd,'services':sv,'database':db,'recovery':{'decision':enum(r.get('decision')),'result':enum((r.get('last_result') or {}).get('result'))}}
 def place():
     p=HOME/'HITEL-NaverPlace-9999'; b=p/'database-v1'; m=read(p/'monitor-v1/status.json')
     w=beat(read(b/'collector-heartbeat.json')); wd=beat(m)
-    sv={'watchdog':service('com.hitel.naverplace.collection-watchdog-v1'),'collector':service('com.hitel.naverplace.live-collector')}
-    stream=read(p/'detail-stream-v1/status.json')
-    db=dbread(b/'place-research-v1.sqlite3',['place_identity','capture_response','search_page','search_page_member','place_observation','detail_observation','region'],['capture_task','detail_task','search_task','list_task','task_queue','queue'])
-    return {'health':health(w,[sv['collector']],m.get('access_stop') is True),'worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
+    sv={'watchdog':service('com.hitel.naverplace.collection-watchdog-v1'),'legacy_collector':service('com.hitel.naverplace.live-collector')}
+    stream=read(p/'detail-stream-v1/status.json'); sw=beat(stream)
+    actual=sw if sw['process_live'] and sw['age_seconds'] is not None and sw['age_seconds']<=300 else w
+    db=dbread(b/'place-research-v1.sqlite3',['place_identity','capture_response','search_page','search_page_member','place_observation','detail_observation','region'],['capture_task','detail_task','search_task','list_task','task_queue','queue','collection_task','place_detail_task'])
+    return {'health':health(actual,[sv['legacy_collector']],m.get('access_stop') is True),'worker':actual,'legacy_worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
 def kyobo():
     p=HOME/'HITEL-Kyobo-mac'; b=p/'domestic-db'; j=read(b/'collector-status.json')
     w=beat(j); wd=beat(read(p/'recovery-v1/supervisor-state.json'))
@@ -92,9 +98,9 @@ def scribd():
     search=read(b/'ddg-search-status.json'); ingest=read(b/'scribd-ranked-ingest-status.json')
     w=beat(search); wi=beat(ingest); wd=beat(read(p/'recovery-v1/supervisor-state.json'))
     sv={'search':service('com.hitel.kyobo.ddg-search-v1'),'ingest':service('com.hitel.kyobo.scribd-result-ingest-v1'),'watchdog':service('com.hitel.kyobo.independent-recovery-v1')}
-    db=dbread(b/'scribd.sqlite3',['documents','document','candidates','candidate','search_results','search_queries','books','scribd_documents','ranked_candidates'],['jobs','search_jobs','scribd_jobs','query_jobs','job_queue'])
+    db=dbread(b/'scribd.sqlite3',['documents','document','candidates','candidate','search_results','search_queries','books','scribd_documents','ranked_candidates','book_links'],['jobs','search_jobs','scribd_jobs','query_jobs','job_queue'])
     hs=health(w,[sv['search']]);hi=health(wi,[sv['ingest']])
-    overall='RUNNING' if hs=='RUNNING' and hi=='RUNNING' else 'DEGRADED' if hs=='RUNNING' or hi=='RUNNING' else 'IDLE' if hs=='IDLE' and hi=='IDLE' else hs
+    overall='RUNNING' if (hs in ('RUNNING','IDLE') and hi in ('RUNNING','IDLE') and 'RUNNING' in (hs,hi)) else 'DEGRADED' if hs=='RUNNING' or hi=='RUNNING' else 'IDLE' if hs=='IDLE' and hi=='IDLE' else hs
     return {'health':overall,'worker':w,'watchdog':wd,'services':sv,'database':db,'search_health':hs,'ingest_health':hi,'ingest_worker':wi,'monitor_counts':counts(ingest),'search_counts':counts(search)}
 NAMES={'land':'네이버 부동산','place':'네이버 플레이스','kyobo':'교보문고','scribd':'Scribd'}
 results=[]
