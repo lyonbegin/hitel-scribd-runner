@@ -1,0 +1,388 @@
+{
+  "schema": 1,
+  "sampled_at": "2026-12-12T12:36:45.326597+00:00",
+  "run_id": "48974951774",
+  "projects": [
+    {
+      "id": "land",
+      "name": "네이버 부동산",
+      "health": "RUNNING",
+      "worker": {
+        "state": "RUNNING",
+        "time": "2026-12-12T12:36:43.892342+00:00",
+        "age_seconds": 1,
+        "process_live": true
+      },
+      "watchdog": {
+        "state": "BETWEEN_TASKS",
+        "time": "2026-12-12T12:36:41.059147+00:00",
+        "age_seconds": 4,
+        "process_live": true
+      },
+      "services": {
+        "collector": {
+          "running": true,
+          "last_exit": 0
+        },
+        "watchdog": {
+          "running": true,
+          "last_exit": -15
+        }
+      },
+      "database": {
+        "counts": {
+          "article": 25749,
+          "listing_observation": 33584,
+          "detail_observation": 21211,
+          "region": 493,
+          "complex_inventory": 1093,
+          "watchdog_retry_history": 27
+        },
+        "queues": {
+          "capture_task": {
+            "COMPLETED": 90,
+            "FAILED": 14,
+            "PARTIAL": 480,
+            "PENDING": 2,
+            "RUNNING": 1,
+            "SKIPPED": 1281
+          },
+          "detail_task": {
+            "COMPLETED": 21211,
+            "FAILED": 64,
+            "PENDING": 3693,
+            "SKIPPED": 781
+          }
+        },
+        "table_names": [
+          "article",
+          "capture_attempt",
+          "capture_payload",
+          "capture_task",
+          "classification_result",
+          "collection_snapshot",
+          "complex_collection",
+          "complex_inventory",
+          "detail_addition",
+          "detail_administration_cost_info",
+          "detail_array_item",
+          "detail_detail",
+          "detail_facility",
+          "detail_floor",
+          "detail_land_price",
+          "detail_observation",
+          "detail_oneroom",
+          "detail_price",
+          "detail_realtor",
+          "detail_section",
+          "detail_space",
+          "detail_task",
+          "detail_tax",
+          "listing_observation",
+          "listing_tag",
+          "region",
+          "region_article_count",
+          "response",
+          "schema_field_catalog",
+          "schema_version",
+          "source_file",
+          "watchdog_retry_history"
+        ]
+      },
+      "recovery": {
+        "decision": "HEALTHY",
+        "result": "START_REQUESTED"
+      }
+    },
+    {
+      "id": "place",
+      "name": "네이버 플레이스",
+      "health": "STOPPED",
+      "worker": {
+        "state": "RUNNING",
+        "time": "2026-12-12T11:41:51.538408+00:00",
+        "age_seconds": 3294,
+        "process_live": false
+      },
+      "watchdog": {
+        "state": "RUNNING",
+        "time": "2026-12-12T12:36:44+00:00",
+        "age_seconds": 1,
+        "process_live": true
+      },
+      "services": {
+        "watchdog": {
+          "running": true,
+          "last_exit": -15
+        },
+        "collector": {
+          "running": false,
+          "last_exit": 0
+        }
+      },
+      "database": {
+        "counts": {
+          "place_identity": 1154,
+          "capture_response": 312,
+          "search_page": 27,
+          "search_page_member": 1890,
+          "place_observation": 1890
+        },
+        "queues": {},
+        "table_names": [
+          "beauty_style",
+          "beauty_style_option",
+          "booking_business",
+          "booking_date_capture",
+          "booking_headcount_capture",
+          "booking_item",
+          "booking_item_observation",
+          "booking_option_observation",
+          "booking_product_capture",
+          "booking_slot_capture",
+          "capture_response",
+          "capture_source",
+          "category_detail_audit",
+          "category_field_audit",
+          "category_node",
+          "category_root_contract",
+          "category_route",
+          "collection_attempt",
+          "collection_snapshot",
+          "collection_task",
+          "detail_evidence",
+          "events",
+          "field_inventory",
+          "filter_option",
+          "fuel_attribute",
+          "fuel_price",
+          "hotel_observation",
+          "import_checkpoint",
+          "initial_list_evidence",
+          "list_membership",
+          "media_observation",
+          "menu_category_mapping",
+          "menu_observation",
+          "milestones",
+          "place",
+          "place_ai_briefing",
+          "place_announcement",
+          "place_business_hours",
+          "place_category_path",
+          "place_detail_section",
+          "place_detail_task",
+          "place_holiday",
+          "place_identity",
+          "place_observation",
+          "place_service",
+          "promotion_observation",
+          "region_observation",
+          "relation_evidence",
+          "response_dedup_key",
+          "response_duplicate",
+          "review_keyword_stats",
+          "review_score_distribution",
+          "review_summary",
+          "schedule_observation",
+          "schema_revision",
+          "search_filter",
+          "search_observation",
+          "search_page",
+          "search_page_member",
+          "seoul_research_region",
+          "seoul_research_scope",
+          "source_evidence",
+          "v12_review_null_evidence",
+          "v6_category_issue",
+          "v6_list_page_evidence",
+          "v7_detail_access",
+          "v7_detail_component_state",
+          "v9_component_evidence",
+          "v9_detail_post_evidence"
+        ]
+      },
+      "monitor_counts": {
+        "place_identity": 1154,
+        "capture_response": 312,
+        "search_page": 27,
+        "search_page_member": 1890,
+        "place_detail_task": 1154
+      },
+      "queue": {
+        "COMPLETED": 3,
+        "PARTIAL": 98,
+        "PENDING": 6439,
+        "RUNNING": 1
+      },
+      "detail_queue": {
+        "PARTIAL": 266,
+        "PENDING": 888
+      },
+      "detail_stream": {
+        "worker": {
+          "state": "RUNNING",
+          "time": "2026-12-12T12:36:31.391301+00:00",
+          "age_seconds": 14,
+          "process_live": true
+        },
+        "counts": {
+          "STREAM_START": 1,
+          "BASE_COLLECTION_ENABLED": 1,
+          "OBSERVER_READY": 1,
+          "CLICK_SENT": 56,
+          "DETAIL_REQUEST_STARTED": 116,
+          "BASE_STORED": 57,
+          "RESPONSE_ENQUEUED": 114,
+          "RESPONSE_NO_DETAIL": 110,
+          "BASE_SNAPSHOT_READ_ERROR": 36,
+          "ENTITY_STORED": 4,
+          "CLICK_SKIPPED": 1,
+          "RESPONSE_ERROR": 2
+        },
+        "queue_size": 0
+      },
+      "recovery": {
+        "phase": "RECOVERED",
+        "reason": "OPERATOR_BASE_MODULE_ACTIVATION"
+      }
+    },
+    {
+      "id": "kyobo",
+      "name": "교보문고",
+      "health": "RUNNING",
+      "worker": {
+        "state": "RUNNING",
+        "time": "2026-12-12T12:36:32.537350+00:00",
+        "age_seconds": 13,
+        "process_live": true
+      },
+      "watchdog": {
+        "state": null,
+        "time": "2026-12-12T12:36:41+00:00",
+        "age_seconds": 4,
+        "process_live": true
+      },
+      "services": {
+        "collector": {
+          "running": true,
+          "last_exit": 0
+        },
+        "watchdog": {
+          "running": true,
+          "last_exit": 0
+        }
+      },
+      "database": {
+        "counts": {
+          "books": 29258,
+          "rankings": 44640,
+          "catalog_pages": 3185,
+          "categories": 4588,
+          "category_edges": 4557
+        },
+        "queues": {
+          "jobs": {
+            "completed": 6347,
+            "failed": 126,
+            "pending": 4311,
+            "running": 1
+          }
+        },
+        "table_names": [
+          "books",
+          "catalog_pages",
+          "catalog_verification_jobs",
+          "categories",
+          "category_edges",
+          "job_events",
+          "jobs",
+          "legacy_category_state",
+          "rankings",
+          "schema_meta"
+        ]
+      },
+      "monitor_counts": {
+        "books": 29258,
+        "rankings": 44640,
+        "pages": 3185,
+        "categories": 4588,
+        "edges": 4557,
+        "search_jobs": 28819
+      },
+      "controller": {
+        "state": "BUDGET_COMPLETE",
+        "time": "2026-12-05T12:35:26.654498+00:00",
+        "age_seconds": 604879,
+        "process_live": false
+      }
+    },
+    {
+      "id": "scribd",
+      "name": "Scribd",
+      "health": "DEGRADED",
+      "worker": {
+        "state": "SEARCHING",
+        "time": "2026-12-12T12:36:28.410042+00:00",
+        "age_seconds": 17,
+        "process_live": true
+      },
+      "watchdog": {
+        "state": null,
+        "time": "2026-12-12T12:36:41+00:00",
+        "age_seconds": 4,
+        "process_live": true
+      },
+      "services": {
+        "search": {
+          "running": true,
+          "last_exit": 1
+        },
+        "ingest": {
+          "running": true,
+          "last_exit": 0
+        },
+        "watchdog": {
+          "running": true,
+          "last_exit": 0
+        }
+      },
+      "database": {
+        "counts": {
+          "candidates": 8033
+        },
+        "queues": {
+          "jobs": {
+            "candidates_ready": 2069,
+            "no_result": 8782,
+            "partial": 119,
+            "pending": 17849
+          }
+        },
+        "table_names": [
+          "book_links",
+          "candidates",
+          "job_events",
+          "jobs",
+          "schema_meta"
+        ]
+      },
+      "search_health": "RUNNING",
+      "ingest_health": "IDLE",
+      "ingest_worker": {
+        "state": "WAITING_SEARCH_RESULTS",
+        "time": "2026-12-12T12:36:36.189033+00:00",
+        "age_seconds": 9,
+        "process_live": true
+      },
+      "monitor_counts": {
+        "pid": 67483,
+        "candidates": 8033,
+        "network_requests": 0
+      },
+      "search_counts": {
+        "pid": 39142,
+        "processed": 1049
+      }
+    }
+  ]
+}
