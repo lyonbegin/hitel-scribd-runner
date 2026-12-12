@@ -1,0 +1,43 @@
+name: Validate Place detail diagnostic module on Mac without live requests
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-diagnostic-selftest-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        env:
+          GH_READ: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TEMP="$(mktemp -d)"
+          trap 'rm -rf "$TEMP"' EXIT
+          curl --fail --silent --show-error --max-time 25 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/place_detail_diagnostic.py?ref=$GITHUB_SHA" > "$TEMP/place_detail_diagnostic.py"
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          PYTHONPATH="$TEMP:$PWD" "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$TEMP" <<'PY'
+          import windows_run as w,place_detail_diagnostic as d,sys,pathlib,hashlib,gzip,json,inspect
+          root=pathlib.Path(sys.argv[1])
+          before=hashlib.sha256(pathlib.Path(w.__file__).read_bytes()).hexdigest()
+          pub=hashlib.sha256(pathlib.Path(w.public_v13.__file__).read_bytes()).hexdigest()
+          x=d.install(w,root)
+          print('PROJECT_SOURCE',inspect.getsource(w.public_v13.project_batch))
+          class F:
+              url='https://pcmap.place.naver.com/place/1234567890/home';name='entryIframe'
+          class Q:
+              url='https://pcmap-api.place.naver.com/graphql';method='POST';resource_type='fetch';frame=F();post_data_json=[{'operationName':'Test','variables':{'id':'1234567890'}}]
+          class R:
+              status=200;headers={'content-type':'application/json'};request=Q()
+              def body(self):return b'[{"data":{"visitorReviewStats":{"id":"1234567890","count":1}}}]'
+          r=R();x.start('1234567890');x.payload('1234567890',r,r.request,json.loads(r.body()))
+          files=list(x.raw.glob('*.json.gz')); assert len(files)==1 and gzip.decompress(files[0].read_bytes())==r.body()
+          actual=x.parser(w.public_v13.project_batch,json.loads(r.body()),r.request.post_data_json,'1234567890',lambda *args,**kw: None)
+          events=[json.loads(z) for z in x.events.read_text().splitlines()]
+          assert any(z['event']=='PARSER_FINAL' for z in events),[z['event'] for z in events]
+          print('DIAGNOSTIC_SELFTEST',len(events),'RAW_EQUAL',True,'PARSER_RESULT_ROOTS',list(actual),'ORIGINAL_HASH_UNCHANGED',before==hashlib.sha256(pathlib.Path(w.__file__).read_bytes()).hexdigest() and pub==hashlib.sha256(pathlib.Path(w.public_v13.__file__).read_bytes()).hexdigest())
+          PY
