@@ -1,0 +1,39 @@
+name: V13 detail failure read-only source diagnosis
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-detail-read-diagnosis-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Read exact installed source and scratch DB schema only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          cd "$ROOT/source-v13-recovery-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" -u windows_client.py verify-source
+          echo DETAIL_SOURCE_START
+          nl -ba detail_public_v13.py
+          echo DETAIL_SOURCE_END
+          echo RUNNER_SOURCE_START
+          nl -ba windows_run.py | sed -n '350,500p'
+          echo RUNNER_SOURCE_END
+          "$PY" -u - <<'PY'
+          import sqlite3
+          from pathlib import Path
+          p=Path.home()/'HITEL-NaverPlace-9999/recovery-live-one-p0fp8pq0/place-research-v1.sqlite3'
+          with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as c:
+              for t in ('capture_response','place_detail_section','search_page_member'):
+                  print('SCHEMA',t,c.execute('PRAGMA table_info('+t+')').fetchall())
+              print('COUNTS',c.execute('SELECT count(*) FROM capture_response').fetchone())
+          PY
