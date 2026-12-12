@@ -14,36 +14,18 @@ jobs:
       - shell: bash
         run: |
           python3 -u - <<'PY'
-          import pathlib,sqlite3,json,re,subprocess,collections
-          h=pathlib.Path.home(); p=h/'HITEL-NaverPlace-9999'; k=h/'HITEL-Kyobo-mac'; l=h/'HITEL-NaverLand/database-v1'
-          for cmd in subprocess.run(['ps','-axo','pid=,command='],capture_output=True,text=True).stdout.splitlines():
-              if any(x in cmd for x in ('detail-stream','detail_stream','catalog_collector_v4.py','scribd_ranked','ddg_search','sql_maintenance')):
-                  # Publish file names only, not command arguments.
-                  print('PROCESS',cmd.strip().split()[0],re.findall(r'[^ /]+\.py',cmd))
-          for root in [p/'source',p/'monitor-v1',k/'domestic-db',k/'recovery-v1']:
-              for path in root.rglob('*.py'):
-                  if len(path.relative_to(root).parts)>2:continue
-                  if not re.search('detail.stream|catalog_collector_v4|maintenance|ddg.search|recovery_supervisor|ranked',path.name,re.I):continue
-                  txt=path.read_text(errors='replace'); lines=txt.splitlines()
-                  if 'detail' in path.name and 'stream' in path.name:
-                      print('PLACE_SOURCE_PATH',path.relative_to(h))
-                      for i,line in enumerate(lines):
-                          if re.search('BASE_SNAPSHOT_READ_ERROR|RESPONSE_NO_DETAIL|def .*base|def .*entit|def .*response|__typename|placeDetail|NO_PLACEDETAIL_ENTITY',line):
-                              print('CODE',i+1,line[:250])
-                  if any(v in path.name for v in ('catalog_collector_v4','maintenance','ranked','ddg_search')):
-                      print('KYOBO_SOURCE_PATH',path.relative_to(h))
-                      for i,line in enumerate(lines):
-                          if re.search(r'sqlite3\.connect|busy_timeout|journal_mode|database is locked|def .*connect|BEGIN IMMEDIATE|def .*job|attempts.*[<>]|status.*failed',line):
-                              print('CODE',i+1,line[:350])
-          f=p/'detail-stream-v1/events.jsonl'; c=collections.Counter()
-          for line in f.open():
-              try:j=json.loads(line)
-              except Exception:continue
-              if j.get('event') in ('BASE_SNAPSHOT_READ_ERROR','RESPONSE_NO_DETAIL'):
-                  c[(j.get('event'),tuple(j.keys()),str(j.get('reason'))[:110])]+=1
-          print('PLACE_ERROR_KEYS',c.most_common(10))
-          for f in [k/'domestic-db/kyobo.sqlite3',k/'domestic-db/scribd.sqlite3']:
-              with sqlite3.connect(f.as_uri()+'?mode=ro',uri=True) as db:
-                  print('SQL_MODE',f.name,db.execute('PRAGMA journal_mode').fetchone())
-                  print('JOB_ERRORS',f.name,db.execute("SELECT status,attempts,substr(last_error,1,100),count(*) FROM jobs WHERE status IN ('failed','partial') GROUP BY 1,2,3 ORDER BY 4 DESC LIMIT 20").fetchall())
+          import pathlib,re
+          h=pathlib.Path.home()
+          k=h/'HITEL-Kyobo-mac/domestic-db';p=h/'HITEL-NaverPlace-9999/monitor-v1/place_detail_stream.py'
+          for path,intervals in [(p,[(1,55),(95,145),(150,240)]),(k/'catalog_collector_v4.py',[(1,75),(165,225)]),(k/'ddg_search_v2.py',[(1,80),(100,220)]),(k/'sql_maintenance_v2.py',[(1,105)])]:
+              if not path.exists():continue
+              print('SOURCE_BEGIN',path.name)
+              for i,line in enumerate(path.read_text().splitlines(),1):
+                  if any(a<=i<=b for a,b in intervals):print(f'{i:04d} {line}')
+              print('SOURCE_END',path.name)
+          for path in k.glob('*.py'):
+              if 'schema' in path.name:
+                  print('SCHEMA_FILE',path.name)
+                  for i,line in enumerate(path.read_text().splitlines(),1):
+                      if re.search('sqlite3.connect|busy_timeout|journal_mode|def connect|def open',line):print(f'{i:04d} {line}')
           PY
