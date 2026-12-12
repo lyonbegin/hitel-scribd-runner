@@ -1,0 +1,74 @@
+name: Audit NaverLand Mac live collector and independent recovery state
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-independent-recovery-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: naverland-recovery-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import ast,hashlib,datetime,json,os,sqlite3,subprocess,plistlib,socket
+          from pathlib import Path
+          h=Path.home();roots=[h/'HITEL-NaverLand',h/'HITEL-NaverLand-mac']
+          print('AUDIT_UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          for r in roots:
+              print('ROOT',r,r.exists())
+              if not r.exists():continue
+              for p in r.iterdir():
+                  if p.is_dir() and not (p.name.startswith('.') or 'profile' in p.name):print('DIR',p.relative_to(r))
+                  if p.is_file():print('FILE',p.name,p.stat().st_size,datetime.datetime.fromtimestamp(p.stat().st_mtime).isoformat())
+              for p in r.rglob('*'):
+                  rel=p.relative_to(r)
+                  if any(x.startswith('.') or 'profile' in x.lower() or x in ('node_modules','__pycache__','backup','backups') for x in rel.parts):continue
+                  if len(rel.parts)>3 or not p.is_file():continue
+                  if p.suffix=='.py' and p.stat().st_size<300000:
+                      s=p.read_text(errors='replace')
+                      try:t=ast.parse(s)
+                      except SyntaxError:continue
+                      print('SOURCE',r.name,str(rel),hashlib.sha256(p.read_bytes()).hexdigest(),[n.name for n in ast.walk(t) if isinstance(n,ast.FunctionDef)][:80])
+                      if any(x in p.name.lower() for x in ('collect','watchdog','supervis','live','run','worker')):
+                          for i,l in enumerate(s.splitlines(),1):
+                              if any(k in l.lower() for k in ('consecutive','stop.json','stop_requested','access_stop','http_restricted','restart','heartbeat','sys.exit','return 0','database is locked','connect_over_cdp','while true','except ')):
+                                  print('CODE_MARKER',p.name,i,l.strip()[:250])
+                  if p.suffix in ('.sqlite','.sqlite3','.db'):
+                      try:
+                          with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+                              tables=[x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+                              print('DB',r.name,str(rel),'quick_check',c.execute('PRAGMA quick_check').fetchone(), 'tables',tables)
+                              for t in tables[:30]:
+                                  if not t.replace('_','').isalnum():continue
+                                  cols=[x[1] for x in c.execute('PRAGMA table_info('+t+')')]
+                                  print('TABLE',t,c.execute('SELECT count(*) FROM '+t).fetchone()[0],cols)
+                                  for key in ('status','state'):
+                                      if key in cols:print('STATES',t,key,c.execute('SELECT '+key+',count(*) FROM '+t+' GROUP BY '+key+' LIMIT 20').fetchall())
+                      except sqlite3.Error as e:print('DB_READ_ERROR',type(e).__name__,str(e)[:100])
+                  if p.suffix=='.json' and any(k in p.name.lower() for k in ('stop','heartbeat','status','progress','checkpoint')):
+                      if p.stat().st_size<200000:
+                          try:
+                              j=json.loads(p.read_text());print('MARKER',r.name,str(rel),json.dumps({k:v for k,v in j.items() if k in ('time','heartbeat_utc','timestamp','state','status','reason','pid','counts','progress','last_error','completed','failed','pending')},ensure_ascii=False)[:1800] if isinstance(j,dict) else type(j).__name__)
+                          except ValueError:pass
+          for p in (h/'Library/LaunchAgents').glob('*.plist'):
+              if 'naverland' not in p.name.lower() and 'naver-land' not in p.name.lower():continue
+              x=plistlib.loads(p.read_bytes());label=x.get('Label',p.stem)
+              print('AGENT',label,{k:x.get(k) for k in ('ProgramArguments','KeepAlive','RunAtLoad','ThrottleInterval')})
+              out=subprocess.run(['launchctl','print','gui/'+str(os.getuid())+'/'+label],text=True,capture_output=True)
+              print('SERVICE',label,out.returncode,*[l.strip() for l in out.stdout.splitlines() if any(k in l for k in ('state =','pid =','runs =','last exit code'))])
+          try:
+              with socket.create_connection(('127.0.0.1',9777),timeout=2):print('CDP_9777','READY')
+          except OSError as e:print('CDP_9777','UNAVAILABLE',type(e).__name__)
+          ps=subprocess.run(['ps','-axo','pid,etime,command'],text=True,capture_output=True).stdout
+          for line in ps.splitlines():
+              if 'naverland' in line.lower() and ('python' in line.lower() or 'Google Chrome.app/Contents/MacOS/Google Chrome' in line):
+                  print('RELATED_PROCESS',*line.split(None,2)[:2],line.split(None,2)[2].split(' --')[0][:200])
+          PY
