@@ -1,0 +1,53 @@
+name: Mac original rendered guard and inert frame verification
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-guard-original-check-20261212.yml]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Verify original check and existing iframe without new requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import importlib.util,sys,tempfile,json,re
+          from types import SimpleNamespace
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          home=Path.home()
+          original=home/"HITEL-NaverPlace-mac/database-v1"
+          root=home/"HITEL-NaverPlace-9666"
+          marks=[root/"data/observer-access-stop",root/"data/worker-v3-stop.json",original/"site-probe-stop.json"]
+          print("STOP_MARKERS",json.dumps({m.name:m.exists() for m in marks}))
+          sys.path.insert(0,str(original))
+          spec=importlib.util.spec_from_file_location("original_guard_module",original/"collector-v1.py")
+          m=importlib.util.module_from_spec(spec);sys.modules[spec.name]=m;spec.loader.exec_module(m)
+          with sync_playwright() as p:
+              try:b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=5000)
+              except Exception as e:print("CDP_UNAVAILABLE",type(e).__name__);raise SystemExit(0)
+              for c in b.contexts:
+                  for page in c.pages:
+                      if urlsplit(page.url).hostname!="pcmap.place.naver.com":continue
+                      print("FRAME_METADATA",json.dumps([{"blank":f.url in ("","about:blank"),"challenge_url":bool(re.search(r"captcha|challenge",f.url,re.I)),"allowed_host":urlsplit(f.url).hostname in m.ALLOWED} for f in page.frames]))
+                      with tempfile.TemporaryDirectory() as t:
+                          m.STOP=Path(t)/"test-stop.json"
+                          try:
+                              m.Browser.check(SimpleNamespace(page=page,denied=[]))
+                              print("ORIGINAL_RENDERED_CHECK","NO_VISIBLE_RESTRICTION")
+                          except m.AccessStop as e:
+                              print("ORIGINAL_RENDERED_CHECK","STOP",str(e))
+                      evidence=page.evaluate("""() => [...document.querySelectorAll('iframe')].filter(e=>/captcha|challenge/i.test([e.id,e.name,e.getAttribute('src'),e.getAttribute('action')].join(' '))).map(e=>{
+                       const r=e.getBoundingClientRect(),s=getComputedStyle(e);
+                       let actual=null,empty=null,readable=false;
+                       try{const d=e.contentDocument;if(d){actual=d.URL;empty=!(d.body?.innerText||'').trim()&&!d.querySelector('input,form,iframe,script');readable=true;}}catch{}
+                       return {hidden:r.width===0||r.height===0||s.display==='none'||s.visibility==='hidden',srcAbsent:!e.getAttribute('src'),srcdocAbsent:!e.getAttribute('srcdoc'),readable,blankDocument:actual==='about:blank',emptyDocument:empty};
+                      })""")
+                      print("INERT_FRAME_EVIDENCE",json.dumps(evidence))
+          PY
