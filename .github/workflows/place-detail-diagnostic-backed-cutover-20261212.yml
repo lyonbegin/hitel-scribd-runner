@@ -1,0 +1,49 @@
+name: Back up Place DB and gracefully activate diagnostic revision
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-diagnostic-backed-cutover-20261212.yml]
+permissions:
+  actions: write
+jobs:
+  cutover:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        env:
+          GH_ACTIONS: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -d "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,sqlite3,time,datetime,json,urllib.request,os,inspect,windows_run as w
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; db=root/'database-v1/place-research-v1.sqlite3'
+          assert db.is_file()
+          hb=json.loads((root/'database-v1/collector-heartbeat.json').read_text())
+          os.kill(hb['pid'],0)
+          src=inspect.getsource(w.run)
+          for line in src.splitlines():
+              if 'resume' in line or 'RUNNING' in line or 'finally' in line: print('RECOVERY_CODE',line.strip())
+          assert 'resume' in src,'original run recovery not established; do not interrupt'
+          base='https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/runs/'
+          headers={'Authorization':'Bearer '+os.environ['GH_ACTIONS'],'Accept':'application/vnd.github+json','User-Agent':'place-diagnostic-cutover'}
+          old=48950396114;new=48959860072
+          def get(i):
+              with urllib.request.urlopen(urllib.request.Request(base+str(i),headers=headers),timeout=10) as r:return json.load(r)
+          a=get(old);b=get(new)
+          assert b['head_sha']=='6c4e3e4d086461ccaefbe9a9bf7a575322adc5c8' and b['status'] in ('queued','pending','in_progress'),'replacement not ready'
+          if a['status']=='completed':print('OLD_ALREADY_STOPPED');raise SystemExit()
+          stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+          backup=db.with_name(db.stem+'-before-detail-diagnostic-'+stamp+db.suffix)
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c,sqlite3.connect(backup) as dest:
+              c.backup(dest,pages=500,sleep=.05)
+              assert dest.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+              print('VERIFIED_BACKUP',backup.name,'STATES',dest.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall())
+              print('ACTIVE_TASK_PRESERVED',dest.execute("SELECT task_id,state FROM collection_task WHERE state='RUNNING'").fetchall())
+          if get(old)['status']=='completed':print('OLD_ALREADY_STOPPED');raise SystemExit()
+          with urllib.request.urlopen(urllib.request.Request(base+str(old)+'/cancel',headers=headers,method='POST'),timeout=15) as r:print('GRACEFUL_CANCEL_REQUESTED',r.status)
+          print('REPLACEMENT',new)
+          PY
