@@ -36,7 +36,7 @@ jobs:
           "$PY" -u windows_client.py verify-source
           "$PY" -u test_cdp_attach.py
           "$PY" -u windows_run.py --self-test
-          "$PY" -u test_post_v9.py
+          (cd "$SRC"; "$PY" -u test_post_v9.py) # reference-only replay regression, synthetic
           "$PY" -u test_public_v13.py
           "$PY" -u windows_run.py --browser-test
           "$PY" -u test_scoped.py
