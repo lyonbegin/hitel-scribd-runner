@@ -1,0 +1,58 @@
+name: Read actual excluded JSON samples with private fields removed
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-excluded-json-samples-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,gzip,collections
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999/diagnostics/excluded-json-audit'
+          d=sorted(root.glob('20*'))[-1]
+          rows=[json.loads(x) for x in (d/'index.jsonl').read_text().splitlines() if x.strip()]
+          rejected=[x for x in rows if x['outcome']=='excluded']
+          print('EXCLUDED_TOTAL',len(rejected),'ARCHIVE',d)
+          # Preserve original response roots in excerpts; never expose account, reviewer or author information in public Actions logs.
+          allowed={'business','place','poiRecommendations','visitorReviewStats','photoViewer','visitorReviewPhotos','announcements','noticeHouseBanners','houseBanners','onAirLiveCommerceBroadcasts','readyLiveCommerceBroadcasts','visitorReviews'}
+          private={'user','author','reviewer','profile','myplace','navertalk','unifiedcoupons','token','accesstoken','refreshtoken','password','cookie','authorization','profileimage','nickname','userid','loginid','email','phone','mobile','accountid','content','text','comment','description','body','url','imageurl','link','address'}
+          def clean(v,depth=0):
+              if depth>7:return '[omitted depth]'
+              if isinstance(v,dict):
+                  return {k:clean(x,depth+1) for k,x in v.items() if k.lower().replace('_','') not in private and not any(t in k.lower() for t in ('token','cookie','password','authorization','secret','profile','author','reviewer'))}
+              if isinstance(v,list):return [clean(x,depth+1) for x in v[:2]]+(['[remaining items omitted]'] if len(v)>2 else [])
+              if isinstance(v,str):
+                  if v.startswith(('http://','https://')):return '[URL omitted]'
+                  return v[:150]
+              return v
+          def parse(row):
+              raw=json.loads(gzip.open(d/row['raw_file'],'rb').read())
+              blocks=raw if isinstance(raw,list) else [raw]
+              return [e['data'] for e in blocks if isinstance(e,dict) and isinstance(e.get('data'),dict)]
+          groups=collections.Counter()
+          for row in rejected:
+              for block in parse(row):
+                  for k,v in block.items():
+                      if k in allowed:
+                          typ=v.get('__typename') if isinstance(v,dict) else None
+                          groups[(k,'NULL' if v is None else 'EMPTY' if v==[] or v=={} else 'NONEMPTY',typ)]+=1
+          print('ROOT_VALUE_STATES',[(k,state,typename,n) for (k,state,typename),n in groups.items()])
+          for key in ['poiRecommendations','photoViewer','visitorReviewPhotos','visitorReviewStats','visitorReviews','announcements','noticeHouseBanners','houseBanners','onAirLiveCommerceBroadcasts']:
+              candidates=[]
+              for row in rejected:
+                  for block in parse(row):
+                      if key in block:
+                          value=block[key];candidates.append((value is not None and value!=[] and value!={},row,value))
+              if not candidates:continue
+              # Prefer a populated real value, not a null placeholder.
+              viable=sorted(candidates,key=lambda x:x[0],reverse=True)
+              populated,row,value=viable[0]
+              print('SAMPLE',json.dumps(dict(root=key,file=row['raw_file'],frame_id=row['frame_id'],operation_names=row['operation_names'],is_populated=populated,raw_value=clean(value),sha256=row['sha256']),ensure_ascii=False)[:10000])
+          PY
