@@ -1,0 +1,30 @@
+name: V13 region queue claim contract inspection
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-item-queue-contract-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-recovery-item-continuation-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import inspect,tempfile
+          from pathlib import Path
+          import windows_run as wr
+          with tempfile.TemporaryDirectory() as d:
+              m=wr.configure(Path(d)/'inspection.sqlite3')
+              for name in ('claim','fail','complete_page'):
+                  print('CONTRACT',name)
+                  print(inspect.getsource(getattr(m.region,name)))
+          PY
