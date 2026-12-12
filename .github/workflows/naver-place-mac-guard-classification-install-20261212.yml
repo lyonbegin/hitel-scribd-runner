@@ -1,0 +1,58 @@
+name: Mac install corrected guard classification and regressions
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-guard-classification-install-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666/observe-public.py
+          sparse-checkout-cone-mode: false
+          path: guardfix
+      - name: Test and install corrected guard; inspect existing tab only
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$GITHUB_WORKSPACE/guardfix/naverplace-mac-9666/observe-public.py"
+          "$PY" -m py_compile "$SRC"
+          "$PY" -u "$SRC" --self-test
+          "$PY" -u "$TARGET/collector-mac.py" status
+          install -m 700 "$SRC" "$TARGET/observe-public.py.stage.tmp"
+          mv "$TARGET/observe-public.py.stage.tmp" "$TARGET/observe-public.py"
+          echo GUARD_CLASSIFICATION_INSTALLED
+          "$PY" -u - <<'PY'
+          import importlib.util,hashlib,json
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          root=Path.home()/"HITEL-NaverPlace-9666"
+          path=root/"observe-public.py"
+          spec=importlib.util.spec_from_file_location("guard",path)
+          g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+          print("INSTALLED_SHA256",hashlib.sha256(path.read_bytes()).hexdigest())
+          with sync_playwright() as p:
+              try:b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=5000)
+              except Exception as e:print("CDP_UNAVAILABLE",type(e).__name__);raise SystemExit(0)
+              for c in b.contexts:
+                  for page in c.pages:
+                      if urlsplit(page.url).hostname!=g.HOST:continue
+                      status=page.evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus??0")
+                      print("EXISTING_TAB_CLASSIFICATION",g.stop_reason(status,page.url,"document",page.content()) or "NO_INDICATOR")
+                      print("EXISTING_TAB_STATUS",status)
+          PY
+          "$PY" -u "$TARGET/collector-mac.py" status
+          echo NO_NEW_SITE_REQUESTS_OR_COLLECTION
