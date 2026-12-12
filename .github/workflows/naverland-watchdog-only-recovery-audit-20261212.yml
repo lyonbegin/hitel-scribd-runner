@@ -1,0 +1,33 @@
+name: Audit current NaverLand watchdog before watchdog-only recovery
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-watchdog-only-recovery-audit-20261212.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import hashlib,sqlite3,subprocess,os,json
+          from pathlib import Path
+          d=Path.home()/'HITEL-NaverLand/database-v1'
+          for name in ('sqlite-progress-watchdog.py','collector-v1.py'):
+              p=d/name
+              print('SHA',name,hashlib.sha256(p.read_bytes()).hexdigest())
+              if name.startswith('sqlite-progress'):print('WATCHDOG_SOURCE',p.read_text())
+          for p in (d/'collector-heartbeat.json',d/'sqlite-progress-watchdog.json',d/'collector-stop.json'):
+              print('STATE',p.name,p.read_text()[:2700] if p.exists() else 'MISSING')
+          for label in ('com.hitel.naverland.sqlite-collector','com.hitel.naverland.sqlite-progress-watchdog'):
+              q=subprocess.run(['launchctl','print','gui/'+str(os.getuid())+'/'+label],capture_output=True,text=True)
+              print('SERVICE',label,*[s.strip() for s in q.stdout.splitlines() if 'state =' in s or 'pid =' in s or 'last exit code' in s])
+          with sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              print('TASKS',c.execute('SELECT status,count(*) FROM capture_task GROUP BY status').fetchall())
+              print('LAST_RESPONSE',c.execute('SELECT max(captured_at) FROM response').fetchone()[0])
+          PY
