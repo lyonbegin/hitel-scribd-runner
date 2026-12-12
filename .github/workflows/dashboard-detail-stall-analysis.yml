@@ -1,0 +1,68 @@
+name: Inspect saved response classifications and active watchdog source
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-detail-stall-analysis.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Compare stored JSON shapes and current classification logic
+        run: |
+          python3 - <<'PY'
+          import ast, collections, json, pathlib, plistlib, sqlite3, re
+          h=pathlib.Path.home(); place=h/'HITEL-NaverPlace-9999'; land=h/'HITEL-NaverLand'
+          def summarize(p):
+              if not p.exists():return
+              with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  for table,col in [('excluded_response','captured_at'),('detail_event','observed_at')]:
+                      print('LAST',table,c.execute('select min('+col+'),max('+col+') from '+table).fetchone())
+                  print('EXCLUDED_ROOT_TYPES')
+                  for root,typ,n in c.execute('select roots_json,typenames_json,count(*) from excluded_response group by roots_json,typenames_json order by count(*) desc limit 25'):
+                      print('SHAPE_GROUP',root[:350],typ[:350],n)
+                  shapes=collections.Counter()
+                  for payload, in c.execute('select payload_json from excluded_response'):
+                      try:obj=json.loads(payload)
+                      except Exception:continue
+                      names=collections.Counter(); ids=set(); paths=set()
+                      def walk(v,path=''):
+                          if isinstance(v,dict):
+                              if isinstance(v.get('__typename'),str):names[v['__typename']]+=1
+                              for k,x in v.items():
+                                  if k in ('id','placeId','placeID','businessId','businessID') and isinstance(x,(int,str)) and re.fullmatch(r'\d{5,}',str(x)):
+                                      ids.add(str(x));paths.add(path+'/'+k)
+                                  if isinstance(x,(dict,list)):walk(x,path+'/'+k)
+                          elif isinstance(v,list):
+                              for x in v:walk(x,path+'/*')
+                      walk(obj)
+                      shapes[(tuple(sorted(names)),min(len(ids),10),tuple(sorted(paths))[:12])]+=1
+                  for (types,ids,paths),n in shapes.most_common(30):print('ENTITY_SHAPE',types,'DISTINCT_IDS',ids,'ID_PATHS',paths,'COUNT',n)
+                  print('STORED_DETAIL_SHAPES',c.execute('select root,operation,entity_type,identity_state,count(*) from detail_event group by root,operation,entity_type,identity_state').fetchall())
+          summarize(place/'detail-stream-v1/place-detail-stream.sqlite3')
+          def src(p,terms):
+              if not p.is_file():return
+              lines=p.read_text(errors='replace').splitlines()
+              print('SOURCE_BEGIN',str(p.relative_to(h)),len(lines))
+              hits=set()
+              for i,line in enumerate(lines):
+                  if any(x.lower() in line.lower() for x in terms):
+                      hits.update(range(max(0,i-3),min(len(lines),i+5)))
+              for i in sorted(hits)[:260]:
+                  line=lines[i]
+                  if re.search(r'(?i)(password|secret|token|cookie|authorization)\s*[:=]',line):continue
+                  print('CODE',i+1,line[:260])
+          src(place/'monitor-v1/place_detail_stream.py',['NO_PLACEDETAIL_ENTITY','def classify','def extract','def find','RESPONSE_NO_DETAIL','__typename','entity_ids','CLICK_SKIPPED'])
+          src(place/'monitor-v1/collector_watchdog.py',['STALLED','last_progress','restart','STALL','heartbeat','detail_stream','access_stop'])
+          for label in ['com.hitel.naverland.sqlite-progress-watchdog','com.hitel.naverland.sqlite-collector']:
+              q=h/'Library/LaunchAgents'/f'{label}.plist'
+              if q.exists():
+                  o=plistlib.loads(q.read_bytes())
+                  for a in o.get('ProgramArguments',[]):
+                      if isinstance(a,str) and a.endswith('.py'):
+                          p=pathlib.Path(a).expanduser()
+                          print('ACTIVE_SCRIPT',label,str(p.relative_to(h)) if p.is_relative_to(h) else str(p.name))
+                          if label.endswith('watchdog'):src(p,['fault_streak','COOLDOWN','HEALTHY','detail_task','VISIBLE_ROW_NOT_FOUND','DETAIL_RESPONSE_NOT_OBSERVED','restart','stale','skip','recover'])
+          PY
