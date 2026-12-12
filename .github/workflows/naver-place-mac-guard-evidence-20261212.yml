@@ -1,0 +1,58 @@
+name: Mac original guard and HTML classification evidence
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-guard-evidence-20261212.yml]
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Read original guard source and existing public tab classification evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import ast,json,re,importlib.util
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          home=Path.home()
+          root=home/"HITEL-NaverPlace-9666"
+          src=home/"HITEL-NaverPlace-mac/database-v1/collector-v1.py"
+          code=src.read_text(encoding="utf-8")
+          tree=ast.parse(code)
+          for node in ast.walk(tree):
+              if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)) and (node.name in ("check","on_response","response","done","check_stop") or re.search("captcha|challenge|denied|blocked",node.name,re.I)):
+                  print("ORIGINAL_GUARD",node.name,ast.get_source_segment(code,node)[:4500])
+          spec=importlib.util.spec_from_file_location("guard",root/"observe-public.py")
+          g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+          with sync_playwright() as p:
+              try:b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=5000)
+              except Exception as e:print("CDP_UNAVAILABLE",type(e).__name__);raise SystemExit(0)
+              for c in b.contexts:
+                  for page in c.pages:
+                      if urlsplit(page.url).hostname!=g.HOST:continue
+                      html=page.content()
+                      cleaned=re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>"," ",html,flags=re.I|re.S)
+                      fm=g.CHALLENGE_FORM.search(cleaned)
+                      tm=g.CHALLENGE_TEXT.search(re.sub(r"<[^>]*>"," ",cleaned))
+                      print("RAW_MATCH",json.dumps({"form":bool(fm),"text":tm.group(0) if tm else None,"form_tag":re.match(r"<\w+",fm.group(0)).group(0) if fm else None},ensure_ascii=False))
+                      info=page.evaluate("""() => {
+                       const out=[];
+                       for(const e of document.querySelectorAll('input,iframe,form')){
+                        const attrs=['id','name','src','action'].filter(k=>/captcha|challenge/i.test(e.getAttribute(k)||''));
+                        if(!attrs.length)continue;
+                        const r=e.getBoundingClientRect(),s=getComputedStyle(e);
+                        out.push({tag:e.tagName,attrs,visible:r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'});
+                       }
+                       return {ready:document.readyState,title:document.title,forms:out,visibleText:document.body?.innerText||''};
+                      }""")
+                      t=info.pop("visibleText")
+                      hit=g.CHALLENGE_TEXT.search(t)
+                      print("RENDERED_EVIDENCE",json.dumps({**info,"visible_text_match":hit.group(0) if hit else None},ensure_ascii=False))
+                      # No navigation, storage, or removal of any existing stop state.
+          PY
