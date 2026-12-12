@@ -1,0 +1,88 @@
+name: Mandatory first pagination click source verification and single live task
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-first-pagination-required-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  run:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Patch and verify mandatory first click behavior
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$ROOT/source-v13-seoul-full-scope-20261212"
+          DEST="$ROOT/source-v13-seoul-first-click-20261212"
+          test ! -e "$DEST"
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          cd "$GITHUB_WORKSPACE"
+          WORK="$(mktemp -d "$ROOT/.v13-first-click.XXXXXX")"
+          trap 'rm -rf "$WORK"' EXIT
+          cp -R "$SRC" "$WORK/candidate"
+          "$PY" -u recovery-v13/require_first_pagination_click.py "$WORK/candidate"
+          cd "$WORK/candidate"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import windows_run as w
+          from types import SimpleNamespace
+          orig={k:getattr(w,k) for k in ('wait_until','eligible_page_controls','click_page','matching','observed_numbered_page')}
+          def run(fresh,roundtrip=False):
+              clicks=[];g=SimpleNamespace(events=['preclick'],check=lambda:None)
+              w.wait_until=lambda g,p,**kwargs:p()
+              w.eligible_page_controls=lambda frame,n:[object()] if n==1 or roundtrip else []
+              w.matching=lambda g,scope,start_index=0:[x for x in g.events[start_index:] if x in ('preclick','fresh')]
+              w.observed_numbered_page=lambda g,scope,n,start:[{'meta':{'start':51,'display':50}}] if 'second' in g.events[start:] else []
+              def click(g,frame,n):
+                  clicks.append(n)
+                  if n==2:g.events.append('second')
+                  elif fresh or (roundtrip and clicks==[1,2,1]):g.events.append('fresh')
+              w.click_page=click
+              out=w.capture_list(g,None,{'start_offset':1},1)
+              return clicks,out
+          try:
+              assert run(True)==([1],['fresh'])
+              assert run(False)==([1],[])
+              assert run(False,True)==([1,2,1],['fresh'])
+          finally:
+              for k,v in orig.items():setattr(w,k,v)
+          print('MANDATORY_CLICK_UNIT_OK initial_verified_does_not_skip_click stale_only_rejected roundtrip_confirmed')
+          PY
+          mv "$WORK/candidate" "$DEST"
+      - name: Real native pagination click on one next pending task
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-seoul-first-click-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          from pathlib import Path
+          import sqlite3,contextlib
+          import windows_run as wr
+          home=Path.home();root=home/'HITEL-NaverPlace-9999';db=root/'database-v1/place-research-v1.sqlite3'
+          marks=[db.parent/'site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json']
+          marks+=list(root.glob('recovery-*/site-probe-stop.json'))+list(root.glob('source-v13-*/database-v1/site-probe-stop.json'))
+          if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+              assert c.execute('SELECT count(*) FROM seoul_research_scope').fetchone()[0]==6538
+              print('NEXT_PENDING',c.execute("SELECT task_id FROM collection_task WHERE state='PENDING' AND kind='place_dong_test_v1' ORDER BY attempt_count,task_id LIMIT 1").fetchone(),flush=True)
+          try:
+              wr.run(db,1,9999)
+          finally:
+              with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+                  print('FINAL_QUEUE',c.execute("SELECT state,count(*) FROM collection_task GROUP BY state").fetchall(),flush=True)
+                  print('FINAL_DETAIL',c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state").fetchall(),flush=True)
+          PY
