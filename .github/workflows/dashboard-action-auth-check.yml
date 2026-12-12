@@ -37,3 +37,12 @@ jobs:
               print('EXISTING_GITHUB_CREDENTIAL_AVAILABLE', bool(fields.get('password')) and x.returncode==0)
           except subprocess.TimeoutExpired:print('CREDENTIAL_CHECK_TIMEOUT')
           PY
+      - name: Check existing GitHub SSH authentication
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          try:
+              p=subprocess.run(['ssh','-T','-oBatchMode=yes','-oStrictHostKeyChecking=yes','-oConnectTimeout=6','git@github.com'],capture_output=True,text=True,timeout=10)
+              print('EXISTING_GITHUB_SSH_AUTH', 'successfully authenticated' in (p.stdout+p.stderr).lower())
+          except subprocess.TimeoutExpired:print('SSH_CHECK_TIMEOUT')
+          PY
