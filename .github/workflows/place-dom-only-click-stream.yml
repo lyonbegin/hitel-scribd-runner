@@ -1,0 +1,86 @@
+name: Decouple Place UI navigation from list identity
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-dom-only-click-stream.yml']
+permissions:
+  contents: read
+jobs:
+  correction:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - name: Replace only Mac stream producer and test independent click navigation
+        run: |
+          python3 - <<'PY'
+          import pathlib,os,json,shutil,hashlib,subprocess,sys,datetime,ast,textwrap,types,time
+          from urllib.parse import urlsplit
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; m=root/'monitor-v1'; stop=root/'database-v1/site-probe-stop.json'
+          if stop.exists():raise SystemExit('ACCESS_STOP_PRESERVED')
+          stream=m/'place_detail_stream.py'; a=stream.read_text()
+          source=root/'source-v13-windows-exact-original-20261212/windows_run.py'; before=hashlib.sha256(source.read_bytes()).hexdigest()
+          tree=ast.parse(a); nodes=[n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name=='producer']
+          if len(nodes)!=1:raise SystemExit('PRODUCER_CONTRACT_CHANGED')
+          node=nodes[0]; old=ast.get_source_segment(a,node)
+          if 'resolve_visible_link_once' not in old or "event['value']['businesses']['items']" not in old:raise SystemExit('PRODUCER_CONTRACT_CHANGED')
+          new="def producer(c,m,g,frame,sid,seq,event):\n    # Navigation uses only live rendered controls. The list payload is intentionally unused.\n    clicked=0;errors=0;detach=None;targets=[]\n    contract=m.CONTRACT.get(m.CURRENT_CATEGORY)\n    if observer is None:detach=attach_listener(stream,g.page.context,g.page)\n    try:\n        g.phase='detail'\n        g.check()\n        cur=g.page.frame(name='searchIframe')\n        if not contract:\n            stream.record('CLICK_SKIPPED',reason='NO_CATEGORY_UI_SELECTOR');errors+=1\n        elif cur is None or urlsplit(cur.url).hostname not in m.ALLOWED:\n            stream.record('CLICK_SKIPPED',reason='SEARCH_FRAME_UNAVAILABLE');errors+=1\n        else:\n            selector,_=contract\n            # Snapshot only the category-specific, visible, enabled rendered controls.\n            targets=cur.locator(selector).evaluate_all(\"\"\"els=>els.flatMap((el,index)=>{\n              const css=getComputedStyle(el);\n              const good=el.getClientRects().length>0 && css.visibility!=='hidden' && css.visibility!=='collapse' && css.display!=='none' && el.getAttribute('aria-disabled')!=='true' && !el.hasAttribute('disabled');\n              return good?[index]:[];\n            })\"\"\")\n            stream.record('DOM_PAGE_TARGETS',count=len(targets),source='LIVE_UI_ONLY')\n            for i,index in enumerate(targets,1):\n                g.check()\n                if observer and observer.error:raise RuntimeError('DETAIL_OBSERVER_FAILED:'+observer.error)\n                try:\n                    cur=g.page.frame(name='searchIframe')\n                    if cur is None or urlsplit(cur.url).hostname not in m.ALLOWED:\n                        stream.record('CLICK_SKIPPED',index=i,reason='SEARCH_FRAME_UNAVAILABLE');errors+=1;continue\n                    link=cur.locator(selector).nth(index)\n                    if not link.is_visible() or not link.is_enabled() or link.get_attribute('aria-disabled',timeout=5000)=='true':\n                        stream.record('CLICK_SKIPPED',index=i,reason='DOM_CONTROL_NOT_ACTIONABLE');errors+=1;continue\n                    g.events.clear();g.shapes.clear();g.documents.clear()\n                    t=time.monotonic();link.click(timeout=20000)\n                    clicked+=1;stream.record('CLICK_SENT',index=i,source='LIVE_UI_ONLY',elapsed_ms=round((time.monotonic()-t)*1000))\n                    deadline=time.monotonic()+cadence\n                    while time.monotonic()<deadline:\n                        g.check();g.page.wait_for_timeout(min(500,round((deadline-time.monotonic())*1000)))\n                except m.AccessStop:raise\n                except Exception as exc:\n                    errors+=1;stream.record('CLICK_SKIPPED',index=i,reason=type(exc).__name__,message=str(exc)[:180]);continue\n        g.check()\n    finally:\n        if detach:detach()\n    result={'target_rows':len(targets),'unique_targets':len(targets),'clicks_sent':clicked,'click_errors':errors}\n    stream.record('PAGE_PRODUCER_DONE',**result);return result"
+          # Offline contract check: the old JSON can be absent; a failed click does not stop the next.
+          class Link:
+              def __init__(self,i):self.i=i
+              def is_visible(self):return True
+              def is_enabled(self):return True
+              def get_attribute(self,*args,**kw):return None
+              def click(self,**kw):
+                  if self.i==1:raise TimeoutError('mock click')
+                  done.append(self.i)
+          class Locator:
+              def evaluate_all(self,*args):return [0,1,2]
+              def nth(self,i):return Link(i)
+          class Frame:
+              url='https://example.test/search'
+              def locator(self,selector):return Locator()
+          class Page:
+              def frame(self,**kw):return Frame()
+          class Events:
+              def record(self,event,**kw):records.append((event,kw))
+          class AccessStop(Exception):pass
+          done=[];records=[]
+          mock_m=types.SimpleNamespace(CONTRACT={'test':('a',None)},CURRENT_CATEGORY='test',ALLOWED={'example.test'},AccessStop=AccessStop)
+          mock_g=types.SimpleNamespace(page=Page(),check=lambda:None,events=[],shapes=[],documents=[])
+          scope={'observer':types.SimpleNamespace(error=None),'stream':Events(),'time':time,'urlsplit':urlsplit,'cadence':0}
+          exec(compile(new,'offline_producer','exec'),scope)
+          result=scope['producer'](None,mock_m,mock_g,None,None,None,None)
+          assert done==[0,2] and result['clicks_sent']==2 and result['click_errors']==1
+          print('DOM_ONLY_NAVIGATION_SELFTEST_OK',result)
+          lines=a.splitlines(keepends=True); indent=' ' * node.col_offset
+          lines[node.lineno-1:node.end_lineno]=[textwrap.indent(new,indent)+'\n']
+          updated=''.join(lines)
+          # Delete the old cross-match resolver if it is now unused.
+          if updated.count('resolve_visible_link_once')==2:
+              obsolete=next(n for n in ast.walk(ast.parse(updated)) if isinstance(n,ast.FunctionDef) and n.name=='resolve_visible_link_once')
+              seg=ast.get_source_segment(updated,obsolete)
+              if seg.count('resolve_visible_link_once')==2:
+                  lines=updated.splitlines(keepends=True);del lines[obsolete.lineno-1:obsolete.end_lineno];updated=''.join(lines)
+          assert 'resolve_visible_link_once' not in updated
+          # The observer, extraction and writer must remain byte-identical.
+          for name in ('extract','base_entity','process','attach_listener'):
+              prev=[ast.get_source_segment(a,n) for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name==name]
+              post=[ast.get_source_segment(updated,n) for n in ast.walk(ast.parse(updated)) if isinstance(n,ast.FunctionDef) and n.name==name]
+              assert prev and prev==post,name
+          candidate=stream.with_suffix('.candidate.py');candidate.write_text(updated)
+          subprocess.run([sys.executable,'-m','py_compile',str(candidate)],check=True)
+          stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ');bk=stream.with_name(stream.stem+'.before-dom-only-'+stamp+'.py')
+          shutil.copy2(stream,bk);shutil.copymode(stream,candidate);os.replace(candidate,stream)
+          try:
+              if stop.exists():raise RuntimeError('ACCESS_STOP_PRESERVED')
+              st=json.loads((root/'detail-stream-v1/status.json').read_text());pid=st.get('pid')
+              if not isinstance(pid,int):raise RuntimeError('STREAM_PID_UNKNOWN')
+              plan=m/'planned-restart.json';temp=plan.with_suffix('.tmp')
+              if plan.exists():raise RuntimeError('EXISTING_RESTART_REQUEST_PRESERVED')
+              temp.write_text(json.dumps({'pid':pid,'module_sha256':hashlib.sha256(stream.read_bytes()).hexdigest(),'reason':'OPERATOR_DETAIL_PACING_UPDATE'}))
+              os.chmod(temp,0o600);os.replace(temp,plan)
+              assert hashlib.sha256(source.read_bytes()).hexdigest()==before
+              print('DOM_ONLY_NAVIGATION_PATCH_QUEUED',pid,'ORIGINAL_SOURCE_UNCHANGED',True,'DETAIL_WRITER_UNCHANGED',True)
+          except Exception:
+              shutil.copy2(bk,stream);raise
+          PY
