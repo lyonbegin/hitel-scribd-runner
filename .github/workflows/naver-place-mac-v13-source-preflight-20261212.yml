@@ -1,0 +1,49 @@
+name: Mac V13 exact source preflight
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-v13-source-preflight-20261212.yml]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check existing original bundle and local runtime without altering any database
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import hashlib,json,sqlite3,zipfile,urllib.request
+          from pathlib import Path
+          import playwright.sync_api
+          h=Path.home()
+          required=["windows_run.py","windows_client.py","cdp_attach.py","category_routes_v5.py","detail_public_v13.py","detail_post_v9.py","detail_post_probe.py","post_response_diagnostic.py","trace_diagnostics.py","database-v1/collector-windows-v5.py","database-v1/graphql_get_v5.py","database-v1/worker-v3.py","database-v1/region-queue-v1.py","database-v1/split-queue-v6.py","database-v1/detail-state-v7.py","schema-only.sql"]
+          roots=[h/"HITEL-NaverPlace-9999/source",h/"HITEL-NaverPlace-mac",h/"HITEL-NaverPlace-9666",h/"Downloads/queue-summary",h/"Downloads/queue-summary(1)",h/"Downloads/windows_cdp_v13_public_detail",h/"Desktop/queue-summary"]
+          for root in roots:
+              if not root.is_dir():continue
+              present=[x for x in required if (root/x).is_file()]
+              print("SOURCE_LOCATION",str(root.relative_to(h)),json.dumps({"present":len(present),"required":len(required),"missing":list(set(required)-set(present))}))
+          for root in (h/"Downloads",h/"Desktop",h/"HITEL-NaverPlace-9999",h/"HITEL-NaverPlace-9999/source",h/"HITEL-NaverPlace-9666",h/"HITEL-NaverPlace-mac"):
+              if not root.is_dir():continue
+              for pattern in ("queue-summary*.zip","*v13*.zip","*V13*.zip"):
+                  for file in root.glob(pattern):
+                      if not file.is_file() or file.is_symlink():continue
+                      try:
+                          with zipfile.ZipFile(file) as z:
+                              names=z.namelist()
+                              count=sum(any(n==x or n.endswith("/"+x) for n in names) for x in required)
+                              print("BUNDLE_FOUND",str(file.relative_to(h)),json.dumps({"present":count,"required":len(required),"sha256":hashlib.sha256(file.read_bytes()).hexdigest()}))
+                      except Exception as e:print("BUNDLE_ERROR",type(e).__name__)
+          for port in (9566,9999):
+              try:
+                  with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version",timeout=2) as r:
+                      print("CDP",port,json.load(r).get("Browser"))
+              except Exception as e:print("CDP_UNAVAILABLE",port,type(e).__name__)
+          for db in (h/"HITEL-NaverPlace-mac/database-v1/place-research-v1.sqlite3",h/"HITEL-NaverPlace-9666/data/place-research-v1.sqlite3",h/"HITEL-NaverPlace-9999/database-v1/place-research-v1.sqlite3"):
+              if not db.is_file():continue
+              with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=5) as c:
+                  print("DB",str(db.relative_to(h)),json.dumps({"places":c.execute("select count(*) from place_identity").fetchone()[0],"integrity":c.execute("pragma quick_check").fetchone()[0]}))
+          PY
