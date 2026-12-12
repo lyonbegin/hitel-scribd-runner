@@ -1,4 +1,4 @@
-name: Mac 9566 existing visible business list import test
+name: Mac 9566 visible sample original storage mode verification
 on:
   push:
     branches: [probe/naverland-mac-9777-once-20261203]
