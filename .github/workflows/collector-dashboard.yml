@@ -43,14 +43,21 @@ jobs:
           d=json.loads(p.read_text()); d['request_id']=rid
           p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
           PY
-          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            DASHBOARD_REQUEST_ID="verify-$GITHUB_RUN_ID"
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then DASHBOARD_REQUEST_ID="manual-$GITHUB_RUN_ID"; else DASHBOARD_REQUEST_ID="verify-$GITHUB_RUN_ID"; fi
             python3 - "$out/status.json" "$DASHBOARD_REQUEST_ID" <<'PY'
           import json, pathlib, sys
           p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d['request_id']=sys.argv[2]
           p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
           PY
           fi
+          python3 - "$out/status.json" <<'PY'
+          import json, os, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text())
+          d['trigger']=os.environ.get('GITHUB_EVENT_NAME')
+          d['run_id']=os.environ.get('GITHUB_RUN_ID')
+          p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
+          PY
           git fetch --no-tags origin collector-live-status
           work="$(mktemp -d)"
           rmdir "$work"
