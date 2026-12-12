@@ -1,0 +1,64 @@
+name: Kyobo Mac watchdog six-day outage root cause audit
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-watchdog-root-cause-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Inspect actual watchdog and collector restart gates without external requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" -u - <<'PY'
+          import ast,json,datetime,plistlib,subprocess
+          from pathlib import Path
+          root=Path.home()/'HITEL-Kyobo-mac';d=root/'domestic-db'
+          for p in (root/'progress/progress_watchdog.py',d/'catalog_collector_v4.py',Path.home()/'actions-runner-kyobo/runner_watchdog.py'):
+              s=p.read_text();t=ast.parse(s)
+              print('SOURCE',p.name,'lines',len(s.splitlines()))
+              print('FUNCTIONS',p.name,[n.name for n in ast.walk(t) if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef))])
+              if p.name=='progress_watchdog.py':
+                  # Source of the monitor is local-status-only; no credentials or book data.
+                  for n in t.body:
+                      if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                          print('WATCHDOG_FUNCTION',n.name,ast.get_source_segment(s,n))
+                  print('WATCHDOG_TOPLEVEL', [ast.get_source_segment(s,n) for n in t.body if isinstance(n,ast.If)])
+              else:
+                  needles=('technical-stop','TECHNICAL_REVIEW','crash_loop','three_starts','collector-starts','SystemExit','connect_over_cdp','CDP_PORT','restart_safe','subprocess.Popen','time.sleep','STOP.exists','ACCESS_STOP','operator-stop','disk_usage','shutil.disk_usage')
+                  for i,l in enumerate(s.splitlines(),1):
+                      if any(x in l for x in needles):print('CODE_MARKER',p.name,i,l.strip())
+                  if p.name=='catalog_collector_v4.py':
+                      for n in ast.walk(t):
+                          if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                              seg=ast.get_source_segment(s,n)
+                              if any(x in seg for x in ('three_starts','crash_loop','technical-stop-v4','connect_over_cdp')):
+                                  print('COLLECTOR_GATE_SOURCE',n.name,seg[:14000])
+          for label in ('com.hitel.kyobo.catalog-collector-v3','com.hitel.kyobo.progress-watchdog','com.hitel.kyobo.sql-maintenance-v2','com.hitel.kyobo.ddg-search-v1'):
+              p=Path.home()/'Library/LaunchAgents'/(label+'.plist')
+              o=plistlib.loads(p.read_bytes())
+              print('LAUNCH_CONFIG',label,{k:o.get(k) for k in ('KeepAlive','RunAtLoad','ThrottleInterval','StartInterval','StandardOutPath','StandardErrorPath')})
+              domain='gui/'+str(__import__('os').getuid())
+              r=subprocess.run(['launchctl','print',domain+'/'+label],text=True,capture_output=True)
+              print('LAUNCH_STATUS',label,*[x.strip() for x in r.stdout.splitlines() if any(k in x for k in ('state =','pid =','runs =','last exit code','last terminating signal'))])
+          for p in (d/'technical-stop-v4.json',d/'collector-starts-v4.json',d/'collector-status.json',root/'progress/status.json',d/'access-stop.json',d/'operator-stop.json'):
+              print('MARKER',p.name,p.exists(),datetime.datetime.fromtimestamp(p.stat().st_mtime).isoformat() if p.exists() else None)
+              if p.exists() and p.name not in ('status.json',):
+                  print('MARKER_DATA',p.name,p.read_text()[:1000])
+          for p in (d/'collector-events.jsonl',root/'progress/events.jsonl',root/'progress/watchdog.log'):
+              if not p.exists():continue
+              print('EVENT_LOG',p.name,p.stat().st_size,datetime.datetime.fromtimestamp(p.stat().st_mtime).isoformat())
+              if p.name=='collector-events.jsonl':
+                  for l in p.read_text().splitlines()[-20:]:
+                      try:
+                          j=json.loads(l);print('EVENT',json.dumps({k:j.get(k) for k in ('time','event','reason','state') if k in j},ensure_ascii=False))
+                      except ValueError:pass
+          PY
