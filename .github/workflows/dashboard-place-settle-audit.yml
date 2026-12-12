@@ -20,7 +20,7 @@ jobs:
               lines=p.read_text().splitlines()
               print('SOURCE',file)
               for i,l in enumerate(lines):
-                  if (file=='place_detail_stream.py' and (i>=295 or 'dwell' in l or 'wait_ms' in l)) or (file!='place_detail_stream.py' and any(t in l.lower() for t in ('detail_stream','access_stop','stop_marker','kickstart','recovery_started','cooldown','stalled','wait','dwell','--port'))):
+                  if (file=='place_detail_stream.py' and (i>=295 or 'cadence' in l or 'dwell' in l or 'wait_ms' in l)) or (file!='place_detail_stream.py' and (file=='place_watchdog_recovery.py' and (i<25 or 125<=i<=184) or any(t in l.lower() for t in ('detail_stream','access_stop','stop_marker','kickstart','recovery_started','cooldown','stalled','wait','dwell','--port')))):
                       if re.search(r'(?i)(password|secret|token|cookie|authorization)\s*[:=]',l):continue
                       print('LINE',i+1,l[:350])
           PY
