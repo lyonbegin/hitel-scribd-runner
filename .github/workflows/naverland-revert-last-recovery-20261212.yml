@@ -1,0 +1,53 @@
+name: Restore pre-change NaverLand collector and remove only newly installed monitor
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-revert-last-recovery-20261212.yml]
+permissions: {}
+concurrency:
+  group: naverland-recovery-audit
+  cancel-in-progress: false
+jobs:
+  restore:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Byte-exact restoration of previous collector and undo new service
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import hashlib,os,shutil,datetime,subprocess,sqlite3
+          from pathlib import Path
+          root=Path.home()/'HITEL-NaverLand';d=root/'database-v1';r=root/'recovery-v1'
+          live=d/'collector-v1.py';original=r/'source-backup-20261212T085351Z/collector-v1.py'
+          old='f0aeffb415f791f86bdb9e2ff40d7e949dc5e6cfb9a0dca9470c09d16a094269'
+          new='f1c407c4675abcc1c22e53efaf516ff6e0c3fbbe1d7bea878cf8874603ac6f95'
+          sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+          assert sha(original)==old,'BACKUP_MISMATCH'
+          assert sha(live) in (new,old),'UNEXPECTED_COLLECTOR_CHANGE'
+          archive=r/('rollback-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'));archive.mkdir()
+          if sha(live)==new:
+              shutil.copy2(live,archive/'collector-modified.py')
+              tmp=live.with_suffix('.restore-tmp');shutil.copy2(original,tmp);os.replace(tmp,live)
+          assert sha(live)==old
+          print('ORIGINAL_RESTORED',live,sha(live))
+          label='com.hitel.naverland.independent-recovery-v1';domain='gui/'+str(os.getuid())
+          target=domain+'/'+label
+          if subprocess.run(['launchctl','print',target],capture_output=True).returncode==0:
+              subprocess.run(['launchctl','bootout',target],check=True)
+          assert subprocess.run(['launchctl','print',target],capture_output=True).returncode!=0
+          plist=Path.home()/'Library/LaunchAgents'/(label+'.plist')
+          if plist.exists():shutil.move(str(plist),str(archive/plist.name))
+          print('ADDED_MONITOR_REMOVED',label,'archive',archive)
+          for label in ('com.hitel.naverland.sqlite-collector','com.hitel.naverland.sqlite-progress-watchdog','com.hitel.naverland.progress-watchdog','com.hitel.naverland.incident-relay','com.hitel.naverland.incident-outbox'):
+              q=subprocess.run(['launchctl','print',domain+'/'+label],capture_output=True,text=True)
+              print('ORIGINAL_SERVICE_UNCHANGED',label,q.returncode,*[l.strip() for l in q.stdout.splitlines() if 'state =' in l or 'pid =' in l])
+          db=d/'naverland-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              print('DATABASE_UNCHANGED_ARTICLES',c.execute('SELECT count(*) FROM article').fetchone()[0])
+              print('DATABASE_UNCHANGED_DETAILS',c.execute('SELECT count(*) FROM detail_observation').fetchone()[0])
+              print('DATABASE_UNCHANGED_TASKS',c.execute('SELECT status,count(*) FROM capture_task GROUP BY status').fetchall())
+          PY
