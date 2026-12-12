@@ -1,0 +1,105 @@
+name: Mac original runner actual Chrome loopback fixture
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-original-browser-fixture-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  original-fixture:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666/original-windows-run.py
+          sparse-checkout-cone-mode: false
+          path: originalrunner
+      - name: Run supplied original browser fixture with native Chrome and temporary DB
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          SRC="$GITHUB_WORKSPACE/originalrunner/naverplace-mac-9666/original-windows-run.py"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$SRC" <<'PY'
+          import ast, contextlib, hashlib, importlib.util, json, sqlite3, sys, tempfile, uuid, shutil, time, threading, traceback, re
+          from pathlib import Path
+          from types import SimpleNamespace
+          from urllib.parse import quote, urlsplit
+          home=Path.home()
+          original=home/"HITEL-NaverPlace-mac/database-v1"
+          target=home/"HITEL-NaverPlace-9666"
+          supplied=Path(sys.argv[1])
+          source=supplied.read_text(encoding="utf-8")
+          tree=ast.parse(source)
+          print("SUPPLIED_RUNNER_LINES",len(source.splitlines()),"SHA256",hashlib.sha256(supplied.read_bytes()).hexdigest())
+          def load(name,path):
+              spec=importlib.util.spec_from_file_location(name,path)
+              m=importlib.util.module_from_spec(spec)
+              sys.modules[name]=m
+              spec.loader.exec_module(m)
+              return m
+          expected={"collector-v1.py":"b31c1e1d08196105d22c828dbd258c25bb1a023fcb9b4789cf9df61fcaaec527","worker-v3.py":"5003e0ecef3d95597f06914fa01e759d40797db7960171543b46918f2272efd3","region-queue-v1.py":"4d17d3ef0c039d425e8fcfd37d7700c833b6368991c059177c1e9d84896a8b32","detail-state-v7.py":"f54e1dabae183d9dfb27fed0e5609ca1c55a518a02b0e37860d7ef48c47cede8"}
+          for name,digest in expected.items():
+              assert hashlib.sha256((original/name).read_bytes()).hexdigest()==digest,name
+          print("ORIGINAL_SOURCE_HASHES_MATCH",len(expected))
+          assert not (original/"site-probe-stop.json").exists(),"Original stop marker present"
+          adapter=load("mac_fixture_db",target/"collector-mac.py")
+          before=adapter.status(adapter.DB)
+          print("LIVE_DB_BEFORE",json.dumps(before))
+          sys.path.insert(0,str(original))
+          def configure(db):
+              m=load("native_original_collector",original/"collector-v1.py")
+              m.ROOT=db.parent
+              m.STOP=db.parent/"site-probe-stop.json"
+              m.HEART=db.parent/"collector-heartbeat.json"
+              m.EVENTS=db.parent/"collector-events.jsonl"
+              m.json_diagnostic=lambda event,**fields: print(event,json.dumps(fields,default=str,ensure_ascii=False),flush=True)
+              return m
+          # Run the original localhost browser fixture and helper bodies.
+          # No external site navigation; fixture routes reject all non-loopback requests.
+          names={"log","stage","connect","check_stop","list_reasons","matching","wait_until","source","visible_frame","detail_sample","task","browser_test"}
+          nodes=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in names]
+          assert {node.name for node in nodes}==names
+          class FixtureTrace:
+              def __init__(self,page,logger,allowed):
+                  self.logger=logger
+              def report(self,label):
+                  self.logger(label,mode="local_fixture")
+          import datetime
+          scope={"__name__":"original_fixture","contextlib":contextlib,"hashlib":hashlib,"json":json,"sqlite3":sqlite3,"tempfile":tempfile,"uuid":uuid,"Path":Path,"ROOTS":("placeList","restaurants","openingRestaurants"),"wc":SimpleNamespace(init=adapter.init),"configure":configure,"SRC":original,"BrowserTrace":FixtureTrace,"quote":quote,"urlsplit":urlsplit,"shutil":shutil,"time":time,"threading":threading,"traceback":traceback,"re":re,"datetime":datetime}
+          # Resolve the pasted fixture category against actual seeded queue keys.
+          # The original source and real runtime queue remain unchanged.
+          with tempfile.TemporaryDirectory(prefix="fixture-key-") as tmp:
+              probe=Path(tmp)/"fixture.sqlite3";adapter.init(probe)
+              m=configure(probe)
+              with sqlite3.connect(probe) as c:
+                  original_category="紐⑦뀛"
+                  original_id=m.region.key("11110",original_category,1)
+                  found=c.execute("SELECT 1 FROM collection_task WHERE task_id=?",(original_id,)).fetchone()
+                  print("PASTED_FIXTURE_KEY_MATCH",bool(found))
+                  candidates=[cat for cat in m.region.CATEGORIES if c.execute("SELECT 1 FROM collection_task WHERE task_id=?",(m.region.key("11110",cat,1),)).fetchone()]
+                  assert candidates,"No original seeded category for fixture district"
+                  chosen=original_category if found else candidates[0]
+                  print("FIXTURE_CATEGORY_SELECTED",chosen)
+          if chosen!=original_category:
+              class FixtureLiteral(ast.NodeTransformer):
+                  def visit_Constant(self,node):
+                      if node.value==original_category:
+                          return ast.copy_location(ast.Constant(value=chosen),node)
+                      return node
+              nodes=[FixtureLiteral().visit(node) if node.name=="browser_test" else node for node in nodes]
+          exec(compile(ast.fix_missing_locations(ast.Module(body=nodes,type_ignores=[])),str(supplied),"exec"),scope)
+          try:
+              scope["browser_test"]()
+          finally:
+              after=adapter.status(adapter.DB)
+              print("LIVE_DB_AFTER",json.dumps(after))
+              assert before==after,"Live DB changed during isolated test"
+          print("ORIGINAL_CHROME_FIXTURE_PASSED")
+          PY
