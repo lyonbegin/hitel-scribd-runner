@@ -24,10 +24,18 @@ def summarize(raw):
     walk(raw,'$')
     return dict(roots=sorted(set(roots)),types=dict(types),typename_paths=[{'path':p,'typename':t,'count':n} for (p,t),n in paths.items()],place_detail_paths=sorted(set(candidate)))
 class Audit:
-    def __init__(self,base,target):
+    def __init__(self,base,target,resume=False):
         self.base=base;self.target=target;self.counts=collections.Counter();self.types=collections.Counter();self.path_types=collections.Counter();self.roots=collections.Counter();self.lock=threading.Lock();self.done=threading.Event()
-        self.base.mkdir(mode=0o700,parents=True,exist_ok=False);(base/'raw').mkdir(mode=0o700)
+        self.base.mkdir(mode=0o700,parents=True,exist_ok=resume);(base/'raw').mkdir(mode=0o700,exist_ok=resume)
         self.index=base/'index.jsonl';self.log=base/'observer-events.jsonl'
+        if resume and self.index.exists():
+            for line in self.index.read_text().splitlines():
+                x=json.loads(line);self.counts['captured']+=1;self.counts[x['outcome']]+=1
+                if x['outcome']=='excluded':
+                    self.roots[tuple(x.get('roots',[]))]+=1;self.types.update(x.get('types',{}))
+                    for p in x.get('typename_paths',[]):self.path_types[(p['path'],p['typename'])]+=p['count']
+                    if x.get('place_detail_paths'):self.counts['excluded_with_place_detail_nested']+=1
+        if self.counts['excluded']>=target:self.done.set()
         self.status()
     def status(self):
         write_json(self.base/'status.json',{'time':utc(),'counts':dict(self.counts),'excluded_target':self.target,'excluded_root_groups':[[list(k),v] for k,v in self.roots.most_common()],'excluded_typenames':dict(self.types),'excluded_typename_paths':[{'path':p,'typename':t,'count':n} for (p,t),n in self.path_types.most_common()]})
@@ -78,11 +86,16 @@ def history(base):
     write_json(base/'earlier_raw_inventory.json',prior)
     return {'historical_metadata':len(first),'earlier_raw_bodies':len(prior),'earlier_raw_typenames':dict(groups)}
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('--target',type=int,default=146);p.add_argument('--seconds',type=int,default=720);a=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('--target',type=int,default=146);p.add_argument('--seconds',type=int,default=720);p.add_argument('--resume',action='store_true');a=p.parse_args()
     base=ROOT/'diagnostics/excluded-json-audit'/datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-    audit=Audit(base,a.target)
+    if a.resume:
+        dirs=sorted((ROOT/'diagnostics/excluded-json-audit').glob('20*'))
+        if dirs:base=dirs[-1]
+    audit=Audit(base,a.target,resume=a.resume)
     print('AUDIT_PATH',base,flush=True)
     print('HISTORICAL_EVIDENCE',history(base),flush=True)
+    if audit.done.is_set():
+        print('AUDIT_TARGET_ALREADY_MET',dict(audit.counts),flush=True);raise SystemExit(0)
     observer=original.BrowserObserver(audit,9999)
     deadline=time.monotonic()+a.seconds
     try:
