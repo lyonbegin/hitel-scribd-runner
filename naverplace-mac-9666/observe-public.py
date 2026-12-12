@@ -14,6 +14,7 @@ ROOTS={"placeList","restaurants","openingRestaurants","placeDetail","visitorRevi
 CHALLENGE_PATH=re.compile(r"/(?:captcha|challenge|blocked|access-denied)(?:/|$)",re.I)
 CHALLENGE_TEXT=re.compile(r"자동\s*입력\s*방지|비정상적인\s*접근|접근이\s*제한|접근이\s*차단|서비스\s*이용이\s*제한|verify\s+(?:that\s+)?you\s+are\s+human|access\s+denied|too\s+many\s+requests|captcha\s+(?:required|verification|challenge)",re.I)
 CHALLENGE_FORM=re.compile(r"<(?:input|iframe|form)\b[^>]*(?:name|id|src|action)\s*=\s*['\x22][^'\x22>]*(?:captcha|challenge)",re.I)
+CHALLENGE_ACTIVE_FORM=re.compile(r"<(?:iframe|form)\b[^>]*\s(?:src|action)\s*=\s*['\x22][^'\x22>]*(?:captcha|challenge)",re.I)
 def stop_reason(status,url,kind,body=None):
     u=urlsplit(url)
     if u.hostname!=HOST:return None
@@ -25,6 +26,8 @@ def stop_reason(status,url,kind,body=None):
             # Strip script/style bodies so mere references to captcha libraries do not count.
             cleaned=re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>"," ",body,flags=re.I|re.S)
             if CHALLENGE_TEXT.search(re.sub(r"<[^>]*>"," ",cleaned)):
+                return "CHALLENGE_BODY"
+            if CHALLENGE_ACTIVE_FORM.search(cleaned):
                 return "CHALLENGE_BODY"
             if CHALLENGE_FORM.search(cleaned):
                 # An attribute match is only an indicator, not proof of an active challenge.
@@ -44,7 +47,7 @@ def self_test():
     for code in (401,403,404,429,500,503):
         assert stop_reason(code,u,"document")=="HTTP_"+str(code)
     assert stop_reason(200,u,"document","<h1>자동입력 방지</h1>")=="CHALLENGE_BODY"
-    assert stop_reason(200,u,"document",'<iframe src="/captcha/check"></iframe>')=="CHALLENGE_FORM_UNVERIFIED"
+    assert stop_reason(200,u,"document",'<iframe src="/captcha/check"></iframe>')=="CHALLENGE_BODY"
     assert stop_reason(200,u,"document",'<iframe id="captcha-placeholder" style="display:none"></iframe>')=="CHALLENGE_FORM_UNVERIFIED"
     assert stop_reason(200,u,"document",'<input id="captcha" name="challenge">')=="CHALLENGE_FORM_UNVERIFIED"
     assert stop_reason(200,u,"document",'<form action="/challenge"><h1>보안 확인: 자동입력 방지</h1></form>')=="CHALLENGE_BODY"
