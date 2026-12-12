@@ -88,9 +88,47 @@ class DetailItemUnresolved(RuntimeError):
     s=replace(s,"    for pid in missing:log('DETAIL_TARGET_MISSING',place_id=pid,reason=errors.get(pid,'NO_VERIFIED_SAVED_ROOT'))","    for pid in missing:log('DETAIL_TARGET_MISSING',place_id=pid,reason=errors.get(pid,'NO_VERIFIED_SAVED_ROOT' if pid in attempted_ids else 'NOT_ATTEMPTED'))")
     s=replace(s,"version='2026-12-12-v13-recovery'","version='2026-12-12-v13-recovery-item-continuation'")
     p.write_text(s)
+    p=root/'windows_run.py';s=p.read_text()
+    s=replace(s,'def detail_page(c, m, g, frame, sid, seq, event):','''class DetailPageItemPartial(DetailPageIncomplete):
+    pass
+
+
+def detail_page(c, m, g, frame, sid, seq, event):''')
+    s=replace(s,"    if missing:raise DetailPageIncomplete(f'DETAIL_PAGE_INCOMPLETE:{resolved}/{len(targets)}')","""    if missing:
+        message=f'DETAIL_PAGE_INCOMPLETE:{resolved}/{len(targets)}'
+        if all(errors.get(pid,'').startswith('DetailItemUnresolved:') for pid in missing):
+            raise DetailPageItemPartial(message)
+        raise DetailPageIncomplete(message)""")
+    s=replace(s,"def task(c, m, context, fixture=False, fixture_base=None, existing_page=None, resume=None):","def task(c, m, context, fixture=False, fixture_base=None, existing_page=None, resume=None, exclude_tasks=()):")
+    s=replace(s,"    job = resume if resume is not None else m.region.claim(c)","    job = resume if resume is not None else (m.region.claim(c,exclude_tasks) if exclude_tasks else m.region.claim(c))")
+    s=replace(s,'        log("TASK_ERROR", task=job["task_id"], error=type(exc).__name__, message=str(exc))','''        if isinstance(exc,DetailPageItemPartial):exc.task_id=job['task_id']
+        log("TASK_ERROR", task=job["task_id"], error=type(exc).__name__, message=str(exc))''')
+    s=replace(s,"        if jobs == 0:\n            candidates =","        deferred=set()\n        if jobs == 0:\n            candidates =")
+    s=replace(s,"                except (m.AccessStop, DetailPageIncomplete): raise","""                except DetailPageItemPartial:
+                    deferred.add(key)
+                    log('DETAIL_RESUME_ITEM_PARTIAL_CONTINUE',task=key,page_id=pg)
+                except (m.AccessStop, DetailPageIncomplete): raise""")
+    s=replace(s,"                    result = task(c, m, context, existing_page=page)\n                except (m.AccessStop, DetailPageIncomplete):","""                    result = task(c, m, context, existing_page=page,exclude_tasks=deferred)
+                except DetailPageItemPartial as exc:
+                    deferred.add(exc.task_id)
+                    log('QUEUE_ITEM_PARTIAL_CONTINUE',task=exc.task_id,deferred_this_run=len(deferred))
+                    result=True
+                except (m.AccessStop, DetailPageIncomplete):""")
+    s=replace(s,"        wc.status(db)\n        log('QUEUE_FINAL'","        wc.status(db)\n        log('QUEUE_DEFERRED_ITEM_FAILURES',count=len(deferred),tasks=sorted(deferred))\n        log('QUEUE_FINAL'")
+    p.write_text(s)
+    # Discover the original region module by exact claim SQL and definition, not by a guessed filename.
+    old='''        r=c.execute("SELECT task_id,scope_json,attempt_count FROM collection_task WHERE kind=? AND state IN ('PENDING','PARTIAL') AND attempt_count<? ORDER BY CASE state WHEN 'PENDING' THEN 0 ELSE 1 END,attempt_count,task_id LIMIT 1",(KIND,MAX_ATTEMPTS)).fetchone()'''
+    found=[f for f in (root/'database-v1').glob('*.py') if old in f.read_text()]
+    assert len(found)==1,found
+    region=found[0];s=region.read_text()
+    s=replace(s,'def claim(c):','def claim(c,exclude_tasks=()):')
+    s=replace(s,old,'''        excluded=tuple(sorted(set(exclude_tasks)))
+        exclusion=(" AND task_id NOT IN ("+",".join("?" for _ in excluded)+")") if excluded else ""
+        r=c.execute("SELECT task_id,scope_json,attempt_count FROM collection_task WHERE kind=? AND state IN ('PENDING','PARTIAL') AND attempt_count<?"+exclusion+" ORDER BY CASE state WHEN 'PENDING' THEN 0 ELSE 1 END,attempt_count,task_id LIMIT 1",(KIND,MAX_ATTEMPTS)+excluded).fetchone()''')
+    region.write_text(s)
     manifest=root/'SOURCE_SHA256.txt'
     rows=[line.split('  ',1) for line in manifest.read_text().splitlines()]
-    changed={'windows_run.py','detail_public_v13.py'}
+    changed={'windows_run.py','detail_public_v13.py',str(region.relative_to(root))}
     for h,rel in rows:
         f=root/rel;compile(f.read_bytes(),str(f),'exec')
         assert rel in changed or hashlib.sha256(f.read_bytes()).hexdigest()==h,rel
