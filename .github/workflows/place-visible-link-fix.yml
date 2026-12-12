@@ -1,0 +1,57 @@
+name: Optimize Place independent visible-link matching
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-visible-link-fix.yml]
+permissions:
+  contents: read
+jobs:
+  repair:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import pathlib,shutil,datetime,py_compile,hashlib,os,json,subprocess,signal
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          p=root/'monitor-v1/place_detail_stream.py';s=p.read_text()
+          old=root/'source-v13-windows-exact-original-20261212/windows_run.py'
+          prior=hashlib.sha256(old.read_bytes()).hexdigest()
+          helper="def resolve_visible_link_once(frame,selector,child,expected,title,m,w,stream,duplicate_title,fallback=True):\n    # Single DOM read instead of up to three remote calls per anchor.\n    loc=frame.locator(selector)\n    rows=loc.evaluate_all(\"\"\"(els,child)=>els.map((el,index)=>{\n      const css=getComputedStyle(el);\n      const visible=el.getClientRects().length>0 && css.visibility!=='hidden' && css.visibility!=='collapse' && css.display!=='none';\n      let text=el; if(child){try{text=el.querySelector(child)||el}catch(e){text=el}}\n      return {index,visible,disabled:el.getAttribute('aria-disabled')==='true'||el.hasAttribute('disabled'),href:el.getAttribute('href')||'',title:(text.innerText||text.textContent||'').trim()};\n    })\"\"\",child)\n    matches=[];visible=0\n    for x in rows:\n        if not x['visible'] or x['disabled']:continue\n        visible+=1\n        href_id=m.path_id(urlsplit(x['href']).path)\n        if href_id and href_id!=expected:continue\n        if x['title']!=title:continue\n        if duplicate_title and href_id!=expected:continue\n        matches.append((x,href_id==expected))\n    exact=[x for x,hit in matches if hit]\n    eligible=exact or [x for x,hit in matches]\n    stream.record('LINK_SNAPSHOT_MATCH',candidate_count=len(rows),visible_count=visible,name_matches=len(matches),exact_id_matches=len(exact),eligible=len(eligible))\n    if len(eligible)==1:\n        link=loc.nth(eligible[0]['index'])\n        # Revalidate the unique candidate against the live DOM; never click by position alone.\n        if not link.is_visible() or not link.is_enabled() or link.get_attribute('aria-disabled',timeout=1500)=='true':return None\n        href_id=m.path_id(urlsplit(link.get_attribute('href',timeout=1500) or '').path)\n        if href_id and href_id!=expected:return None\n        if duplicate_title and href_id!=expected:return None\n        if w.link_title(link,child)!=title:return None\n        return link\n    if not eligible and fallback:return resolve_visible_link_once(frame,'li a',None,expected,title,m,w,stream,duplicate_title,False)\n    return None\n"
+          anchor='def install(w,root,cadence=12.0,observer_port=None):'
+          assert s.count(anchor)==1
+          s=s.replace(anchor,helper+'\n'+anchor)
+          oldcall="link=w.resolve_detail_link(cur,selector,child,x,title,m,names[title]>1)"
+          assert s.count(oldcall)==1
+          s=s.replace(oldcall,"link=resolve_visible_link_once(cur,selector,child,x,title,m,w,stream,names[title]>1)")
+          temp=p.with_suffix('.candidate.py');temp.write_text(s);py_compile.compile(str(temp),doraise=True)
+          backup=p.with_name('place_detail_stream.before-link-fix-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'.py');shutil.copy2(p,backup)
+          os.chmod(temp,p.stat().st_mode&0o777);temp.replace(p)
+          assert prior==hashlib.sha256(old.read_bytes()).hexdigest()
+          print('WINDOWS_ORIGINAL_UNCHANGED',prior)
+          print('PLACE_LINK_OPTIMIZATION_INSTALLED')
+          if (root/'database-v1/site-probe-stop.json').exists():raise SystemExit('STOP_MARKER_PRESERVED')
+          mon=json.loads((root/'monitor-v1/status.json').read_text());assert not mon.get('access_stop')
+          j=json.loads((root/'detail-stream-v1/status.json').read_text());pid=j['pid']
+          cmd=subprocess.run(['ps','-p',str(pid),'-o','command='],capture_output=True,text=True).stdout
+          if cmd:
+              assert 'HITEL-NaverPlace-9999' in cmd or 'place_recovery_launcher.py' in cmd
+              os.kill(pid,signal.SIGTERM)
+          print('STREAM_RELOAD_REQUESTED',pid)
+          PY
+          python3 -u - <<'PY'
+          import pathlib,json,sqlite3,time
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          for _ in range(16):
+              time.sleep(10)
+              v=json.loads((root/'detail-stream-v1/status.json').read_text())
+              with sqlite3.connect((root/'detail-stream-v1/place-detail-stream.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+                  n=c.execute("select count(*) from sqlite_master where name='excluded_response'").fetchone()[0]
+                  n=c.execute("select count(*) from excluded_response").fetchone()[0] if n else 0
+                  base=c.execute("select count(*) from place_base_entity").fetchone()[0]
+              print('LIVE',v.get('pid'),v.get('time'),v.get('state'),v.get('counts'),'ARCHIVE',n,'BASE',base)
+              if n>0 and v.get('counts',{}).get('CLICK_SENT',0)>0:break
+          PY
