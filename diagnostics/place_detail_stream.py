@@ -45,7 +45,7 @@ class Stream:
         self.db=self.dir/'place-detail-stream.sqlite3';self.logfile=self.dir/'events.jsonl';self.status=self.dir/'status.json'
         self.q=queue.Queue(maxsize=1000);self.stop=object();self.stats=collections.Counter();self.lock=threading.Lock();self.failed=None
         self.worker=threading.Thread(target=self.work,daemon=True,name='place-detail-writer');self.worker.start()
-            self.record('STREAM_START',pid=os.getpid())
+        self.record('STREAM_START',pid=os.getpid())
     def record(self,event,**kw):
         with self.lock:
             self.stats[event]+=1
