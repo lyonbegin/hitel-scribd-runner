@@ -189,6 +189,31 @@ def retry_selftest():
     assert r['selected']==['c'] and r['restricted']==1 and r['deferred']==1
     print('WATCHDOG_QUEUE_REFILL_SELFTEST_OK')
 
+def recent_transport_faults(now,last_attempt):
+    # Scope transitions themselves do not demonstrate collection progress.
+    path=d/'collector.stdout.log'
+    streak=[]
+    try:
+        with path.open('rb') as f:
+            f.seek(max(0,path.stat().st_size-262144))
+            lines=f.read().decode(errors='replace').splitlines()
+        for line in lines:
+            try:
+                obj=json.loads(line)
+                ts=datetime.datetime.fromisoformat(obj['time']).timestamp()
+            except (ValueError,KeyError,TypeError):continue
+            if ts<max(now-600,last_attempt):continue
+            event=obj.get('event','')
+            if event in ('SQL_LIST_COMMITTED','SQL_DETAIL_COMMITTED','COMPLEX_INVENTORY_COMMITTED'):
+                streak=[];continue
+            if event in ('TASK_SKIPPED','COMPLEX_TASK_SKIPPED'):
+                reason=str(obj.get('reason',''))
+                if DENIAL.search(reason):return []
+                if reason in ('TimeoutError','TargetClosedError','NO_LIST_RESPONSE_WITHIN_WAIT','CATEGORY_CONTROL_NOT_UNIQUE','OPTIONAL_OVERLAY_CLOSE_NOT_IDENTIFIED','Error'):
+                    streak.append({'task':obj.get('task'),'reason':reason,'time':obj['time']})
+    except OSError:pass
+    return streak[-20:]
+
 def recover_if_needed(h,counts,age,stop):
     old=read_json(RECOVERY);now=time.time()
     sig=[h.get('task'),counts.get('last_sql_commit'),counts.get('task_status')]
@@ -206,7 +231,10 @@ def recover_if_needed(h,counts,age,stop):
     if decision=='QUEUE_DRAINED' and (refill.get('remaining',0) or (svc=='running' and (tasks.get('PARTIAL',0) or tasks.get('FAILED',0) or tasks.get('SKIPPED',0)))):
         decision='QUEUE_WAITING_RETRY'
 
-    obj=dict(time=utc().isoformat(),signature=sig,stable_since=since,decision=decision,service=svc,last_attempt=old.get('last_attempt',0),last_result=old.get('last_result'),queue_refill=refill,eligible_pending=pending)
+    faults=recent_transport_faults(now,float(old.get('last_attempt',0))) if not stop and h.get('state') not in ('BLOCKED','STOPPED') else []
+    if decision=='HEALTHY' and svc=='running' and len(faults)>=5:
+        decision='LOCAL_REPEATED_TRANSPORT_FAILURE'
+    obj=dict(time=utc().isoformat(),fault_streak=faults,signature=sig,stable_since=since,decision=decision,service=svc,last_attempt=old.get('last_attempt',0),last_result=old.get('last_result'),queue_refill=refill,eligible_pending=pending)
     if decision.startswith('LOCAL_'):
         obj['last_attempt']=now;write_json(RECOVERY,obj)
         try:obj['last_result']=reset_local(decision)
