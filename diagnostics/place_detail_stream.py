@@ -55,13 +55,14 @@ class Stream:
         self.q=queue.Queue(maxsize=1000);self.stop=object();self.stats=collections.Counter();self.lock=threading.Lock();self.failed=None
         self.worker=threading.Thread(target=self.work,daemon=True,name='place-detail-writer');self.worker.start()
         self.record('STREAM_START',pid=os.getpid())
+        self.record('BASE_COLLECTION_ENABLED',source='APOLLO_STATE.PlaceDetailBase')
     def record(self,event,**kw):
         with self.lock:
             self.stats[event]+=1
             try:
                 fd=os.open(str(self.logfile),os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
                 with os.fdopen(fd,'a') as f:f.write(json.dumps({'time':utc(),'event':event,**kw},ensure_ascii=False,default=str)+'\n')
-                if event in ('STREAM_START','CLICK_SENT','ENTITY_STORED','BASE_STORED','BASE_ERROR','RESPONSE_NO_DETAIL','RESPONSE_ERROR','PAGE_PRODUCER_DONE','WRITER_ERROR','STREAM_STOP'):
+                if event in ('STREAM_START','BASE_COLLECTION_ENABLED','OBSERVER_READY','OBSERVER_ERROR','CLICK_SENT','CLICK_SKIPPED','ENTITY_STORED','BASE_STORED','BASE_ERROR','RESPONSE_NO_DETAIL','RESPONSE_ERROR','PAGE_PRODUCER_DONE','WRITER_ERROR','STREAM_STOP'):
                     tmp=self.status.with_suffix('.tmp')
                     with open(tmp,'w') as f:json.dump({'time':utc(),'pid':os.getpid(),'state':'ERROR' if self.failed else 'RUNNING','counts':dict(self.stats),'queue_size':self.q.qsize(),'error':self.failed},f,ensure_ascii=False)
                     os.chmod(tmp,0o600);os.replace(tmp,self.status)
