@@ -14,36 +14,14 @@ jobs:
       - shell: bash
         run: |
           "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
-          import pathlib,os,json,subprocess,plistlib,datetime,re
-          h=pathlib.Path.home()
-          for root in [h/'HITEL-NaverPlace-9999', h/'HITEL-NaverPlace-mac']:
-              for p in root.iterdir():
-                  print('ROOT_ITEM',p.name)
-              for d,dirs,files in os.walk(root):
-                  dirs[:]=[x for x in dirs if x not in ('.venv','.git','node_modules','Cache','blob_storage','GPUCache') and not x.startswith('chrome') and not x.startswith('profile')]
-                  for f in files:
-                      if 'watchdog' in f.lower() or 'guardian' in f.lower() or 'heartbeat' in f.lower():
-                          p=pathlib.Path(d)/f
-                          print('MATCH',p.relative_to(h),p.stat().st_size)
-                          if p.suffix in ('.py','.sh','.plist') and p.stat().st_size<60000:
-                              for i,l in enumerate(p.read_text(errors='replace').splitlines(),1):
-                                  if re.search(r'(heartbeat|detail-stream|status\.json|kill|restart|launchctl|stale|timeout|progress|pid|recover|watchdog)',l,re.I) and not re.search(r'(token|secret|password|credential)',l,re.I):
-                                      print('SOURCE',i,l[:350])
-          for p in (h/'Library/LaunchAgents').glob('*.plist'):
-              if re.search(r'(place|watchdog|guardian)',p.name,re.I):
-                  try:
-                      obj=plistlib.loads(p.read_bytes())
-                      print('LAUNCH_AGENT',p.name,'LABEL',obj.get('Label'),'INTERVAL',obj.get('StartInterval'),'ARGS',[(str(x) if not re.search('token|password|secret',str(x),re.I) else '[redacted]') for x in obj.get('ProgramArguments',[])])
-                  except Exception as e:print('PLIST_ERROR',p.name,type(e).__name__)
-          out=subprocess.check_output(['launchctl','list'],text=True)
-          for l in out.splitlines():
-              if re.search(r'(naverplace|place.*watchdog|place.*guardian|hitel.*place)',l,re.I):print('LAUNCH_STATUS',l)
-          for p in [h/'HITEL-NaverPlace-9999/detail-stream-v1/status.json',h/'HITEL-NaverPlace-9999/database-v1/collector-heartbeat.json']:
-              if p.exists():
-                  v=json.loads(p.read_text())
-                  print('CURRENT_STATE',p.name,v)
-                  pid=v.get('pid')
-                  if pid:
-                      q=subprocess.run(['ps','-p',str(pid),'-o','pid=,ppid=,etime=,comm='],text=True,capture_output=True)
-                      print('PROCESS_ALIVE',pid,q.returncode,q.stdout.strip())
+          import pathlib,json,subprocess,shutil
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          p=root/'monitor-v1/collector_watchdog.py'
+          print('WATCHDOG_SOURCE_BEGIN');print(p.read_text());print('WATCHDOG_SOURCE_END')
+          print('CURRENT_WATCHDOG_STATUS',json.loads((root/'monitor-v1/status.json').read_text()))
+          p=root/'source/status-monitor-9999.py'
+          print('STATUS_MONITOR_REFERENCES')
+          for i,l in enumerate(p.read_text().splitlines(),1):
+              if any(x in l for x in ['monitor-v1','heartbeat','status.json','detail-stream','watchdog']):print(i,l[:300])
+          print('GH_CLI_EXISTS',bool(shutil.which('gh')))
           PY
