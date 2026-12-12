@@ -106,10 +106,10 @@ def guard_page(page, transport=None):
         edit('windows_run.py',runner)
         edit('database-v1/collector-windows-v5.py',lambda s:replace(s,'ALLOWED={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}','ALLOWED={"pcmap.place.naver.com","pcmap-api.place.naver.com"}'))
         def detail(s):
-            s=replace(s,'from urllib.parse import urlsplit','from urllib.parse import urlsplit\nfrom category_routes_v5 import DATA_HOSTS, host_is, API, detail_url, guard_page, document_allowed')
+            s=replace(s,'from urllib.parse import urlsplit','from urllib.parse import urlsplit\nfrom category_routes_v5 import DATA_HOSTS, host_is, API, same_host, detail_url, guard_page, document_allowed')
             s=replace(s,"HOSTS={'map.naver.com','pcmap.place.naver.com','pcmap-api.place.naver.com'}","HOSTS=DATA_HOSTS")
             s=replace(s,'    page=g.page.context.new_page();ctx=page.context','    page=g.page.context.new_page();ctx=page.context\n    guard_page(page)')
-            s=replace(s,"u.hostname=='pcmap-api.place.naver.com'","host_is(req.url,API)")
+            s=replace(s,"u.hostname=='pcmap-api.place.naver.com'","(same_host(req.url) or host_is(req.url,API))")
             s=replace(s,"nav=page.goto('https://map.naver.com/p/entry/place/'+pid,wait_until='commit',timeout=15000)","nav=page.goto(detail_url(pid),wait_until='commit',timeout=15000)")
             s=replace(s,"if nav is None or nav.status!=200:raise RuntimeError('PUBLIC_DOCUMENT_NOT_200')","if nav is None or nav.status!=200 or not document_allowed(nav.url):raise RuntimeError('PUBLIC_DOCUMENT_NOT_200')")
             return s
