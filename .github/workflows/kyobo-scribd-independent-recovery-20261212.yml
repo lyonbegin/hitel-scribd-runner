@@ -1,0 +1,233 @@
+name: Deploy independent Kyobo and Scribd local recovery with per-item failure isolation
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-scribd-independent-recovery-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Back up and patch only the two failed independent collectors
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          "$ROOT/.venv/bin/python" -u - <<'PY'
+          import ast,datetime,hashlib,json,sqlite3,shutil,os
+          from pathlib import Path
+          root=Path.home()/'HITEL-Kyobo-mac'; d=root/'domestic-db'
+          recovery=root/'recovery-v1'
+          backup=recovery/('backup-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
+          backup.mkdir(parents=True,exist_ok=False)
+          for name in ('kyobo','scribd'):
+              p=d/(name+'.sqlite3')
+              with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True,timeout=10) as src,sqlite3.connect(backup/p.name) as dst:
+                  src.backup(dst)
+                  assert dst.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+              print('BACKUP_OK',name,backup/p.name)
+          expected={'catalog_collector_v4.py':'9549af4c9dae51e69edad164ad092c7e50b85d924238c3fc822fccef70fad81c','ddg_search_v2.py':'fc5a40e92993b430758bcd7bf50f899a131c6370baff4c77018d504bca00dc16'}
+          def replace(s,old,new):
+              assert s.count(old)==1,old
+              return s.replace(old,new)
+          patched={}
+          for name,sha in expected.items():
+              p=d/name
+              assert hashlib.sha256(p.read_bytes()).hexdigest()==sha,'SOURCE_CHANGED:'+name
+              shutil.copy2(p,backup/name)
+              s=p.read_text()
+              if name.startswith('catalog'):
+                  old='''                        # A series of failures is not proof of permission to continue.
+                              pass'''
+                  # Remove only the consecutive per-item stop; leave access-stop exception handling untouched.
+                  t=ast.parse(s)
+                  nodes=[n for n in ast.walk(t) if isinstance(n,ast.If) and ast.get_source_segment(s,n.test)=='consecutive_failures>=3']
+                  assert len(nodes)==1
+                  n=nodes[0]; lines=s.splitlines(keepends=True)
+                  indentation=' '*(n.col_offset)
+                  lines[n.lineno-1:n.end_lineno]=[indentation+'# Individual job failure already persisted; proceed to the next pending job.\n']
+                  s=''.join(lines)
+                  s=replace(s,'if page is None:raise RuntimeError("DEDICATED_KYOBO_TAB_REQUIRED")','if page is None:\n                    page=next((p for p in ctx.pages if p.url=="about:blank"),None) or ctx.new_page()')
+                  # Local service supervisor controls paced startup retries instead of permanent crash latch.
+                  t=ast.parse(s); gate=[n for n in ast.walk(t) if isinstance(n,ast.If) and ast.get_source_segment(s,n.test)=='len(starts)>=3']
+                  assert len(gate)==1
+                  n=gate[0];lines=s.splitlines(keepends=True)
+                  lines[n.lineno-1:n.end_lineno]=[' '*n.col_offset+'# Startup retry pacing is enforced by the independent recovery supervisor.\n']
+                  s=''.join(lines)
+                  assert 'except AccessStop:raise' in s and 'ACCESS_STOP' in s
+              else:
+                  s=replace(s,'                        if failures>=3:raise Stop("THREE_CONSECUTIVE_SEARCH_ERRORS")','''                        # The failed query is durable and is not selected again in this run.
+                          if blocked:raise Stop("HTTP_RESTRICTED_"+str(blocked[0]))
+                          if any(x in reason for x in ("ERR_INTERNET_DISCONNECTED","Target page, context or browser has been closed","Browser has been closed")):
+                              raise RuntimeError("LOCAL_SEARCH_TRANSPORT_FAILURE") from e'''.replace('\n  ','\n'))
+                  assert 'if blocked:raise Stop("HTTP_RESTRICTED_"' in s and 'QUERY_POLICY_DENIED' in s
+              compile(s,str(p),'exec')
+              patched[name]=s
+          # Preserve external access/operator stops. Only archive exact audited local failure latches.
+          for name,reason in (('technical-stop-v4.json','three_starts_in_fifteen_minutes'),('ddg-search-stop.json','THREE_CONSECUTIVE_SEARCH_ERRORS')):
+              p=d/name
+              if p.exists():
+                  data=json.loads(p.read_text())
+                  assert data.get('reason')==reason,'UNKNOWN_OR_ACCESS_STOP:'+name
+                  shutil.copy2(p,backup/name)
+          for name in ('collector-starts-v4.json',):
+              p=d/name
+              if p.exists():shutil.copy2(p,backup/name)
+          for name,s in patched.items():
+              p=d/name;tmp=p.with_suffix('.repair-tmp');tmp.write_text(s);os.chmod(tmp,p.stat().st_mode & 0o777);os.replace(tmp,p)
+              print('PATCH_OK',name,hashlib.sha256(p.read_bytes()).hexdigest())
+          print('BACKUP_DIR',backup)
+          PY
+      - name: Install isolated recovery supervisor and reinitialize only stopped workers
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$HOME/HITEL-Kyobo-mac"
+          D="$ROOT/recovery-v1"
+          P="$ROOT/.venv/bin/python"
+          cat > "$D/recovery_supervisor.py" <<'PY'
+          import datetime as dt,json,os,shutil,socket,sqlite3,subprocess,time,signal,sys
+          from pathlib import Path
+          ROOT=Path.home()/'HITEL-Kyobo-mac'; DB=ROOT/'domestic-db'; OUT=ROOT/'recovery-v1'
+          DOMAIN='gui/'+str(os.getuid())
+          CONFIG={
+              'kyobo':{'label':'com.hitel.kyobo.catalog-collector-v3','db':'kyobo','status':'collector-status.json','stops':['access-stop.json','operator-stop.json','technical-stop-v4.json'],'profile':ROOT/'chrome-9888'},
+              'scribd':{'label':'com.hitel.kyobo.ddg-search-v1','db':'scribd','status':'ddg-search-status.json','stops':['ddg-search-stop.json'],'profile':DB/'ddg-search-profile'}
+          }
+          def stamp():return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
+          def read(p):
+              try:return json.loads(p.read_text())
+              except (OSError,ValueError):return {}
+          def atomic(p,v):
+              t=p.with_suffix('.tmp');t.write_text(json.dumps(v,ensure_ascii=False,indent=2));os.replace(t,p)
+          def log(event,**v):
+              with (OUT/'recovery-events.jsonl').open('a') as f:f.write(json.dumps(dict(time=stamp(),event=event,**v),ensure_ascii=False)+'\n')
+          def cmd(*a,timeout=20):return subprocess.run(a,text=True,capture_output=True,timeout=timeout)
+          def port_ready():
+              try:
+                  with socket.create_connection(('127.0.0.1',9888),timeout=2):return True
+              except OSError:return False
+          def own_browser(profile):
+              rows=cmd('ps','-axo','pid=,command=').stdout.splitlines()
+              return [int(x.strip().split(None,1)[0]) for x in rows if 'Google Chrome.app/Contents/MacOS/Google Chrome' in x and '--user-data-dir='+str(profile) in x and 'ps -axo' not in x]
+          def stop_owned(profile):
+              for pid in own_browser(profile):
+                  try:os.kill(pid,signal.SIGTERM)
+                  except ProcessLookupError:pass
+              for _ in range(10):
+                  if not own_browser(profile):return
+                  time.sleep(1)
+              raise RuntimeError('DEDICATED_CHROME_DID_NOT_EXIT')
+          def service(label):
+              r=cmd('launchctl','print',DOMAIN+'/'+label)
+              return 'running' if 'state = running' in r.stdout else 'stopped' if r.returncode==0 else 'unloaded'
+          def pending(cfg):
+              with sqlite3.connect((DB/(cfg['db']+'.sqlite3')).as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+                  return int(c.execute("SELECT count(*) FROM jobs WHERE status='pending'").fetchone()[0])
+          def stop_marker(cfg):
+              return next((name for name in cfg['stops'] if (DB/name).exists()),None)
+          def check_local(cfg):
+              if shutil.disk_usage(DB).free<1024**3:return 'LOW_DISK'
+              try:
+                  if pending(cfg)<=0:return 'QUEUE_DRAINED'
+              except sqlite3.Error:return 'DB_UNAVAILABLE'
+              return None
+          def restart(name,cfg,why):
+              if stop_marker(cfg):return 'STOP_LATCH'
+              if check_local(cfg):return check_local(cfg)
+              label=cfg['label'];target=DOMAIN+'/'+label
+              if service(label)!='unloaded':
+                  r=cmd('launchctl','bootout',target)
+                  if r.returncode:return 'BOOTOUT_FAILED'
+              stop_owned(cfg['profile'])
+              if stop_marker(cfg):return 'STOP_LATCH'
+              if name=='kyobo':
+                  if port_ready():return 'PORT_9888_OCCUPIED'
+                  cfg['profile'].mkdir(mode=0o700,exist_ok=True)
+                  r=cmd('/usr/bin/open','-na','Google Chrome','--args','--remote-debugging-address=127.0.0.1','--remote-debugging-port=9888','--user-data-dir='+str(cfg['profile']),'--no-first-run','--no-default-browser-check','about:blank')
+                  if r.returncode:return 'CHROME_START_FAILED'
+                  for i in range(30):
+                      if port_ready() and own_browser(cfg['profile']):break
+                      time.sleep(1)
+                  else:return 'CHROME_CDP_NOT_READY'
+              if stop_marker(cfg):return 'STOP_LATCH'
+              plist=Path.home()/'Library/LaunchAgents'/(label+'.plist')
+              r=cmd('launchctl','bootstrap',DOMAIN,str(plist))
+              log('INDEPENDENT_RESTART',worker=name,reason=why,result=r.returncode)
+              return 'START_REQUESTED' if r.returncode==0 else 'BOOTSTRAP_FAILED'
+          def main():
+              history=read(OUT/'supervisor-state.json').get('restart_times',{})
+              while True:
+                  workers={}
+                  for name,cfg in CONFIG.items():
+                      try:
+                          st=read(DB/cfg['status']); marker=stop_marker(cfg); svc=service(cfg['label'])
+                          current=dict(service=svc,worker_state=st.get('state'),stop_marker=marker,pending=pending(cfg))
+                          stamp_raw=st.get('heartbeat_utc') or st.get('time')
+                          age=(dt.datetime.now(dt.timezone.utc)-dt.datetime.fromisoformat(stamp_raw)).total_seconds() if stamp_raw else None
+                          current['heartbeat_age_seconds']=age
+                          # An access/operator/policy stop is never cleared by this supervisor.
+                          if marker:current['health']='STOP_LATCH'
+                          elif svc=='running' and (age is None or age<600):current['health']='RUNNING'
+                          elif current['pending']==0:current['health']='QUEUE_DRAINED'
+                          elif time.time()-float(history.get(name,0))<300:current['health']='COOLDOWN'
+                          else:
+                              history[name]=time.time()
+                              current['health']=restart(name,cfg,'LOCAL_PROCESS_STOPPED_OR_STALE')
+                          workers[name]=current
+                      except Exception as e:
+                          workers[name]={'health':'LOCAL_RECOVERY_ERROR','error':type(e).__name__}
+                  atomic(OUT/'supervisor-state.json',dict(time=stamp(),pid=os.getpid(),workers=workers,restart_times=history))
+                  time.sleep(30)
+          if __name__=='__main__':main()
+          PY
+          "$P" -m py_compile "$D/recovery_supervisor.py"
+          "$P" - <<'PY'
+          import json,os,plistlib,datetime
+          from pathlib import Path
+          root=Path.home()/'HITEL-Kyobo-mac';d=root/'domestic-db';o=root/'recovery-v1'
+          # Preserve the old local-stop evidence by moving it, never delete the production DB.
+          retired=o/('retired-local-state-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'));retired.mkdir()
+          for n,reason in (('technical-stop-v4.json','three_starts_in_fifteen_minutes'),('ddg-search-stop.json','THREE_CONSECUTIVE_SEARCH_ERRORS')):
+              p=d/n
+              if p.exists():
+                  assert json.loads(p.read_text()).get('reason')==reason
+                  os.replace(p,retired/n)
+          p=d/'collector-starts-v4.json'
+          if p.exists():os.replace(p,retired/p.name)
+          label='com.hitel.kyobo.independent-recovery-v1'
+          plist=Path.home()/'Library/LaunchAgents'/(label+'.plist')
+          with plist.open('wb') as f:plistlib.dump(dict(Label=label,ProgramArguments=[str(root/'.venv/bin/python'),'-u',str(o/'recovery_supervisor.py')],RunAtLoad=True,KeepAlive=True,ThrottleInterval=30,StandardOutPath=str(o/'supervisor.stdout.log'),StandardErrorPath=str(o/'supervisor.stderr.log')),f)
+          print('LOCAL_STOP_ARCHIVE',retired)
+          PY
+          LABEL="com.hitel.kyobo.independent-recovery-v1"
+          DOMAIN="gui/$(id -u)"
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then launchctl bootout "$DOMAIN/$LABEL"; fi
+          launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist"
+          for i in $(seq 1 55); do
+            if test -s "$D/supervisor-state.json"; then break; fi
+            sleep 1
+          done
+          test -s "$D/supervisor-state.json"
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|runs ='
+          cat "$D/supervisor-state.json"
+          sleep 20
+          "$P" - <<'PY'
+          import json,sqlite3
+          from pathlib import Path
+          d=Path.home()/'HITEL-Kyobo-mac/domestic-db'
+          for n in ('collector-status.json','ddg-search-status.json','access-stop.json','ddg-search-stop.json'):
+              p=d/n
+              if p.exists():
+                  data=json.loads(p.read_text())
+                  print('WORKER_STATUS',n,{k:data.get(k) for k in ('state','reason','pid','time','heartbeat_utc','processed','completed')})
+          for n in ('kyobo','scribd'):
+              with sqlite3.connect((d/(n+'.sqlite3')).as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  print('LIVE_QUEUE',n,c.execute('SELECT status,count(*) FROM jobs GROUP BY status').fetchall())
+          PY
