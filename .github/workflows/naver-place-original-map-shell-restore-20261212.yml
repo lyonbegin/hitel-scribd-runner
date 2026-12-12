@@ -1,0 +1,84 @@
+name: Restore and verify original Windows map shell on Mac
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-original-map-shell-restore-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  restore:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore original parent map and named frame in versioned Mac source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$ROOT/source-v13-seoul-first-click-20261212"
+          ORIGINAL="$ROOT/source-v13-ccf055c6b23a"
+          DEST="$ROOT/source-v13-seoul-map-shell-restored-20261212"
+          test ! -e "$DEST"
+          cd "$ORIGINAL"
+          "$PY" -u windows_client.py verify-source
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          cd "$GITHUB_WORKSPACE"
+          WORK="$(mktemp -d "$ROOT/.v13-map-shell.XXXXXX")"
+          trap 'rm -rf "$WORK"' EXIT
+          cp -R "$SRC" "$WORK/candidate"
+          "$PY" -u recovery-v13/restore_original_map_shell.py "$WORK/candidate" "$ORIGINAL"
+          cd "$WORK/candidate"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u test_cdp_attach.py
+          "$PY" -u - <<'PY'
+          from types import SimpleNamespace as N
+          from urllib.parse import urlsplit
+          import windows_run as w
+          from category_routes_v5 import DATA_HOSTS, map_search_url, map_shell_document_allowed, allow_map_shell_request, allow_request
+          u=map_search_url('Seoul Jongno pharmacy','\uc57d\uad6d')
+          assert urlsplit(u).hostname=='map.naver.com' and urlsplit(u).path.startswith('/p/search/')
+          assert map_shell_document_allowed(u)
+          assert allow_map_shell_request(u,'document','GET') and not allow_request(u,'document','GET')
+          assert not allow_map_shell_request(u,'document','POST')
+          assert not allow_map_shell_request('https://map.naver.com.example.test/p/search/x','document','GET')
+          assert not allow_map_shell_request('https://map.naver.com/p/entry/place/1234','document','GET')
+          assert not allow_map_shell_request('https://map.naver.com/some-api','xhr','GET')
+          assert not allow_map_shell_request('https://map.naver.com/some-api','fetch','POST')
+          assert DATA_HOSTS=={'pcmap.place.naver.com','pcmap-api.place.naver.com'}
+          f=N(name='searchIframe',url='https://pcmap.place.naver.com/pharmacy/list')
+          p=N(url=u,frame=lambda name:f if name=='searchIframe' else None)
+          assert w.visible_frame(p) is f
+          p.url=f.url
+          assert w.visible_frame(p) is None
+          p.url=u
+          f.url='https://pcmap.place.naver.com.example.test/pharmacy/list'
+          assert w.visible_frame(p) is None
+          print('MAP_SHELL_FRAME_CONTRACT_OK parent_map required_named_searchIframe direct_root_rejected')
+          print('MAP_SHELL_GUARD_OK browser_navigation_only original_data_hosts_unchanged')
+          PY
+          cmp "$SRC/database-v1/region-queue-v1.py" "$WORK/candidate/database-v1/region-queue-v1.py"
+          cmp "$SRC/detail_public_v13.py" "$WORK/candidate/detail_public_v13.py"
+          mv "$WORK/candidate" "$DEST"
+          echo MAP_SHELL_INSTALL_OK "$DEST"
+      - name: Read-only verify production queue preserved
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import sqlite3
+          from pathlib import Path
+          db=Path.home()/'HITEL-NaverPlace-9999/database-v1/place-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('SELECT count(*) FROM seoul_research_scope').fetchone()[0]==6538
+              print('PRODUCTION_SCOPE_PRESERVED',c.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall())
+          PY
