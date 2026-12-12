@@ -1,0 +1,80 @@
+name: V13 single detail response classification diagnosis
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-detail-single-diagnosis-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Observe one original public detail navigation without replay or production writes
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          cd "$ROOT/source-v13-recovery-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import json,re,sqlite3
+          from types import SimpleNamespace
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from unittest.mock import patch
+          import windows_run as wr,detail_public_v13 as pub
+          from category_routes_v5 import document_allowed,LIST_PATHS
+          pid='1026225929'
+          home=Path.home();root=home/'HITEL-NaverPlace-9999'
+          db=root/'recovery-live-one-p0fp8pq0/place-research-v1.sqlite3'
+          marks=(root/'database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json',root/'source-v13-recovery-20261212/database-v1/site-probe-stop.json',db.parent/'site-probe-stop.json')
+          def check():
+              if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          check()
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              assert c.execute('SELECT 1 FROM place_identity WHERE place_id=?',(pid,)).fetchone()
+          m=wr.configure(db)
+          orig=pub.project_batch
+          def log(event,**kw):print(event,json.dumps(kw,ensure_ascii=False,default=str),flush=True)
+          def keys(x):return sorted(k for k in x if isinstance(k,str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}',k))[:80] if isinstance(x,dict) else []
+          def diagnostic(raw,ops,pid,project):
+              rs=raw if isinstance(raw,list) else [raw]; os=ops if isinstance(ops,list) else [ops]
+              log('DIAG_BATCH',responses=len(rs),operations=len(os))
+              for i,e in enumerate(rs):
+                  op=os[i] if i<len(os) else {}; v=op.get('variables') if isinstance(op,dict) else None
+                  data=e.get('data') if isinstance(e,dict) else None
+                  log('DIAG_OPERATION',index=i,envelope_keys=keys(e),operation_keys=keys(op),variable_keys=keys(v),input_keys=keys(v.get('input')) if isinstance(v,dict) else [],errors=bool(e.get('errors')) if isinstance(e,dict) else False,roots=keys(data))
+                  if isinstance(data,dict):
+                      for k,value in data.items():
+                          if not isinstance(k,str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}',k):continue
+                          log('DIAG_ROOT',root=k,allowed=k in pub.ROOTS,request_matches=pub.request_id(op,k)==pid,value_type=type(value).__name__,value_keys=keys(value),response_id_matches=isinstance(value,dict) and str(value.get('id') or value.get('placeId'))==pid)
+              result=orig(raw,ops,pid,project)
+              log('DIAG_ACCEPTED',roots=sorted(result))
+              return result
+          with m.sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp('http://127.0.0.1:9566')
+              pages=[p for c in browser.contexts for p in c.pages if document_allowed(p.url) and urlsplit(p.url).path in LIST_PATHS]
+              assert len(pages)>=1,'NO_EXISTING_PCMAP_LIST'
+              page=pages[0];ctx=page.context
+              def finished(req):
+                  try:
+                      u=urlsplit(req.url)
+                      if u.hostname not in pub.HOSTS or u.path!='/graphql':return
+                      if req.frame.page==page:return
+                      rr=req.response()
+                      log('DIAG_FINISHED',status=rr.status if rr else None,frame_id_matches=pub.frame_id(req.frame.url)==pid,method=req.method,resource=req.resource_type)
+                  except Exception as e:log('DIAG_OBSERVER_ERROR',type=type(e).__name__)
+              ctx.on('requestfinished',finished)
+              try:
+                  with patch.object(pub,'project_batch',side_effect=diagnostic):
+                      result,elapsed=pub.capture(SimpleNamespace(page=page,check=check),m,pid,log)
+                      log('DIAG_TARGET_CONFIRMED',roots=sorted(result),elapsed_ms=elapsed)
+              finally:
+                  ctx.remove_listener('requestfinished',finished)
+          PY
