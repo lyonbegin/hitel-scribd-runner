@@ -1,0 +1,91 @@
+name: V13 existing Chrome restart and actual extended-wait collection
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-long-wait-restart-9999-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  live:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 18
+    steps:
+      - name: Run updated native collector on a copy of previously partial actual task
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v13-recovery-long-wait-20261212"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import sqlite3,tempfile,json,contextlib,subprocess,time,urllib.request
+          from urllib.parse import urlsplit
+          from category_routes_v5 import document_allowed,LIST_PATHS,guard_page,search_url
+          from pathlib import Path
+          import windows_run as wr
+          home=Path.home();root=home/'HITEL-NaverPlace-9999'
+          old=root/'recovery-live-one-p0fp8pq0/place-research-v1.sqlite3'
+          marks=(root/'database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json',root/'source-v13-recovery-20261212/database-v1/site-probe-stop.json',root/'source-v13-recovery-item-queue-20261212/database-v1/site-probe-stop.json',old.parent/'site-probe-stop.json',root/'recovery-item-queue-live-13c4u184/site-probe-stop.json',root/'recovery-long-wait-live-b1rh06ae/site-probe-stop.json',root/'source-v13-recovery-long-wait-20261212/database-v1/site-probe-stop.json')
+          if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          db=Path(tempfile.mkdtemp(prefix='recovery-long-wait-restart-',dir=root))/'place-research-v1.sqlite3'
+          with contextlib.closing(sqlite3.connect(old.as_uri()+'?mode=ro',uri=True)) as a,contextlib.closing(sqlite3.connect(db)) as b:
+              a.backup(b)
+              b.commit()
+              b.execute('PRAGMA journal_mode=DELETE')
+          def report(label):
+              with contextlib.closing(sqlite3.connect(db)) as c:
+                  tables=('place_identity','search_page','search_page_member','capture_response','place_detail_section')
+                  print(label+'_COUNTS',json.dumps({t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in tables}),flush=True)
+                  print(label+'_QUEUE',list(c.execute('SELECT task_id,state,attempt_count,last_error FROM collection_task')),flush=True)
+                  print(label+'_INTEGRITY',c.execute('PRAGMA quick_check').fetchone()[0],flush=True)
+                  print(label+'_FK_ERRORS',len(c.execute('PRAGMA foreign_key_check').fetchall()),flush=True)
+                  print(label+'_TARGET_SECTION',c.execute("SELECT count(*) FROM place_detail_section WHERE place_id='1026225929'").fetchone()[0],flush=True)
+          print('LIVE_TEST_DB',db,flush=True)
+          report('BEFORE')
+          def ready():
+              try:
+                  with urllib.request.urlopen('http://127.0.0.1:9999/json/version',timeout=2) as r:
+                      v=json.load(r)
+                  return 'Chrome/' in v.get('Browser','') and bool(v.get('webSocketDebuggerUrl'))
+              except Exception:return False
+          if not ready():
+              profile=root/'chrome-profile';assert profile.is_dir() and not profile.is_symlink()
+              launcher=root/'start-chrome.sh';assert launcher.is_file()
+              expected='--remote-debugging-port=9999 --remote-debugging-address=127.0.0.1 --user-data-dir="$BASE/chrome-profile"'
+              assert expected in launcher.read_text(),'EXISTING_LAUNCHER_CONTRACT_CHANGED'
+              active=subprocess.check_output(['/bin/ps','-axo','command='],text=True)
+              if any(str(profile) in l and 'Google Chrome' in l for l in active.splitlines()):raise RuntimeError('EXISTING_PROFILE_ACTIVE_WITHOUT_CDP')
+              if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+              subprocess.run(['/usr/bin/open','-na','Google Chrome','--args','--remote-debugging-port=9999','--remote-debugging-address=127.0.0.1','--user-data-dir='+str(profile),'--no-first-run','--no-default-browser-check','about:blank'],check=True)
+              deadline=time.monotonic()+30
+              while not ready() and time.monotonic()<deadline:time.sleep(1)
+              assert ready(),'EXISTING_CHROME_RESTART_FAILED'
+              print('EXISTING_CHROME_RESTARTED port=9999',flush=True)
+          else:print('EXISTING_CHROME_REUSED port=9999',flush=True)
+          m=wr.configure(db)
+          wr.check_stop(m)
+          with m.sync_playwright() as pw:
+              browser=pw.chromium.connect_over_cdp('http://127.0.0.1:9999',timeout=10000)
+              assert len(browser.contexts)==1,'UNEXPECTED_BROWSER_CONTEXT'
+              ctx=browser.contexts[0]
+              pages=[p for p in ctx.pages if document_allowed(p.url) and urlsplit(p.url).path in LIST_PATHS]
+              if not pages:
+                  if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+                  page=ctx.new_page();guard_page(page);g=m.Browser(page)
+                  scope=m.region.scope('11110','호텔',1)
+                  nav=page.goto(search_url(scope['query'],scope['category']),wait_until='commit',timeout=30000)
+                  g.check()
+                  assert nav and nav.status==200 and document_allowed(nav.url),'INITIAL_PUBLIC_PAGE_NOT_CONFIRMED'
+                  print('EXISTING_PROFILE_PUBLIC_LIST_READY status=200',flush=True)
+              elif len(pages)!=1:raise RuntimeError('AMBIGUOUS_EXISTING_LIST_TAB')
+          try:
+              wr.run(db,1,9999)
+          finally:
+              report('AFTER')
+              if (db.parent/'site-probe-stop.json').exists():print('LIVE_ACCESS_STOP_PRESERVED',flush=True)
+          PY
