@@ -1,0 +1,108 @@
+name: Mac V13 original rebuild and regression
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-v13-rebuild-original-regression-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  rebuild:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Restore verified original and execute its regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          SRC="$ROOT/source-v13-ccf055c6b23a"
+          DEST="$ROOT/source-v13-rebuild-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - "$SRC" "$DEST" <<'PY'
+          import sys,shutil,hashlib,os,tempfile,importlib.metadata as md
+          from pathlib import Path
+          src,dst=map(Path,sys.argv[1:])
+          assert not dst.exists()
+          with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
+              stage=Path(tmp)/"source"
+              stage.mkdir()
+              for line in (src/"SOURCE_SHA256.txt").read_text().splitlines():
+                  h,rel=line.split("  ",1)
+                  p=src/rel
+                  assert hashlib.sha256(p.read_bytes()).hexdigest()==h
+                  q=stage/rel
+                  q.parent.mkdir(parents=True,exist_ok=True)
+                  shutil.copy2(p,q)
+              for name in ("SOURCE_SHA256.txt","schema-only.sql"):
+                  shutil.copy2(src/name,stage/name)
+              os.replace(stage,dst)
+          print("RESTORED_ORIGINAL",dst)
+          print("PYTHON_VERSION",sys.version)
+          print("PLAYWRIGHT_VERSION",md.version("playwright"))
+          print("GREENLET_VERSION",md.version("greenlet"))
+          PY
+          cd "$DEST"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u windows_run.py --self-test
+          "$PY" -u windows_run.py --browser-test
+          echo ORIGINAL_REGRESSION_COMPLETE
+      - name: Same search condition as the Windows saved database, bounded public page check
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$ROOT/source-v13-rebuild-20261212"
+          "$PY" -u - <<'PY'
+          import tempfile,sqlite3,sys,json,contextlib
+          from pathlib import Path
+          import windows_run as wr
+          import windows_client as wc
+          home=Path.home()
+          root=home/"HITEL-NaverPlace-9999"
+          marks=[root/"database-v1/site-probe-stop.json",home/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json",home/"HITEL-NaverPlace-9666/data/observer-access-stop",home/"HITEL-NaverPlace-9666/data/worker-v3-stop.json"]
+          if any(x.exists() for x in marks):
+              print("EXISTING_STOP_PRESERVED")
+              sys.exit(2)
+          # A fresh scratch database, not the production DB. The original
+          # worker's scope is restricted to the previously successful hotel query.
+          trial=Path(tempfile.mkdtemp(prefix="same-query-",dir=root))
+          db=trial/"fixture.sqlite3"
+          wc.init(db)
+          m=wr.configure(db)
+          key=m.region.key("11110","호텔",1)
+          with sqlite3.connect(db) as c:
+              c.execute("DELETE FROM collection_task WHERE task_id!=?",(key,))
+              assert c.execute("SELECT count(*) FROM collection_task").fetchone()[0]==1
+          print("MATCHED_WINDOWS_QUERY 서울 종로구 가회동 호텔 offset=1")
+          print("SCRATCH_DB",db)
+          # No direct API replay; use only the original ordinary public page detail.
+          wr.post_v9.load_requests=lambda:{}
+          original=wr.detail_page
+          def one(c,m,g,frame,sid,seq,event):
+              group=event["value"]["businesses"]
+              rows=group["items"]
+              report=original(c,m,g,frame,sid,seq,dict(event,value=dict(event["value"],businesses=dict(group,items=rows[:1]))))
+              print("ONE_DETAIL_REPORT",report)
+              if len(rows)>1:
+                  raise wr.DetailPageIncomplete("BOUNDED_ONE_DETAIL")
+              return report
+          wr.detail_page=one
+          try:
+              wr.run(db,1,9566)
+          except wr.DetailPageIncomplete as exc:
+              if str(exc)!="BOUNDED_ONE_DETAIL":raise
+              print("ONE_DETAIL_TEST_BOUND_REACHED")
+          finally:
+              with sqlite3.connect(db) as c:
+                  tables=("place_identity","search_page","search_page_member","capture_response","place_detail_section")
+                  print("SAME_QUERY_ACTUAL_COUNTS",json.dumps({t:c.execute("SELECT count(*) FROM "+t).fetchone()[0] for t in tables}))
+                  print("INTEGRITY",c.execute("PRAGMA quick_check").fetchone()[0])
+                  print("FK_ERRORS",len(c.execute("PRAGMA foreign_key_check").fetchall()))
+          PY
