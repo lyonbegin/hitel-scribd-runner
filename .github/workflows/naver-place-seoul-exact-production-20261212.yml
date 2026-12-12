@@ -67,7 +67,7 @@ jobs:
           assert len(map_targets())==1,'Original portal tab not uniquely available'
           print('PORTAL_TAB_VERIFIED',len(map_targets()))
           PY
-      - name: Execute original native collector with independent local detail diagnostics
+      - name: Execute native click producer and independent PlaceDetail event stream
         shell: bash
         env:
           GH_READ: ${{ github.token }}
@@ -77,15 +77,15 @@ jobs:
           export PYTHONDONTWRITEBYTECODE=1
           TEMP="$(mktemp -d)"
           trap 'rm -rf "$TEMP"' EXIT
-          curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/place_detail_diagnostic.py?ref=$GITHUB_SHA" > "$TEMP/place_detail_diagnostic.py"
+          curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/place_detail_stream.py?ref=$GITHUB_SHA" > "$TEMP/place_detail_stream.py"
           export PYTHONPATH="$TEMP:$PWD"
           "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
           import importlib.util,sqlite3,json
           from pathlib import Path
           import windows_run as w
-          import place_detail_diagnostic as diagnostic
+          import place_detail_stream as stream_module
           root=Path.home()/'HITEL-NaverPlace-9999'
-          detail_diag=diagnostic.install(w,root)
+          detail_stream=stream_module.install(w,root,observer_port=9999)
           db=root/'database-v1/place-research-v1.sqlite3'
           p=root/'source-v13-seoul-map-shell-native-20261212/database-v1/region-queue-v1.py'
           spec=importlib.util.spec_from_file_location('seoul_production_queue_external',p)
@@ -150,6 +150,7 @@ jobs:
           try:
               w.run(db,0,cdp_port=9999)
           finally:
+              detail_stream.close()
               with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
                   print('PRODUCTION_FINAL_STATES',c.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall(),flush=True)
                   print('PRODUCTION_DEFERRED_THIS_RUN',len(excluded),flush=True)
