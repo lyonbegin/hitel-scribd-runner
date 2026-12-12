@@ -1,0 +1,50 @@
+name: Mac install exact V13 supplied source and connect native Chrome
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-v13-exact-install-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-v13-original
+          path: exactv13
+      - name: Install exact source and run original status on Mac
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          date '+MAC_TIME %Y-%m-%d %H:%M:%S %z'
+          /bin/bash "$GITHUB_WORKSPACE/exactv13/naverplace-v13-original/install-v13-mac.sh"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$HOME/HITEL-NaverPlace-9999/source-v13-ccf055c6b23a"
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import json,urllib.request
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          root=Path.home()
+          paths=[root/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json",root/"HITEL-NaverPlace-9999/database-v1/site-probe-stop.json",root/"HITEL-NaverPlace-9666/data/observer-access-stop",root/"HITEL-NaverPlace-9666/data/worker-v3-stop.json"]
+          print("EXISTING_STOP_MARKERS",json.dumps({str(x.relative_to(root)):x.exists() for x in paths}))
+          with sync_playwright() as p:
+              for port in (9999,9566):
+                  try:
+                      b=p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}",timeout=5000)
+                      tabs=[{"host":urlsplit(pg.url).hostname,"portal":urlsplit(pg.url).hostname=="map.naver.com"} for c in b.contexts for pg in c.pages]
+                      print("ACTUAL_CDP",port,b.version,json.dumps(tabs))
+                  except Exception as e:print("CDP_ERROR",port,type(e).__name__)
+          PY
+          echo EXACT_V13_INSTALL_COMPLETE
+          echo NO_NEW_PROVIDER_REQUESTS
