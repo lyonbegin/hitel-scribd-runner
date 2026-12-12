@@ -1,0 +1,51 @@
+name: Inspect live Place detail parser and diagnostic hooks
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-diagnostic-inspect-20261212.yml]
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib as P, os, re, subprocess, hashlib, json, ast
+          h=P.Path.home(); root=h/'HITEL-NaverPlace-9999'
+          for base,ds,fs in os.walk(root):
+              ds[:]=[x for x in ds if x not in ('.venv','venv','.git','node_modules','Cache','cache','captures','responses','artifacts','snapshots','profiles','browser-profile') and not x.startswith('recovery-')]
+              if len(P.Path(base).relative_to(root).parts)>3: ds[:]=[];continue
+              for f in fs:
+                  if f.endswith('.py'):
+                      p=P.Path(base)/f
+                      try:s=p.read_text()
+                      except:continue
+                      if 'DETAIL_PAGE_INCOMPLETE' not in s and 'PUBLIC_DETAIL_JSON_NOT_CONFIRMED' not in s and 'POST_REVIEW_STATS_ONLY' not in s:continue
+                      print('SOURCE',str(p.relative_to(h)),hashlib.sha256(s.encode()).hexdigest(),'lines',len(s.splitlines()))
+                      lines=s.splitlines(); tree=ast.parse(s)
+                      for n in ast.walk(tree):
+                          if not isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)):continue
+                          b='\n'.join(lines[n.lineno-1:n.end_lineno])
+                          if re.search(r'DETAIL_PAGE_INCOMPLETE|PUBLIC_DETAIL_JSON_NOT_CONFIRMED|POST_REVIEW_STATS_ONLY|def .*detail|def .*response|def .*parse|def .*capture',b,re.I):
+                              if n.end_lineno-n.lineno>230:
+                                  print('FUNCTION',n.name,n.lineno,n.end_lineno)
+                                  for i,line in enumerate(lines[n.lineno-1:n.end_lineno],n.lineno):
+                                      if re.search(r'DETAIL_PAGE_INCOMPLETE|PUBLIC_DETAIL_JSON_NOT_CONFIRMED|POST_REVIEW_STATS_ONLY|\.json\(|\.body\(|\.on\(|\.expect_response|except |capture_response|parse_detail|detail.*=',line): print('HOOK',i,line)
+                              else:
+                                  print('FUNCTION',n.name,n.lineno,n.end_lineno)
+                                  for i,line in enumerate(lines[n.lineno-1:n.end_lineno],n.lineno):
+                                      if re.search(r'(?i)(token|password|cookie|authorization|secret)\s*=',line): print(i,'[redacted]');continue
+                                      print(i,line)
+          q=subprocess.run(['ps','-axo','pid,ppid,etime,command'],capture_output=True,text=True)
+          for line in q.stdout.splitlines():
+              if re.search(r'naverplace|place.*collect',line,re.I) and '.py' in line and 'Chrome' not in line:
+                  print('PYTHON_PROCESS',re.sub(r'https?://\S+','[URL]',line)[:420])
+          for p in [root/'database-v1/collector-heartbeat.json',root/'monitor-v1/status.json']:
+              if p.exists():
+                  j=json.loads(p.read_text());print('STATUS',p.name,{k:j.get(k) for k in ('time','timestamp','pid','state','health','queue','detail','counts','current','heartbeat_age_seconds','progress_age_seconds')})
+          PY
