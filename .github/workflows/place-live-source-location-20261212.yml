@@ -1,0 +1,34 @@
+name: Locate actual Place production process and code
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-live-source-location-20261212.yml]
+permissions: {}
+jobs:
+  identify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib as P, json, subprocess, re, hashlib, os
+          h=P.Path.home(); root=h/'HITEL-NaverPlace-9999'
+          hb=json.loads((root/'database-v1/collector-heartbeat.json').read_text())
+          pid=hb['pid']; print('CURRENT_PID',pid)
+          def run(*a):return subprocess.run(a,text=True,capture_output=True,timeout=8).stdout
+          for i in range(6):
+              q=run('ps','-p',str(pid),'-o','pid=,ppid=,command=')
+              print('ANCESTOR',re.sub(r'https?://\S+','[URL]',q)[:800])
+              cwd=run('lsof','-a','-p',str(pid),'-d','cwd','-Fn')
+              print('CWD',cwd[:500])
+              try:pid=int(q.split()[1])
+              except:break
+              if pid<=1:break
+          for line in run('ps','-axo','pid,ppid,etime,command').splitlines():
+              if 'windows_run.py' in line or 'production' in line and 'naverplace' in line.lower():
+                  print('ACTIVE',re.sub(r'https?://\S+','[URL]',line)[:900])
+          for p in root.glob('source*/windows_run.py'):
+              print('LOCAL_SOURCE',p.parent.name,hashlib.sha256(p.read_bytes()).hexdigest())
+          PY
