@@ -117,3 +117,5 @@ jobs:
                   print('FINAL_PRODUCTION_QUEUE',c.execute('SELECT state,count(*) FROM collection_task WHERE kind=? GROUP BY state',(m.region.KIND,)).fetchall(),flush=True)
                   print('FINAL_PRODUCTION_DETAIL',c.execute('SELECT state,count(*) FROM place_detail_task GROUP BY state').fetchall(),flush=True)
           PY
+
+# Retry after ASCII-safe catalogue source correction.
