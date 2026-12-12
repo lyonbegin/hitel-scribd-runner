@@ -21,7 +21,7 @@ def record(event,**kw):
 def stop_marker():
     return (DATA/'site-probe-stop.json').exists()
 def table():
-    out=subprocess.check_output(['ps','-axo','pid=,ppid=,lstart=,command='],text=True)
+    out=subprocess.check_output(['ps','-ww','-axo','pid=,ppid=,lstart=,command='],text=True)
     a={}
     for line in out.splitlines():
         parts=line.strip().split(None,7)
@@ -36,7 +36,9 @@ def cwd(pid):
     q=subprocess.run(['/usr/sbin/lsof','-a','-p',str(pid),'-d','cwd','-Fn'],capture_output=True,text=True,timeout=8)
     return next((x[1:] for x in q.stdout.splitlines() if x.startswith('n')),None)
 def collector_owned(pid,t):
-    return pid in t and 'python' in t[pid][2].lower() and cwd(pid)==str(SOURCE)
+    if pid not in t:return False
+    q=subprocess.run(['ps','-p',str(pid),'-o','comm='],capture_output=True,text=True,timeout=3)
+    return q.returncode==0 and 'python' in q.stdout.lower() and cwd(pid)==str(SOURCE)
 def chrome_owned(pid,t):
     if pid not in t:return False
     cmd=t[pid][2]
