@@ -1,0 +1,65 @@
+name: Summarize current Place diagnostic evidence
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-live-report-20261212.yml]
+permissions: {}
+jobs:
+  report:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,collections,gzip,hashlib,datetime,sqlite3,os,sys
+          r=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          sys.path.insert(0,str(r/'source-v13-windows-exact-original-20261212'))
+          import detail_public_v13 as pub
+          print('UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          for f in (r/'database-v1/collector-heartbeat.json',r/'monitor-v1/status.json'):
+              j=json.loads(f.read_text()); print('STATUS',f.name,{k:j.get(k) for k in ('time','timestamp','pid','state','health','queue','detail','counts','current','heartbeat_age_seconds','progress_age_seconds','errors','access_stop')})
+          with sqlite3.connect((r/'database-v1/place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+              for t in ('collection_task','place_detail_task'):
+                  print('DB_ERRORS',t,c.execute('SELECT state,last_error,count(*) FROM '+t+' GROUP BY state,last_error ORDER BY count(*) DESC LIMIT 20').fetchall())
+              print('LATEST_SCOPES',c.execute('SELECT task_id,state,last_error,updated_at FROM collection_task ORDER BY updated_at DESC LIMIT 6').fetchall())
+          total=collections.Counter();roots=collections.Counter();ops=collections.Counter();fail=collections.Counter();http=collections.Counter();raw_bytes=0;valid=0;raw_bad=0;pages=[];attempts={};gates=collections.Counter()
+          files=sorted((r/'diagnostics/detail-v1').glob('*/events.jsonl'))
+          for f in files:
+              events=[]
+              for line in f.read_text().splitlines():
+                  try:events.append(json.loads(line))
+                  except ValueError:pass
+              cnt=collections.Counter(e['event'] for e in events);total.update(cnt)
+              print('RUN',f.parent.name,'events',len(events),'first',events[0]['time'] if events else None,'last',events[-1]['time'] if events else None,'counts',dict(cnt))
+              for e in events:
+                  typ=e['event'];a=e.get('attempt_id')
+                  if typ=='ATTEMPT_START':attempts[a]={'pid':e.get('place_id'),'time':e['time'],'roots':[],'raw':0,'failure':None}
+                  if typ=='DETAIL_HTTP_OBSERVED':http[(e.get('resource_type'),e.get('http_status'),e.get('decision'))]+=1
+                  if typ=='DETAIL_RAW_JSON':
+                      try:
+                          raw=gzip.decompress((f.parent/e['file']).read_bytes());raw_bytes+=len(raw);valid+=int(hashlib.sha256(raw).hexdigest()==e['sha256'])
+                          obj=json.loads(raw)
+                          for el in obj if isinstance(obj,list) else [obj]:
+                              for k in (el.get('data') or {}) if isinstance(el,dict) and isinstance(el.get('data'),dict) else []:roots[(k,k in pub.ROOTS)]+=1
+                          rr=e.get('request_shape') or {};rs=rr.get('first',[]) if rr.get('type')=='list' else [rr]
+                          for x in rs:
+                              if x.get('operationName'):ops[x['operationName']]+=1
+                      except Exception:raw_bad+=1
+                      if a in attempts:attempts[a]['raw']+=1
+                  if typ=='PARSER_FINAL' and a in attempts:attempts[a]['roots'].extend(e.get('roots',[]))
+                  if typ in ('DETAIL_PUBLIC_FAILED','DETAIL_BODY_EXCEPTION','PARSER_FAILURE','BODY_REJECTED'):
+                      reason=e.get('reason') or e.get('error') or 'UNKNOWN';fail[(typ,reason)]+=1
+                      if a in attempts:attempts[a]['failure']=reason
+                  if typ=='DETAIL_VERIFICATION_TIMEOUT' and a in attempts:attempts[a]['timeout']={'elapsed_ms':e.get('elapsed_ms'),'document_ids':e.get('document_ids'),'denied':e.get('denied'),'pending':e.get('pending')}
+                  if typ=='DETAIL_TRACE_PAGE_END':
+                      p={'time':e['time'],'targets':len(e['targets']),'attempted':len(e['attempted']),'not_attempted':len(e['not_attempted']),'unresolved':sum(1 for k in e['targets'] if not (e.get('evidence',{}).get(k) or {}).get('resolved'))}
+                      pages.append(p)
+          print('TOTAL_EVENTS',dict(total));print('RAW_COUNTS',{'files':total['DETAIL_RAW_JSON'],'hash_valid':valid,'read_errors':raw_bad,'bytes':raw_bytes})
+          print('ROOTS',roots.most_common(25));print('OPERATIONS',ops.most_common(20));print('FAILURES',fail.most_common(30));print('HTTP',http.most_common(20))
+          print('PAGE_TOTAL',len(pages),{k:sum(p[k] for p in pages) for k in ('targets','attempted','not_attempted','unresolved')})
+          print('PAGES_LATEST',pages[-10:])
+          print('ATTEMPTS_TOTAL',len(attempts),'with_raw',sum(x['raw']>0 for x in attempts.values()),'with_accepted_roots',sum(bool(x['roots']) for x in attempts.values()),'failed',sum(bool(x['failure']) for x in attempts.values()))
+          print('ATTEMPTS_LATEST',list(attempts.values())[-15:])
+          PY
