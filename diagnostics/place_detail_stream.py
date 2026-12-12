@@ -39,6 +39,15 @@ def extract(raw,ops,frame):
             if not components:state='EMPTY_ENTITY';identity=None
             out.append({'index':index,'operation':op.get('operationName') if isinstance(op,dict) else None,'root':root,'entity_id':identity,'identity_state':state,'entity_ids':sorted(eids),'request_ids':sorted(rids),'frame_id':frame,'payload':cleaned,'components':components})
     return out,None
+def base_entity(entity,frame):
+    if not isinstance(entity,dict) or entity.get('__typename')!='PlaceDetailBase':return None
+    entity_id=pid(entity.get('id'))
+    if not entity_id or entity_id!=frame:return None
+    if not isinstance(entity.get('name'),str) or not entity['name'].strip():return None
+    core=[key for key in ('address','roadAddress','category','coordinate','phone','openingHours') if entity.get(key) not in (None,'',[],{})]
+    if not core:return None
+    return entity_id,sanitize(entity),core
+
 class Stream:
     def __init__(self,root):
         self.dir=pathlib.Path(root)/'detail-stream-v1';self.dir.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -52,7 +61,7 @@ class Stream:
             try:
                 fd=os.open(str(self.logfile),os.O_WRONLY|os.O_CREAT|os.O_APPEND,0o600)
                 with os.fdopen(fd,'a') as f:f.write(json.dumps({'time':utc(),'event':event,**kw},ensure_ascii=False,default=str)+'\n')
-                if event in ('STREAM_START','CLICK_SENT','ENTITY_STORED','RESPONSE_NO_DETAIL','RESPONSE_ERROR','PAGE_PRODUCER_DONE','WRITER_ERROR','STREAM_STOP'):
+                if event in ('STREAM_START','CLICK_SENT','ENTITY_STORED','BASE_STORED','BASE_ERROR','RESPONSE_NO_DETAIL','RESPONSE_ERROR','PAGE_PRODUCER_DONE','WRITER_ERROR','STREAM_STOP'):
                     tmp=self.status.with_suffix('.tmp')
                     with open(tmp,'w') as f:json.dump({'time':utc(),'pid':os.getpid(),'state':'ERROR' if self.failed else 'RUNNING','counts':dict(self.stats),'queue_size':self.q.qsize(),'error':self.failed},f,ensure_ascii=False)
                     os.chmod(tmp,0o600);os.replace(tmp,self.status)
@@ -63,6 +72,8 @@ class Stream:
         PRAGMA journal_mode=WAL;
         PRAGMA busy_timeout=10000;
         CREATE TABLE IF NOT EXISTS detail_event(event_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,observed_at TEXT,root TEXT,operation TEXT,entity_type TEXT NOT NULL,entity_id TEXT,identity_state TEXT NOT NULL,frame_id TEXT,entity_ids_json TEXT,request_ids_json TEXT,payload_json TEXT,sha256 TEXT);
+        CREATE TABLE IF NOT EXISTS base_event(event_id TEXT PRIMARY KEY,entity_id TEXT NOT NULL,observed_at TEXT,source TEXT,frame_id TEXT,payload_json TEXT NOT NULL,sha256 TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS place_base_entity(entity_id TEXT PRIMARY KEY,first_seen TEXT,last_seen TEXT,payload_json TEXT NOT NULL,sha256 TEXT NOT NULL,event_id TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS detail_event_entity ON detail_event(entity_id,observed_at);
         CREATE TABLE IF NOT EXISTS place_entity(entity_id TEXT PRIMARY KEY,first_seen TEXT,last_seen TEXT,observations INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS place_component(entity_id TEXT NOT NULL,component TEXT NOT NULL,value_json TEXT NOT NULL,last_seen TEXT,event_id TEXT NOT NULL,PRIMARY KEY(entity_id,component),FOREIGN KEY(entity_id) REFERENCES place_entity(entity_id));
@@ -81,6 +92,18 @@ class Stream:
                     finally:self.q.task_done()
         except Exception as exc:self.failed=type(exc).__name__;self.record('WRITER_ERROR',error=self.failed,message=str(exc)[:300])
     def process(self,c,item):
+        if item.get('kind')=='base':
+            found=base_entity(item['entity'],item['frame_id'])
+            if not found:self.record('BASE_ERROR',reason='INVALID_BASE_ENTITY');return
+            entity_id,value,core=found
+            payload=json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
+            sha=hashlib.sha256(payload.encode()).hexdigest()
+            event_id=hashlib.sha256((entity_id+':'+sha).encode()).hexdigest()
+            with c:
+                c.execute('INSERT OR IGNORE INTO base_event VALUES(?,?,?,?,?,?,?)',(event_id,entity_id,item['time'],'APOLLO_STATE.PlaceDetailBase',item['frame_id'],payload,sha))
+                c.execute('INSERT INTO place_base_entity VALUES(?,?,?,?,?,?) ON CONFLICT(entity_id) DO UPDATE SET last_seen=excluded.last_seen,payload_json=excluded.payload_json,sha256=excluded.sha256,event_id=excluded.event_id',(entity_id,item['time'],item['time'],payload,sha,event_id))
+            self.record('BASE_STORED',entity_id=entity_id,fields=sorted(value),core=core,payload_sha256=sha)
+            return
         raw=json.loads(item['body']);out,reason=extract(raw,item['ops'],item['frame_id'])
         if not out:
             rootnames=[]
@@ -97,6 +120,12 @@ class Stream:
                     for k,v in x['components'].items():
                         c.execute('INSERT INTO place_component VALUES(?,?,?,?,?) ON CONFLICT(entity_id,component) DO UPDATE SET value_json=excluded.value_json,last_seen=excluded.last_seen,event_id=excluded.event_id',(x['entity_id'],k,json.dumps(v,ensure_ascii=False),item['time'],event_id))
             self.record('ENTITY_STORED',request_id=item['request_id'],event_id=event_id,entity_id=x['entity_id'],identity_state=x['identity_state'],components=sorted(x['components']),payload_sha256=sha)
+    def submit_base(self,entity,frame):
+        if self.failed:return False
+        try:
+            self.q.put_nowait({'kind':'base','entity':entity,'frame_id':frame,'time':utc()})
+            return True
+        except queue.Full:self.record('BASE_ERROR',reason='QUEUE_FULL');return False
     def submit(self,item):
         if self.failed:self.record('RESPONSE_ERROR',reason='WRITER_UNAVAILABLE');return
         try:self.q.put_nowait(item);self.record('RESPONSE_ENQUEUED',request_id=item['request_id'],bytes=len(item['body']))
@@ -152,8 +181,25 @@ class BrowserObserver:
                 ctx,page=candidates[0];detach=attach_listener(self.stream,ctx,page)
                 self.stream.record('OBSERVER_READY',port=self.port);self.ready.set()
                 try:
+                    last_digest=None
+                    next_check=0.0
                     while not self.stop.is_set():
                         page.wait_for_timeout(250)
+                        if not hasattr(self.stream,'submit_base') or time.monotonic()<next_check:continue
+                        next_check=time.monotonic()+0.5
+                        if (self.stream.dir.parent/'database-v1/site-probe-stop.json').exists():continue
+                        try:
+                            f=page.frame(name='entryIframe')
+                            if not f or urlsplit(f.url).hostname!='pcmap.place.naver.com':continue
+                            identity=frame_id(f.url)
+                            if not identity:continue
+                            value=f.evaluate("(id) => {const s=window.__APOLLO_STATE__;return s && s['PlaceDetailBase:'+id] || null}",identity)
+                            if frame_id(f.url)!=identity or not base_entity(value,identity):continue
+                            payload=json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'))
+                            digest=hashlib.sha256(payload.encode()).hexdigest()
+                            if digest!=last_digest and self.stream.submit_base(value,identity):last_digest=digest
+                        except Exception as exc:
+                            self.stream.record('BASE_SNAPSHOT_READ_ERROR',error=type(exc).__name__)
                 finally:detach()
                 # Detach the Playwright client only; never close the browser, context or portal.
         except Exception as e:
