@@ -1,5 +1,5 @@
 """Place-only recovery; never reset another service or clear a stop marker."""
-import datetime as dt, fcntl, json, os, pathlib, signal, sqlite3, subprocess, time, urllib.request, re
+import datetime as dt, fcntl, json, os, pathlib, signal, sqlite3, subprocess, time, urllib.request, re, hashlib
 ROOT=pathlib.Path.home()/'HITEL-NaverPlace-9999'
 OUT=ROOT/'monitor-v1'
 DATA=ROOT/'database-v1'
@@ -8,6 +8,7 @@ SOURCE=ROOT/'source-v13-windows-exact-original-20261212'
 STATE=OUT/'recovery-state.json'
 SKIP=OUT/'recovery-skip-scopes.json'
 LOG=OUT/'recovery-events.jsonl'
+RESTART_REQUEST=OUT/'planned-restart.json'
 FAILURES={'STALLED','COLLECTOR_EXITED','STREAM_ERROR','STREAM_NOT_RUNNING'}
 def utc():return dt.datetime.now(dt.timezone.utc).isoformat()
 def read(p,default):
@@ -126,25 +127,34 @@ def defer_scope(data):
         eligible=any(k not in skipped for (k,) in c.execute("select task_id from collection_task where state in ('PENDING','PARTIAL','RUNNING')"))
     return eligible
 def recover(data):
-    # Called only on watchdog cycles; no actions for a healthy stream or explicit stop.
-    if data.get('health')=='RUNNING':
+    # A one-shot operator-authorized reload is fenced by the exact old PID and installed module hash.
+    request=read(RESTART_REQUEST,{})
+    planned=bool(request)
+    if data.get('health')=='RUNNING' and not planned:
         old=read(STATE,{})
         if old.get('phase')=='COLLECTOR_LAUNCHED' and old.get('new_pid')==(data.get('detail_stream') or {}).get('pid'):
             old.update(phase='RECOVERED',verified_at=utc());atomic(STATE,old);record('RECOVERED',pid=old['new_pid'])
         return
-    if data.get('health') not in FAILURES or data.get('access_stop') or stop_marker():return
+    if (not planned and data.get('health') not in FAILURES) or data.get('access_stop') or stop_marker():return
     with (OUT/'recovery.lock').open('a+b') as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return
         old=read(STATE,{})
         now=time.time()
-        if now-old.get('attempt_unix',0)<180:return
+        if not planned and now-old.get('attempt_unix',0)<180:return
         v=data.get('detail_stream') or {}
         pid=v.get('pid')
         # Re-evaluate newest stream status immediately before acting.
         current=read(ROOT/'detail-stream-v1/status.json',{})
         if current.get('pid')!=pid or current.get('time')!=v.get('last_event_time'):return
         if stop_marker():return
+        if planned:
+            actual=hashlib.sha256((OUT/'place_detail_stream.py').read_bytes()).hexdigest()
+            if request.get('pid')!=pid or request.get('module_sha256')!=actual:
+                record('PLANNED_RESTART_STALE',requested_pid=request.get('pid'),actual_pid=pid)
+                RESTART_REQUEST.unlink(missing_ok=True);return
+            if (current.get('counts') or {}).get('BASE_COLLECTION_ENABLED'):
+                RESTART_REQUEST.unlink(missing_ok=True);record('PLANNED_RESTART_ALREADY_ACTIVE',pid=pid);return
         t=table()
         pending=old.get('new_pid') if old.get('phase')=='COLLECTOR_LAUNCHED' else None
         if pending and pending!=pid and pending in t:
@@ -156,10 +166,12 @@ def recover(data):
             record('RECOVERY_REFUSED',reason='STREAM_PID_UNKNOWN');return
         if pid in t and not collector_owned(pid,t):
             record('RECOVERY_REFUSED',reason='COLLECTOR_IDENTITY_UNVERIFIED',pid=pid);return
-        state={'attempt_unix':now,'time':utc(),'phase':'RECOVERY_STARTED','old_pid':pid,'reason':data['health']}
-        atomic(STATE,state);record('RECOVERY_STARTED',old_pid=pid,reason=data['health'])
+        reason='OPERATOR_BASE_MODULE_ACTIVATION' if planned else data['health']
+        state={'attempt_unix':now,'time':utc(),'phase':'RECOVERY_STARTED','old_pid':pid,'reason':reason}
+        atomic(STATE,state);record('RECOVERY_STARTED',old_pid=pid,reason=reason)
+        if planned:RESTART_REQUEST.unlink(missing_ok=True)
         try:
-            if not defer_scope(data):
+            if not planned and not defer_scope(data):
                 state.update(phase='NO_ELIGIBLE_SCOPE');atomic(STATE,state);record('NO_ELIGIBLE_SCOPE');return
             if stop_marker():raise RuntimeError('ACCESS_STOP')
             if pid in t:terminate_tree(pid,t)
