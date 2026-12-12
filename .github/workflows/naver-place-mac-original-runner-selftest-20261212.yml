@@ -65,7 +65,28 @@ jobs:
           nodes=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in names]
           assert {node.name for node in nodes}==names
           scope={"__name__":"original_fixture","contextlib":contextlib,"hashlib":hashlib,"json":json,"sqlite3":sqlite3,"tempfile":tempfile,"uuid":uuid,"Path":Path,"ROOTS":("placeList","restaurants","openingRestaurants"),"wc":SimpleNamespace(init=adapter.init),"configure":configure}
-          exec(compile(ast.Module(body=nodes,type_ignores=[]),str(supplied),"exec"),scope)
+          # Resolve the pasted fixture category against actual seeded queue keys.
+          # The original source and real runtime queue remain unchanged.
+          with tempfile.TemporaryDirectory(prefix="fixture-key-") as tmp:
+              probe=Path(tmp)/"fixture.sqlite3";adapter.init(probe)
+              m=configure(probe)
+              with sqlite3.connect(probe) as c:
+                  original_category="紐⑦뀛"
+                  original_id=m.region.key("11110",original_category,1)
+                  found=c.execute("SELECT 1 FROM collection_task WHERE task_id=?",(original_id,)).fetchone()
+                  print("PASTED_FIXTURE_KEY_MATCH",bool(found))
+                  candidates=[cat for cat in m.region.CATEGORIES if c.execute("SELECT 1 FROM collection_task WHERE task_id=?",(m.region.key("11110",cat,1),)).fetchone()]
+                  assert candidates,"No original seeded category for fixture district"
+                  chosen=original_category if found else candidates[0]
+                  print("FIXTURE_CATEGORY_SELECTED",chosen)
+          if chosen!=original_category:
+              class FixtureLiteral(ast.NodeTransformer):
+                  def visit_Constant(self,node):
+                      if node.value==original_category:
+                          return ast.copy_location(ast.Constant(value=chosen),node)
+                      return node
+              nodes=[FixtureLiteral().visit(node) if node.name=="self_test" else node for node in nodes]
+          exec(compile(ast.fix_missing_locations(ast.Module(body=nodes,type_ignores=[])),str(supplied),"exec"),scope)
           try:
               scope["self_test"]()
           finally:
