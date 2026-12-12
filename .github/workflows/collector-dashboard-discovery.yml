@@ -1,0 +1,39 @@
+name: Discover collector dashboard sources
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/collector-dashboard-discovery.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import pathlib,json,os,subprocess
+          home=pathlib.Path.home()
+          roots=[p for p in home.iterdir() if p.is_dir() and any(s in p.name.lower() for s in ('hitel','naver','kyobo','scribd','place'))]
+          print('ROOTS',[p.name for p in roots])
+          for root in roots:
+              for path,dirs,files in os.walk(root):
+                  p=pathlib.Path(path)
+                  if len(p.relative_to(root).parts)>4:dirs[:]=[];continue
+                  dirs[:]=[s for s in dirs if not s.startswith('.') and s.lower() not in ('node_modules','venv','cache','chrome','chromium','raw','payloads','captures','pdf','pdfs','images','documents','downloads','output','logs','artifacts')]
+                  for f in files:
+                      low=f.lower()
+                      if low.endswith(('.sqlite3','.db','.sqlite')) or (low.endswith(('.json','.jsonl','.log','.py','.plist')) and any(s in low for s in ('watchdog','heartbeat','progress','status','recovery','stop','collector','worker','state'))):
+                          q=p/f
+                          print('SOURCE',str(q.relative_to(home)),q.stat().st_size)
+                          if low.endswith('.json') and q.stat().st_size<200000:
+                              try:
+                                  j=json.loads(q.read_text())
+                                  if isinstance(j,dict):print('KEYS',str(q.relative_to(home)),list(j.keys()))
+                              except Exception:pass
+          q=subprocess.run(['launchctl','list'],capture_output=True,text=True)
+          for l in q.stdout.splitlines():
+              if any(s in l.lower() for s in ('hitel','naver','kyobo','scribd','place')):print('SERVICE',l)
+          PY
