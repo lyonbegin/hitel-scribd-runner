@@ -1,4 +1,4 @@
-name: Back up Place DB and gracefully activate diagnostic revision
+name: Back up Place DB and gracefully activate independent stream
 on:
   push:
     branches: [fix/v13-mac-original-contract-20261212]
@@ -30,14 +30,14 @@ jobs:
           assert 'resume' in src,'original run recovery not established; do not interrupt'
           base='https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/runs/'
           headers={'Authorization':'Bearer '+os.environ['GH_ACTIONS'],'Accept':'application/vnd.github+json','User-Agent':'place-diagnostic-cutover'}
-          old=48950396114;new=48959860072
+          old=48960444856;new=48965023168
           def get(i):
               with urllib.request.urlopen(urllib.request.Request(base+str(i),headers=headers),timeout=10) as r:return json.load(r)
           a=get(old);b=get(new)
-          assert b['head_sha']=='6c4e3e4d086461ccaefbe9a9bf7a575322adc5c8' and b['status'] in ('queued','pending','in_progress'),'replacement not ready'
+          assert b['head_sha']=='e1469ce7b31805d97096d937b8740419a3492b2f' and b['status'] in ('queued','pending','in_progress'),'replacement not ready'
           if a['status']=='completed':print('OLD_ALREADY_STOPPED');raise SystemExit()
           stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
-          backup=db.with_name(db.stem+'-before-detail-diagnostic-'+stamp+db.suffix)
+          backup=db.with_name(db.stem+'-before-independent-stream-'+stamp+db.suffix)
           with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c,sqlite3.connect(backup) as dest:
               c.backup(dest,pages=500,sleep=.05)
               assert dest.execute('PRAGMA quick_check').fetchone()[0]=='ok'
