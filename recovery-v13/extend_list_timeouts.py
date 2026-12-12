@@ -12,7 +12,10 @@ for n in ast.walk(fn):
     label=kw.get('label')
     if not isinstance(label,ast.Constant) or label.value not in targets:continue
     old,new=targets[label.value]
-    t=kw.get('timeout')
+    t=next((kw[k] for k in ('timeout','timeout_s','seconds') if k in kw),None)
+    if t is None:
+        candidates=[a for a in n.args if isinstance(a,ast.Constant) and a.value==old]
+        if len(candidates)==1:t=candidates[0]
     assert isinstance(t,ast.Constant) and t.value==old,(label.value,ast.dump(n))
     assert t.lineno==t.end_lineno
     edits.append((t.lineno-1,t.col_offset,t.end_col_offset,str(new),label.value,old))
