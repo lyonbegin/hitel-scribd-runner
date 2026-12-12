@@ -123,3 +123,5 @@ jobs:
                   hits.append({"line":line_no,"function":fn,"markers":matched})
               print("CODE_AUDIT",json.dumps({"file":name,"syntax":"ok","markers":hits},ensure_ascii=False))
           PY
+
+# 2026-12-12 live read-only audit requested: no collector restart or site requests.
