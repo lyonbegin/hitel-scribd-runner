@@ -1,0 +1,53 @@
+name: Mac V13 current provider scope and real browser status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-v13-provider-scope-check-20261212.yml]
+permissions: {}
+jobs:
+  check:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Check current published robots policy once, no retries or redirects, and real database state
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$HOME/HITEL-NaverPlace-9999/source-v13-ccf055c6b23a"
+          DB="$HOME/HITEL-NaverPlace-9999/database-v1/place-research-v1.sqlite3"
+          cd "$SRC"
+          date '+MAC_TIME %Y-%m-%d %H:%M:%S %z'
+          "$PY" -u windows_run.py --status --db "$DB"
+          "$PY" -u - <<'PY'
+          import json,urllib.request,urllib.error,urllib.robotparser
+          from pathlib import Path
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect())
+          host="pcmap.place.naver.com"
+          url="https://"+host+"/robots.txt"
+          try:
+              with opener.open(url,timeout=8) as r:
+                  data=r.read(262145)
+                  status=r.status
+                  ctype=r.headers.get("Content-Type","")
+              print("CURRENT_ROBOTS_HTTP",status,"content_type",ctype,"bytes",len(data))
+              if status!=200 or len(data)>262144 or "html" in ctype.lower():
+                  print("SCOPE_NOT_VERIFIED");raise SystemExit(0)
+              text=data.decode("utf-8-sig",errors="strict")
+              if not any(l.strip().lower().startswith("user-agent:") for l in text.splitlines()):
+                  print("SCOPE_NOT_VERIFIED");raise SystemExit(0)
+              rp=urllib.robotparser.RobotFileParser()
+              rp.parse(text.splitlines())
+              print("PUBLISHED_RULES",json.dumps([l.strip() for l in text.splitlines() if l.strip().lower().startswith(("user-agent:","allow:","disallow:","crawl-delay:"))],ensure_ascii=False))
+              print("ROBOTS_PATH_CHECK",json.dumps({p:rp.can_fetch("*","https://"+host+p) for p in ("/restaurant/list","/place/list","/graphql")}))
+          except urllib.error.HTTPError as e:
+              print("CURRENT_ROBOTS_HTTP",e.code)
+              print("SCOPE_NOT_VERIFIED_NO_RETRY")
+          except Exception as e:
+              print("SCOPE_NOT_VERIFIED",type(e).__name__)
+          PY
+          echo NO_COLLECTION_STARTED
