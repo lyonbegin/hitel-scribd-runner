@@ -1,0 +1,56 @@
+name: Improve Place snapshot stability and preserve excluded response evidence
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-evidence-fix.yml]
+permissions:
+  contents: read
+jobs:
+  repair:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import pathlib,shutil,datetime,py_compile,hashlib,os,json,subprocess
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          p=root/'monitor-v1/place_detail_stream.py';s=p.read_text()
+          def replace(old,new):
+              global s
+              assert s.count(old)==1,'PATCH_ANCHOR_NOT_UNIQUE:'+old[:80]
+              s=s.replace(old,new)
+          replace("                    last_digest=None\n                    next_check=0.0","                    last_digest=None\n                    stable_frame=None\n                    next_check=0.0")
+          replace("                            if not identity:continue\n                            value=f.evaluate","                            if not identity:continue\n                            current_frame=(f.url,identity)\n                            if stable_frame!=current_frame:\n                                stable_frame=current_frame;continue\n                            value=f.evaluate")
+          replace("                            self.stream.record('BASE_SNAPSHOT_READ_ERROR',error=type(exc).__name__)","                            message=str(exc)[:700]\n                            stable_frame=None\n                            if any(x in message.lower() for x in ('execution context was destroyed','frame was detached','cannot find context','navigation','different document')):\n                                self.stream.record('BASE_SNAPSHOT_DEFERRED',error=type(exc).__name__,reason=message)\n                            else:self.stream.record('BASE_SNAPSHOT_READ_ERROR',error=type(exc).__name__,reason=message,traceback=traceback.format_exc()[-2000:])")
+          replace("'BASE_COLLECTION_ENABLED','OBSERVER_READY'","'BASE_COLLECTION_ENABLED','BASE_SNAPSHOT_DEFERRED','OBSERVER_READY'")
+          replace("            self.record('RESPONSE_NO_DETAIL',request_id=item['request_id'],reason=reason or 'NO_PLACEDETAIL_ENTITY',roots=sorted(set(rootnames)));return",'''            types=collections.Counter()
+                      def visit(obj):
+                          if isinstance(obj,dict):
+                              name=obj.get('__typename')
+                              if isinstance(name,str):types[name]+=1
+                              for val in obj.values():visit(val)
+                          elif isinstance(obj,list):
+                              for val in obj:visit(val)
+                      visit(raw)
+                      # Local audit only. No inferred identity, no raw account data.
+                      evidence=json.dumps(sanitize(raw),ensure_ascii=False,separators=(',',':'))
+                      with c:
+                          c.execute("CREATE TABLE IF NOT EXISTS excluded_response(request_id TEXT PRIMARY KEY,captured_at TEXT,frame_id TEXT,reason TEXT,roots_json TEXT,typenames_json TEXT,payload_json TEXT,sha256 TEXT)")
+                          c.execute("INSERT OR IGNORE INTO excluded_response VALUES(?,?,?,?,?,?,?,?)",(item['request_id'],item['time'],item['frame_id'],reason or 'NO_PLACEDETAIL_ENTITY',json.dumps(sorted(set(rootnames))),json.dumps(types),evidence,hashlib.sha256(evidence.encode()).hexdigest()))
+                      self.record('RESPONSE_NO_DETAIL',request_id=item['request_id'],reason=reason or 'NO_PLACEDETAIL_ENTITY',roots=sorted(set(rootnames)),typenames=dict(types),archived=True);return'''.replace('\n          ','\n'))
+          temp=p.with_suffix('.candidate.py');temp.write_text(s);py_compile.compile(str(temp),doraise=True)
+          backup=p.with_name('place_detail_stream.before-snapshot-fix-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'.py')
+          shutil.copy2(p,backup);os.chmod(temp,p.stat().st_mode&0o777);temp.replace(p)
+          print('PLACE_SOURCE_PATCHED',backup.name)
+          status=json.loads((root/'detail-stream-v1/status.json').read_text())
+          pid=status.get('pid')
+          cmd=subprocess.run(['ps','-p',str(pid),'-o','command='],capture_output=True,text=True).stdout.strip()
+          print('ACTIVE_SOURCE',[(x.name) for x in (root/'monitor-v1').glob('*.py')], 'worker_live',bool(cmd),'worker_pid',pid)
+          print('RECOVERY_LAUNCHER_BEGIN')
+          for line in (root/'monitor-v1/place_recovery_launcher.py').read_text().splitlines():
+              if any(k in line for k in ('def ','Popen','argparse','--','status.json','process','kill','launch')): print(line[:180])
+          print('RECOVERY_LAUNCHER_END')
+          PY
