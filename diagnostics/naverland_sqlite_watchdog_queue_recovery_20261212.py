@@ -134,6 +134,8 @@ def queue_refill(c,now,stamp,logged,limit=RETRY_BATCH):
        JOIN listing_observation o ON o.response_id=r.response_id JOIN detail_task d ON d.article_no=o.article_no
        WHERE d.status IN ('PENDING','SKIPPED','FAILED')"""):
         detail_scope.setdefault(row[0],[]).append(row[1:])
+    # Start each new rotation with known list-producing scopes carrying unresolved details.
+    rows.sort(key=lambda row:(row[7] is not None, not bool(detail_scope.get(row[0])),row[7] or 0,row[1],row[2]))
     selected=[];remaining=0;deferred=0;restricted=0;detail_count=0
     for task,region,category,st,attempt,last_error,updated,last_retry in rows:
         details=detail_scope.get(task,[])
