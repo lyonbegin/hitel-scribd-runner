@@ -1,0 +1,115 @@
+name: Install NaverLand local independent recovery and durable failure isolation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-independent-recovery-install-20261212.yml]
+permissions: {}
+concurrency:
+  group: naverland-recovery-audit
+  cancel-in-progress: false
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Patch local failure evidence and install monitor without site requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          D="$HOME/HITEL-NaverLand/database-v1"
+          R="$HOME/HITEL-NaverLand/recovery-v1"
+          P="$HOME/HITEL-NaverLand-mac/.venv/bin/python"
+          mkdir -p "$R"
+          "$P" -u - <<'PY'
+          import ast,hashlib,sqlite3,datetime,os,shutil
+          from pathlib import Path
+          root=Path.home()/'HITEL-NaverLand';d=root/'database-v1';p=d/'collector-v1.py';r=root/'recovery-v1'
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=='f0aeffb415f791f86bdb9e2ff40d7e949dc5e6cfb9a0dca9470c09d16a094269'
+          b=r/('source-backup-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'));b.mkdir()
+          shutil.copy2(p,b/p.name)
+          s=p.read_text()
+          def rep(old,new):
+              global s
+              assert s.count(old)==1,old
+              s=s.replace(old,new)
+          rep("        emit('TASK_SKIPPED',task=task,reason=str(e).split('\\n')[0][:120] if isinstance(e,Incomplete) else type(e).__name__)","        err=str(e).split('\\n')[0][:120] if isinstance(e,Incomplete) else type(e).__name__\\n        emit('TASK_SKIPPED',task=task,reason=err)".replace('\\n        emit','\n        emit'))
+          rep("    except Exception as e:emit('COMPLEX_TASK_SKIPPED',task=task,reason=str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__)","    except Exception as e:\n        error=str(e)[:100] if isinstance(e,Incomplete) else type(e).__name__\n        emit('COMPLEX_TASK_SKIPPED',task=task,reason=error)")
+          rep("(code,no,'PARTIAL',0,seq,None,utc()))","(code,no,'PARTIAL',0,seq,reason,utc()))")
+          # Do not retry a failed detail automatically in this pass.
+          old="if d['status'] in ('COMPLETED','SKIPPED') or d['attempt_count']>=2:continue"
+          assert s.count(old)==2
+          s=s.replace(old,"if d['status']!='PENDING' or d['attempt_count']>=2:continue")
+          # Preserve all original restriction handling and never widen the current site's request path.
+          assert "if STOP.exists():raise Restricted('MANUAL_OR_ACCESS_STOP')" in s
+          assert "HTTP_ACCESS_RESTRICTION_" in s and "ACCESS_CHALLENGE_STOP" in s
+          compile(s,str(p),'exec');t=ast.parse(s)
+          tmp=p.with_suffix('.patch-tmp');tmp.write_text(s);os.chmod(tmp,p.stat().st_mode&0o777);os.replace(tmp,p)
+          print('PATCH_OK',p,hashlib.sha256(p.read_bytes()).hexdigest(),'backup',b)
+          db=d/'naverland-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              print('DB_PRESERVED',db,'bytes',db.stat().st_size,'article_count',c.execute('SELECT count(*) FROM article').fetchone()[0])
+              print('UNCHANGED_QUEUE',c.execute('SELECT status,count(*) FROM capture_task GROUP BY status').fetchall())
+          PY
+          cat > "$R/recovery_supervisor.py" <<'PY'
+          import datetime as dt,json,os,sqlite3,subprocess,socket,time
+          from pathlib import Path
+          ROOT=Path.home()/'HITEL-NaverLand'
+          DB=ROOT/'database-v1'
+          OUT=ROOT/'recovery-v1'
+          DOMAIN='gui/'+str(os.getuid())
+          LABEL='com.hitel.naverland.sqlite-collector'
+          def utc():return dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')
+          def read(p):
+              try:return json.loads(p.read_text())
+              except (OSError,ValueError):return {}
+          def atomic(p,j):
+              t=p.with_suffix('.tmp');t.write_text(json.dumps(j,ensure_ascii=False,indent=2));os.replace(t,p)
+          def snapshot():
+              with sqlite3.connect((DB/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  c.execute('PRAGMA query_only=ON')
+                  counts={t:c.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in ('article','listing_observation','detail_observation')}
+                  tasks=dict(c.execute('SELECT status,count(*) FROM capture_task GROUP BY status'))
+                  details=dict(c.execute('SELECT status,count(*) FROM detail_task GROUP BY status'))
+                  remaining=c.execute("SELECT count(DISTINCT t.task_id),count(DISTINCT o.article_no) FROM capture_task t JOIN response r ON t.region_code=r.region_code AND t.category=r.category JOIN listing_observation o USING(response_id) JOIN detail_task d ON d.article_no=o.article_no WHERE t.status='PARTIAL' AND t.attempt_count<3 AND d.status='PENDING' AND r.http_status=200").fetchone()
+              state=read(DB/'collector-heartbeat.json')
+              r=subprocess.run(['launchctl','print',DOMAIN+'/'+LABEL],capture_output=True,text=True,timeout=10)
+              running='state = running' in r.stdout
+              try:
+                  with socket.create_connection(('127.0.0.1',9777),timeout=2):cdp=True
+              except OSError:cdp=False
+              stop=(DB/'collector-stop.json').exists()
+              # Recovery stays disarmed while the actual provider policy is unverified.
+              # No site requests or process relaunch are performed from this monitor.
+              health='ACCESS_OR_OPERATOR_STOP' if stop else 'POLICY_REVIEW_REQUIRED' if not running else 'RUNNING'
+              return dict(time=utc(),pid=os.getpid(),health=health,collector_running=running,cdp_9777_ready=cdp,collector=state,stop_marker=stop,counts=counts,capture_tasks=tasks,detail_tasks=details,eligible_previous_native_scopes=remaining[0],eligible_pending_details=remaining[1],recovery_armed=False,policy_evidence='ROBOTS_REDIRECTED_TO_404_HTML')
+          def main():
+              prev=None
+              while True:
+                  try:s=snapshot()
+                  except Exception as e:s=dict(time=utc(),pid=os.getpid(),health='MONITOR_ERROR',error=type(e).__name__)
+                  atomic(OUT/'status.json',s)
+                  sig=(s.get('health'),s.get('collector_running'),s.get('capture_tasks'),s.get('detail_tasks'))
+                  if sig!=prev:
+                      with (OUT/'events.jsonl').open('a') as f:f.write(json.dumps(s,ensure_ascii=False)+'\n')
+                      prev=sig
+                  time.sleep(30)
+          if __name__=='__main__':main()
+          PY
+          "$P" -m py_compile "$R/recovery_supervisor.py"
+          "$P" - <<'PY'
+          import plistlib
+          from pathlib import Path
+          root=Path.home()/'HITEL-NaverLand';r=root/'recovery-v1';label='com.hitel.naverland.independent-recovery-v1'
+          target=Path.home()/'Library/LaunchAgents'/(label+'.plist')
+          with target.open('wb') as f:plistlib.dump(dict(Label=label,ProgramArguments=[str(Path.home()/'HITEL-NaverLand-mac/.venv/bin/python'),'-u',str(r/'recovery_supervisor.py')],RunAtLoad=True,KeepAlive=True,ThrottleInterval=30,StandardOutPath=str(r/'supervisor.stdout.log'),StandardErrorPath=str(r/'supervisor.stderr.log')),f)
+          PY
+          LABEL=com.hitel.naverland.independent-recovery-v1
+          DOMAIN="gui/$(id -u)"
+          if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then launchctl bootout "$DOMAIN/$LABEL"; fi
+          launchctl bootstrap "$DOMAIN" "$HOME/Library/LaunchAgents/$LABEL.plist"
+          for i in $(seq 1 30); do test -s "$R/status.json" && break; sleep 1; done
+          test -s "$R/status.json"
+          launchctl print "$DOMAIN/$LABEL" | grep -E 'state =|pid =|runs ='
+          cat "$R/status.json"
