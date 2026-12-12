@@ -1,0 +1,41 @@
+name: NaverLand current read-only status following exact restoration
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-live-status-readonly-20261212.yml]
+permissions: {}
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,json,os,sqlite3,subprocess,socket,hashlib
+          from pathlib import Path
+          h=Path.home();d=h/'HITEL-NaverLand/database-v1'
+          print('TIME_UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          print('ORIGINAL_HASH',hashlib.sha256((d/'collector-v1.py').read_bytes()).hexdigest())
+          for l in ('com.hitel.naverland.sqlite-collector','com.hitel.naverland.sqlite-progress-watchdog','com.hitel.naverland.progress-watchdog','com.hitel.naverland.incident-relay','com.hitel.naverland.incident-outbox'):
+              q=subprocess.run(['launchctl','print','gui/'+str(os.getuid())+'/'+l],text=True,capture_output=True)
+              print('SERVICE',l,*[x.strip() for x in q.stdout.splitlines() if 'state =' in x or 'pid =' in x])
+          try:
+              with socket.create_connection(('127.0.0.1',9777),timeout=2):print('CDP_9777','READY')
+          except OSError:print('CDP_9777','NOT_CONNECTED')
+          for p in (d/'collector-heartbeat.json',d/'sqlite-progress-watchdog.json',d/'collector-stop.json'):
+              print('LAND_STATUS',p.name,p.read_text()[:2500] if p.exists() else 'MISSING')
+          with sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+              print('LAND_SQL',dict((k,c.execute('SELECT count(*) FROM '+k).fetchone()[0]) for k in ('article','listing_observation','detail_observation')))
+              print('LAND_TASKS',c.execute('SELECT status,count(*) FROM capture_task GROUP BY status').fetchall())
+              print('LAND_DETAILS',c.execute('SELECT status,count(*) FROM detail_task GROUP BY status').fetchall())
+              print('LAND_LAST_RESPONSE',c.execute('SELECT max(captured_at) FROM response').fetchone()[0])
+          for p in (h/'HITEL-NaverPlace-9999/monitor-v1/status.json',h/'HITEL-Kyobo-mac/recovery-v1/supervisor-state.json',h/'HITEL-Kyobo-mac/domestic-db/collector-status.json',h/'HITEL-Kyobo-mac/domestic-db/ddg-search-status.json'):
+              if not p.exists():continue
+              j=json.loads(p.read_text())
+              j={k:v for k,v in j.items() if k not in ('progress_signature','query')}
+              print('OTHER_STATUS',p.name,json.dumps(j,ensure_ascii=False)[:2600])
+          PY
