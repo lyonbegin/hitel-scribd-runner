@@ -14,34 +14,25 @@ jobs:
       - shell: bash
         run: |
           "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
-          import pathlib,sqlite3,json,re,collections
-          base=pathlib.Path.home()/'HITEL-NaverLand/database-v1'
-          for f in ('collector-v1.py','sqlite-progress-watchdog.py'):
-              p=base/f;lines=p.read_text().splitlines();print('SOURCE',f)
-              selected=set()
-              pat=r'QUEUE_DRAINED|QUEUE_READY|QUEUE_PASS_FINISHED|WORKER_FINISHED|(?:task|detail)_status|PENDING|SKIPPED|def .*queue|def .*recover|def .*task|stop_marker|POLICY_REVIEW'
-              for i,l in enumerate(lines):
-                  if re.search(pat,l):
-                      selected.update(range(max(0,i-3),min(len(lines),i+5)))
-              for i in sorted(selected):
-                  if not re.search(r'(?i)(token|password|cookie|authorization|secret)',lines[i]):print('CODE',i+1,lines[i][:400])
-          for p in base.glob('*.sqlite*'):
-              if not p.is_file() or p.name.endswith(('-wal','-shm')) or 'backup' in p.name or 'before' in p.name:continue
-              try:
-                  with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as c:
-                      tables=[x[0] for x in c.execute("select name from sqlite_master where type='table'")]
-                      if 'capture_task' not in tables:continue
-                      print('DB',p.name,'TABLES',tables)
-                      for tab in ('capture_task','detail_task'):
-                          if tab not in tables:continue
-                          cols=[x[1] for x in c.execute("pragma table_info("+tab+")")]
-                          print('TABLE_FIELDS',tab,cols)
-                          status=next((x for x in ('status','state') if x in cols),None)
-                          if status:
-                              print('STATUS_COUNTS',tab,c.execute("select "+status+", count(*) from "+tab+" group by "+status).fetchall())
-                          for err in ('last_error','error','skip_reason','reason'):
-                              if err in cols and status:
-                                  print('ERROR_COUNTS',tab,err,c.execute("select "+status+",substr(coalesce("+err+",'NULL'),1,100),count(*) from "+tab+" group by 1,2 order by 3 desc limit 25").fetchall())
-                      break
-              except sqlite3.Error as e:print('DB_READ_ERROR',p.name,type(e).__name__)
+          import pathlib,sqlite3,json,re
+          root=pathlib.Path.home()/'HITEL-NaverLand';base=root/'database-v1'
+          print('WATCHDOG_SOURCE_BEGIN')
+          print((base/'sqlite-progress-watchdog.py').read_text())
+          print('WATCHDOG_SOURCE_END')
+          db=base/'naverland-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              print('REGION_COLS',c.execute('pragma table_info(region)').fetchall())
+              print('REGION_SAMPLE',c.execute('select * from region limit 2').fetchall())
+              print('REGION_TOTAL',c.execute('select count(*) from region').fetchone())
+              print('REGION_COUNTS',c.execute("select substr(region_code,1,5),count(distinct region_code) from region group by 1 order by 1").fetchall())
+              print('TASK_SCOPE_COUNTS',c.execute("select substr(region_code,1,5),count(distinct region_code),count(*) from capture_task group by 1 order by 1").fetchall())
+              print('CATEGORY_COUNTS',c.execute("select category,count(*),count(distinct region_code) from capture_task group by 1").fetchall())
+              print('MISSING_REGIONS',c.execute("select region_code from region where region_code not in (select region_code from capture_task)").fetchall())
+              print('REGION_TASK_DISTRIBUTION',c.execute("select n,count(*) from (select region_code,count(*) n from capture_task group by region_code) group by n").fetchall())
+              print('ATTEMPTS',c.execute("select status,attempt_count,count(*) from capture_task group by 1,2 order by 1,2").fetchall())
+              print('DETAIL_PENDING_SCOPE',c.execute("select count(distinct t.task_id) from capture_task t join response r on r.region_code=t.region_code and r.category=t.category join listing_observation o on o.response_id=r.response_id join detail_task d on d.article_no=o.article_no where d.status in ('PENDING','FAILED','SKIPPED')").fetchone())
+              print('DB_CHECK',c.execute('pragma quick_check').fetchone())
+              print('LAST_LOGGED_ATTEMPT',c.execute("select task_id,result,error_code,error_message from capture_attempt order by attempt_id desc limit 6").fetchall())
+          for p in base.glob('*stop*.json'):
+              print('STOP_FILE',p.name)
           PY
