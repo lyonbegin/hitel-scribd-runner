@@ -1,0 +1,61 @@
+name: Audit stalled land and place detail progress
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-detail-stall-audit.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Read-only detail task and watchdog diagnostics
+        run: |
+          python3 - <<'PY'
+          import collections,json,pathlib,re,sqlite3,os
+          h=pathlib.Path.home()
+          def safe(s):
+              s=str(s or '')
+              s=re.sub(r'https?://[^\s]+','[URL]',s)
+              s=re.sub(r'(?i)(token|cookie|authorization|password|secret)\s*[:=]\s*[^\s,;]+',r'\1=[REDACTED]',s)
+              s=re.sub(r'\b\d{7,}\b','[ID]',s)
+              return s[:170]
+          def read(p):
+              try:return json.loads(p.read_text())
+              except Exception:return {}
+          def state(p):
+              d=read(p)
+              print('STATE',p.name, json.dumps({k:safe(v) if not isinstance(v,(int,bool)) else v for k,v in d.items() if k in ('state','status','decision','phase','reason','updated_at','timestamp','last_progress_at','last_error','error','pid')},ensure_ascii=False))
+              if isinstance(d.get('counts'),dict):print('COUNTS',p.name,json.dumps(d['counts'],ensure_ascii=False))
+          def db(p,tables):
+              if not p.exists():print('DB_MISSING',p.name);return
+              with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  for table in tables:
+                      cols=[r[1] for r in c.execute('pragma table_info('+table+')')]
+                      if not cols:continue
+                      print('TABLE',table,'COLUMNS',cols,'COUNT',c.execute('select count(*) from '+table).fetchone()[0])
+                      for field in ('status','state','reason','error_code','last_error','error','classification','event_type','operation_name','operation','classification_reason'):
+                          if field in cols:
+                              rows=c.execute('select '+field+', count(*) n from '+table+' group by '+field+' order by n desc limit 12').fetchall()
+                              print('GROUP',table,field,[(safe(k),n) for k,n in rows])
+                      for field in ('updated_at','created_at','captured_at','timestamp','completed_at'):
+                          if field in cols:
+                              print('LAST',table,field,safe(c.execute('select max('+field+') from '+table).fetchone()[0]))
+                      if table=='detail_task' and 'status' in cols and 'updated_at' in cols:
+                          print('LAST_BY_STATUS',c.execute('select status,max(updated_at),count(*) from detail_task group by status').fetchall())
+          land=h/'HITEL-NaverLand'; place=h/'HITEL-NaverPlace-9999'
+          db(land/'database-v1/naverland-research-v1.sqlite3',['detail_task','capture_task','watchdog_retry_history','detail_observation'])
+          for f in ('collector-heartbeat.json','sqlite-watchdog-recovery.json','sqlite-progress-watchdog.json'):state(land/'database-v1'/f)
+          db(place/'database-v1/place-research-v1.sqlite3',['place_detail_task','capture_task','collection_task'])
+          db(place/'detail-stream-v1/place-detail-stream.sqlite3',['place_entity','detail_event','excluded_response','base_event'])
+          for f in ('detail-stream-v1/status.json','monitor-v1/status.json','monitor-v1/recovery-state.json'):state(place/f)
+          for root in (land,place):
+              print('SOURCE_ROOT',root.name)
+              for d,dirs,files in os.walk(root):
+                  rel=pathlib.Path(d).relative_to(root)
+                  dirs[:]=[x for x in dirs if not x.startswith('.') and x not in ('node_modules','__pycache__','venv','backup','backups','logs','raw','captures','database-v1')]
+                  if len(rel.parts)>2:dirs[:]=[];continue
+                  for f in files:
+                      if f.endswith(('.py','.js','.mjs','.sh')) and re.search('watchdog|collector|stream|recover|detail|start',f,re.I):print('SOURCE',str(rel/f))
+          PY
