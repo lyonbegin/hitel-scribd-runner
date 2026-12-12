@@ -54,6 +54,10 @@ def dbread(path,tables,queues):
                 else:out['counts'][n]=c.execute('SELECT count(*) FROM "'+n+'"').fetchone()[0]
     except (sqlite3.Error,OSError):out['error']='DB_READ_ERROR'
     return out
+def db_scalar(path,sql):
+    try:
+        with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=5) as c:return c.execute(sql).fetchone()[0]
+    except (sqlite3.Error,OSError,TypeError):return None
 def health(worker,services,stopped=False):
     s=(worker.get('state') or '').upper()
     live=worker['process_live'] or any(x.get('running') for x in services)
@@ -78,7 +82,11 @@ def land():
             db['counts']['districts']=c.execute("SELECT count(distinct substr(region_code,1,5)) FROM capture_task").fetchone()[0]
     except sqlite3.Error:pass
     r=read(p/'sqlite-watchdog-recovery.json')
-    return {'health':health(w,[sv['collector']],(p/'collector-stop.json').exists()),'worker':w,'watchdog':wd,'services':sv,'database':db,'recovery':{'decision':enum(r.get('decision')),'result':enum((r.get('last_result') or {}).get('result'))}}
+    detail_time=db_scalar(p/'naverland-research-v1.sqlite3',"select max(updated_at) from detail_task where status='COMPLETED'")
+    list_time=db_scalar(p/'naverland-research-v1.sqlite3',"select max(captured_at) from response")
+    warnings=[]
+    if age(detail_time) is not None and age(detail_time)>900 and sum(db.get('queues',{}).get('detail_task',{}).get(s,0) for s in ('PENDING','FAILED','SKIPPED')):warnings.append('상세 데이터 정체: 마지막 저장 후 15분 이상 경과')
+    return {'health':health(w,[sv['collector']],(p/'collector-stop.json').exists()),'worker':w,'watchdog':wd,'services':sv,'database':db,'recovery':{'decision':enum(r.get('decision')),'result':enum((r.get('last_result') or {}).get('result')),'recent_technical_faults':len(r.get('fault_streak') or [])},'progress':[{'metric':'detail_observation','last_increase_at':detail_time},{'metric':'listing_observation','last_increase_at':list_time}],'warnings':warnings}
 def place():
     p=HOME/'HITEL-NaverPlace-9999'; b=p/'database-v1'; m=read(p/'monitor-v1/status.json')
     w=beat(read(b/'collector-heartbeat.json')); wd=beat(m)
@@ -86,13 +94,19 @@ def place():
     stream=read(p/'detail-stream-v1/status.json'); sw=beat(stream)
     actual=sw if sw['process_live'] and sw['age_seconds'] is not None and sw['age_seconds']<=300 else w
     db=dbread(b/'place-research-v1.sqlite3',['place_identity','capture_response','search_page','search_page_member','place_observation','detail_observation','region'],['capture_task','detail_task','search_task','list_task','task_queue','queue','collection_task','place_detail_task'])
-    return {'health':health(actual,[sv['legacy_collector']],m.get('access_stop') is True),'worker':actual,'legacy_worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
+    stream_db=dbread(p/'detail-stream-v1/place-detail-stream.sqlite3',['place_entity','place_base_entity','detail_event','base_event','place_component'],[])
+    for key,val in stream_db.get('counts',{}).items():db['counts']['stored_'+key]=val
+    warnings=[]
+    if stream.get('counts',{}).get('BASE_SNAPSHOT_READ_ERROR',0):warnings.append('기본 데이터 읽기 오류 누적: '+str(stream['counts']['BASE_SNAPSHOT_READ_ERROR']))
+    if stream.get('counts',{}).get('RESPONSE_ERROR',0):warnings.append('응답 오류 누적: '+str(stream['counts']['RESPONSE_ERROR']))
+    return {'warnings':warnings,'health':health(actual,[sv['legacy_collector']],m.get('access_stop') is True),'worker':actual,'legacy_worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
 def kyobo():
     p=HOME/'HITEL-Kyobo-mac'; b=p/'domestic-db'; j=read(b/'collector-status.json')
     w=beat(j); wd=beat(read(p/'recovery-v1/supervisor-state.json'))
     sv={'collector':service('com.hitel.kyobo.catalog-collector-v3'),'watchdog':service('com.hitel.kyobo.independent-recovery-v1')}
     db=dbread(b/'kyobo.sqlite3',['books','book','rankings','ranking','catalog_pages','categories','category_edges','book_detail','book_details'],['jobs','catalog_jobs','capture_task','collection_jobs','job_queue'])
-    return {'health':health(w,[sv['collector']]),'worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(j.get('counts')),'controller':beat(read(b/'controller-status.json'))}
+    locked=db_scalar(b/'kyobo.sqlite3',"select count(*) from jobs where status='failed' and last_error='database is locked'")
+    return {'warnings':['SQLite 잠금 실패 누적: '+str(locked)] if locked else [],'health':health(w,[sv['collector']]),'worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(j.get('counts')),'controller':beat(read(b/'controller-status.json'))}
 def scribd():
     p=HOME/'HITEL-Kyobo-mac';b=p/'domestic-db'
     search=read(b/'ddg-search-status.json'); ingest=read(b/'scribd-ranked-ingest-status.json')
@@ -101,7 +115,8 @@ def scribd():
     db=dbread(b/'scribd.sqlite3',['documents','document','candidates','candidate','search_results','search_queries','books','scribd_documents','ranked_candidates','book_links'],['jobs','search_jobs','scribd_jobs','query_jobs','job_queue'])
     hs=health(w,[sv['search']]);hi=health(wi,[sv['ingest']])
     overall='RUNNING' if (hs in ('RUNNING','IDLE') and hi in ('RUNNING','IDLE') and 'RUNNING' in (hs,hi)) else 'DEGRADED' if hs=='RUNNING' or hi=='RUNNING' else 'IDLE' if hs=='IDLE' and hi=='IDLE' else hs
-    return {'health':overall,'worker':w,'watchdog':wd,'services':sv,'database':db,'search_health':hs,'ingest_health':hi,'ingest_worker':wi,'monitor_counts':counts(ingest),'search_counts':counts(search)}
+    locked=db_scalar(b/'scribd.sqlite3',"select count(*) from jobs where status='partial' and last_error='database is locked'")
+    return {'warnings':['SQLite 잠금으로 부분 완료: '+str(locked)] if locked else [],'health':overall,'worker':w,'watchdog':wd,'services':sv,'database':db,'search_health':hs,'ingest_health':hi,'ingest_worker':wi,'monitor_counts':counts(ingest),'search_counts':counts(search)}
 NAMES={'land':'네이버 부동산','place':'네이버 플레이스','kyobo':'교보문고','scribd':'Scribd'}
 results=[]
 for key,fn in [('land',land),('place',place),('kyobo',kyobo),('scribd',scribd)]:
