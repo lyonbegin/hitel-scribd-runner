@@ -1,0 +1,39 @@
+name: Analyze first actual Place raw response against original parser rules
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-first-failure-analysis-20261212.yml]
+permissions: {}
+jobs:
+  analyze:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,gzip,hashlib,collections,detail_public_v13 as p,inspect
+          log=pathlib.Path.home()/'HITEL-NaverPlace-9999/diagnostics/detail-v1/20261212T095716Z-41751/events.jsonl'
+          print('APPROVED_ROOTS',sorted(p.ROOTS))
+          print('FRAME_ID_RULE',inspect.getsource(p.frame_id))
+          print('REQUEST_ID_RULE',inspect.getsource(p.request_id))
+          events=[json.loads(x) for x in log.read_text().splitlines()]
+          a='71188dd9df8e44e996a1c9ee74b4f50a'
+          for e in events:
+              if e.get('attempt_id')!=a:continue
+              if e['event']=='DETAIL_HTTP_OBSERVED':
+                  print('NETWORK',json.dumps({k:e.get(k) for k in ('decision','host','path','resource_type','frame_name','frame_path','http_status','content_type')},ensure_ascii=False))
+              elif e['event']=='DETAIL_RAW_JSON':
+                  data=gzip.decompress((log.parent/e['file']).read_bytes())
+                  assert hashlib.sha256(data).hexdigest()==e['sha256']
+                  obj=json.loads(data);print('ORIGINAL_RESPONSE_SHAPE',json.dumps({'batch_len':len(obj),'root_keys':[list(x.get('data',{})) for x in obj],'graphql_errors':[bool(x.get('errors')) for x in obj]},ensure_ascii=False))
+                  print('REQUEST_SHAPE',json.dumps(e.get('request_shape'),ensure_ascii=False))
+                  for x in obj:
+                      for k,v in x.get('data',{}).items():print('ROOT_GATE',k,'APPROVED' if k in p.ROOTS else 'NOT_IN_APPROVED_ROOTS','json_type',type(v).__name__)
+              elif e['event']=='DETAIL_TRACE_PAGE_END':
+                  print('PAGE_COUNTS','targets',len(e['targets']),'attempted',len(e['attempted']),'not_attempted',len(e['not_attempted']))
+          print('ALL_LIVE_EVENT_COUNTS',dict(collections.Counter(e['event'] for e in events)))
+          PY
