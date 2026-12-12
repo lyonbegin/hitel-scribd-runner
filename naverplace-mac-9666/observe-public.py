@@ -24,8 +24,12 @@ def stop_reason(status,url,kind,body=None):
         if isinstance(body,str):
             # Strip script/style bodies so mere references to captcha libraries do not count.
             cleaned=re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>"," ",body,flags=re.I|re.S)
-            if CHALLENGE_FORM.search(cleaned) or CHALLENGE_TEXT.search(re.sub(r"<[^>]*>"," ",cleaned)):
+            if CHALLENGE_TEXT.search(re.sub(r"<[^>]*>"," ",cleaned)):
                 return "CHALLENGE_BODY"
+            if CHALLENGE_FORM.search(cleaned):
+                # An attribute match is only an indicator, not proof of an active challenge.
+                # Keep the existing stop behavior until independently verified.
+                return "CHALLENGE_FORM_UNVERIFIED"
         elif isinstance(body,(dict,list)):
             for item in body if isinstance(body,list) else [body]:
                 if not isinstance(item,dict):continue
@@ -40,14 +44,17 @@ def self_test():
     for code in (401,403,404,429,500,503):
         assert stop_reason(code,u,"document")=="HTTP_"+str(code)
     assert stop_reason(200,u,"document","<h1>자동입력 방지</h1>")=="CHALLENGE_BODY"
-    assert stop_reason(200,u,"document",'<iframe src="/captcha/check"></iframe>')=="CHALLENGE_BODY"
+    assert stop_reason(200,u,"document",'<iframe src="/captcha/check"></iframe>')=="CHALLENGE_FORM_UNVERIFIED"
+    assert stop_reason(200,u,"document",'<iframe id="captcha-placeholder" style="display:none"></iframe>')=="CHALLENGE_FORM_UNVERIFIED"
+    assert stop_reason(200,u,"document",'<input id="captcha" name="challenge">')=="CHALLENGE_FORM_UNVERIFIED"
+    assert stop_reason(200,u,"document",'<form action="/challenge"><h1>보안 확인: 자동입력 방지</h1></form>')=="CHALLENGE_BODY"
     assert stop_reason(200,u,"xhr",{"captchaRequired":True})=="CHALLENGE_JSON"
     assert stop_reason(200,u,"xhr",{"errors":[{"message":"Access denied"}]})=="CHALLENGE_JSON"
     assert stop_reason(200,"https://"+HOST+"/captcha/check","document")=="CHALLENGE_PATH"
     assert stop_reason(200,u,"document","<script>captchaLib()</script><h1>음식점</h1>") is None
     assert stop_reason(200,u,"xhr",{"data":{"placeList":[]}}) is None
     assert stop_reason(404,"https://example.com/a","document") is None
-    print("STOP_TEST_OK 13 cases",flush=True)
+    print("STOP_TEST_OK: HTTP, challenge URL, JSON, body, and unverified form evidence",flush=True)
 
 def emit(event,**kw):
     print(event+" "+json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),**kw},ensure_ascii=False),flush=True)
