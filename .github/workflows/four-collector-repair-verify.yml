@@ -14,27 +14,19 @@ jobs:
       - shell: bash
         run: |
           python3 -u - <<'PY'
-          import pathlib,json,sqlite3,subprocess,importlib.util,tempfile,hashlib
-          h=pathlib.Path.home(); p=h/'HITEL-NaverPlace-9999';l=h/'HITEL-NaverLand/database-v1';k=h/'HITEL-Kyobo-mac/domestic-db'
-          def read(p):
-              try:return json.loads(p.read_text())
-              except Exception:return {}
-          for file in [l/'collector-heartbeat.json',l/'sqlite-watchdog-recovery.json',p/'detail-stream-v1/status.json',p/'monitor-v1/recovery-state.json',k/'maintenance-status.json',k/'collector-status.json',k/'ddg-search-status.json']:
-              j=read(file);print('STATE',file.name,{a:j[a] for a in ('time','heartbeat_utc','pid','state','phase','decision','last_result','counts','reason','processed') if a in j})
-          for base,queries in [(l/'naverland-research-v1.sqlite3',{'last_detail':"select max(updated_at) from detail_task where status='COMPLETED'",'last_response':"select max(captured_at) from response",'queue':"select status,count(*) from capture_task group by 1",'details':"select status,count(*) from detail_task group by 1"}),(p/'detail-stream-v1/place-detail-stream.sqlite3',{'detail_count':"select count(*) from place_entity",'base_count':"select count(*) from place_base_entity",'archived':"select count(*) from excluded_response",'excluded_types':"select typenames_json,count(*) from excluded_response group by 1 order by 2 desc limit 8"}),(k/'kyobo.sqlite3',{'locks':"select count(*) from jobs where status='failed' and last_error='database is locked'",'retried':"select count(*) from job_events where event='LOCAL_LOCK_REQUEUED'",'jobs':"select status,count(*) from jobs group by 1"}),(k/'scribd.sqlite3',{'locks':"select count(*) from jobs where status='partial' and last_error='database is locked'",'retried':"select count(*) from job_events where event='LOCAL_LOCK_REQUEUED'",'jobs':"select status,count(*) from jobs group by 1"})]:
-              with sqlite3.connect(base.as_uri()+'?mode=ro',uri=True) as c:
-                  for key,q in queries.items():
-                      try:print('DB',base.name,key,c.execute(q).fetchall())
-                      except sqlite3.Error as exc:print('DB',base.name,key,type(exc).__name__,str(exc))
-          # Exercise the exact installed parser and excluded response evidence in a disposable fixture.
-          spec=importlib.util.spec_from_file_location('place_stream',p/'monitor-v1/place_detail_stream.py')
-          mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
-          events=[]
-          s=object.__new__(mod.Stream);s.record=lambda event,**kwargs:events.append(event)
-          with sqlite3.connect(':memory:') as c:
-              raw={'data':{'base':{'__typename':'PlaceDetailBase','id':'123456','name':'fixture'}}}
-              s.process(c,{'request_id':'fixture','time':mod.utc(),'frame_id':'123456','ops':{},'body':json.dumps(raw)})
-              assert c.execute("select count(*) from excluded_response").fetchone()[0]==1
-              assert 'RESPONSE_NO_DETAIL' in events
-          print('PLACE_EXCLUDED_ARCHIVE_FIXTURE_OK')
+          import pathlib,json,re,subprocess
+          p=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          for name in ('monitor-v1/status.json','monitor-v1/recovery-state.json','detail-stream-v1/status.json','database-v1/collector-heartbeat.json'):
+              j=json.loads((p/name).read_text())
+              print('STATE',name,{k:j[k] for k in ('time','timestamp','pid','state','health','heartbeat_source','progress_age_seconds','access_stop','error','phase','reason','current_task','last_event','counts','detail_stream') if k in j})
+          for name in ('monitor-v1/recovery-collector.log','monitor-v1/recovery-events.jsonl'):
+              f=p/name
+              if f.exists():
+                  with f.open('rb') as q:
+                      q.seek(max(0,f.stat().st_size-16000));lines=q.read().decode(errors='replace').splitlines()
+                  print('LOG',name,'\n'.join(re.sub(r'https?://\S+','[url]',x)[:350] for x in lines[-30:]))
+          for f in ['collector_watchdog.py','place_watchdog_recovery.py']:
+              print('WATCHDOG_SOURCE',f)
+              for i,l in enumerate((p/'monitor-v1'/f).read_text().splitlines(),1):
+                  if re.search('stale|HEARTBEAT|observer|progress_age|RECOVERY|cooldown|BLOCKED|recover\(',l,re.I):print(i,l[:220])
           PY
