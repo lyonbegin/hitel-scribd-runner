@@ -14,12 +14,20 @@ jobs:
       - shell: bash
         run: |
           python3 -u - <<'PY'
-          import pathlib,re
-          root=pathlib.Path.home()/'HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212'
-          for p in root.rglob('*.py'):
-              s=p.read_text(errors='replace');ls=s.splitlines()
-              for i,line in enumerate(ls):
-                  if re.match(r'\s*def resolve_detail_link\(',line):
-                      print('SOURCE',p.relative_to(root))
-                      for j in range(i,min(i+65,len(ls))):print(j+1,ls[j])
+          import pathlib,json,sqlite3,collections
+          p=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          j=json.loads((p/'detail-stream-v1/status.json').read_text());print('STREAM_STATUS',j)
+          with sqlite3.connect((p/'detail-stream-v1/place-detail-stream.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              for table in ('place_entity','place_base_entity','excluded_response'):
+                  exists=c.execute("SELECT count(*) FROM sqlite_master WHERE name=?",(table,)).fetchone()[0]
+                  print('DB_COUNT',table,c.execute('SELECT count(*) FROM '+table).fetchone()[0] if exists else 0)
+              if c.execute("SELECT count(*) FROM sqlite_master WHERE name='excluded_response'").fetchone()[0]:
+                  print('EXCLUDED_TYPES',c.execute("SELECT typenames_json,count(*) FROM excluded_response GROUP BY 1 ORDER BY 2 DESC LIMIT 5").fetchall())
+          f=p/'detail-stream-v1/events.jsonl'
+          with f.open('rb') as h:
+              h.seek(max(0,f.stat().st_size-40000))
+              for line in h.read().decode(errors='replace').splitlines()[-20:]:
+                  try:x=json.loads(line)
+                  except Exception:continue
+                  print('EVENT',{k:x.get(k) for k in ('time','event','candidate_count','visible_count','name_matches','exact_id_matches','eligible','reason','error','archived') if k in x})
           PY
