@@ -1,0 +1,27 @@
+name: Current Place diagnostic snapshot
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-diagnostic-current-20261212.yml]
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,collections,os,datetime
+          r=pathlib.Path.home()/'HITEL-NaverPlace-9999'; assert r.exists()
+          for f in (r/'database-v1/collector-heartbeat.json',r/'monitor-v1/status.json'):
+              j=json.loads(f.read_text()); print('STATUS',f.name,{k:j.get(k) for k in ('time','timestamp','pid','state','health','queue','detail','counts','current','heartbeat_age_seconds','progress_age_seconds')})
+          for f in sorted((r/'diagnostics/detail-v1').glob('*/events.jsonl'),key=lambda p:p.stat().st_mtime,reverse=True)[:1]:
+              events=[]
+              for l in f.read_text().splitlines():
+                  try:events.append(json.loads(l))
+                  except ValueError:pass
+              print('DIAG_PATH',f,'COUNTS',dict(collections.Counter(e['event'] for e in events)))
+              for e in events[-15:]: print('EVENT',{k:e[k] for k in ('event','place_id','roots','error','reason','message','line','code','elapsed_ms','source') if k in e})
+          PY
