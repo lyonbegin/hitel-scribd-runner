@@ -1,0 +1,97 @@
+name: Full original source audit and byte-exact Mac restoration
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-exact-windows-original-restore-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  restore:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Compare all source files and restore exact original without live traffic
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-ccf055c6b23a"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          import ast,difflib,hashlib,os,shutil,tempfile
+          from pathlib import Path
+          root=Path.home()/'HITEL-NaverPlace-9999'
+          original=root/'source-v13-ccf055c6b23a'
+          current=root/'source-v13-seoul-map-shell-native-20261212'
+          dest=root/'source-v13-windows-exact-original-20261212'
+          def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+          manifest=original/'SOURCE_SHA256.txt'
+          assert sha(manifest)=='7713a34ec502e208b95be53b271813459ce1cffbd02d85792f655f544f21e3b2'
+          assert sha(original/'schema-only.sql')=='1fd0af7747e014f1c1d1073a1ef1963415d93721eddab7e7f8eb541a83962d58'
+          entries=[line.split('  ',1) for line in manifest.read_text().splitlines()]
+          assert len(entries)==18
+          orig_names={rel for _,rel in entries}
+          current_names={line.split('  ',1)[1] for line in (current/'SOURCE_SHA256.txt').read_text().splitlines()}
+          assert len(current_names)==18
+          changed=[]
+          for expected,rel in entries:
+              a=original/rel;b=current/rel
+              assert sha(a)==expected
+              if not b.is_file():
+                  print('SOURCE_MISSING',rel);changed.append(rel);continue
+              if sha(b)==expected:
+                  print('SOURCE_IDENTICAL',rel);continue
+              changed.append(rel)
+              left=a.read_text().splitlines();right=b.read_text().splitlines()
+              diff=list(difflib.unified_diff(left,right,n=0))
+              plus=sum(x.startswith('+') and not x.startswith('+++') for x in diff)
+              minus=sum(x.startswith('-') and not x.startswith('---') for x in diff)
+              if rel.endswith('.py'):
+                  def funcs(p):
+                      t=ast.parse(p.read_text())
+                      return {n.name:ast.dump(n,include_attributes=False) for n in t.body if isinstance(n,(ast.FunctionDef,ast.ClassDef))}
+                  old,new=funcs(a),funcs(b)
+                  print('SOURCE_CHANGED',rel,'added_lines',plus,'removed_lines',minus,'added_defs',sorted(new.keys()-old.keys()),'changed_defs',sorted(k for k in old.keys()&new.keys() if old[k]!=new[k]),'removed_defs',sorted(old.keys()-new.keys()))
+              else:print('SOURCE_CHANGED',rel,'added_lines',plus,'removed_lines',minus)
+          print('AUDIT_SUMMARY',len(entries),'changed',len(changed),'unchanged',len(entries)-len(changed),'manifest_added',sorted(current_names-orig_names),'manifest_removed',sorted(orig_names-current_names),flush=True)
+          # Restore only the verified original source and known original documentation/schema.
+          # No production databases, stop markers, logs or runtime artifacts are copied/deleted.
+          extras={'SOURCE_SHA256.txt','schema-only.sql','README-MAC.txt'}
+          allowed=orig_names|extras
+          def source_structure(p):
+              return {str(x.relative_to(p)) for x in p.rglob('*') if x.is_file() and '__pycache__' not in x.parts and x.suffix in ('.py','.sql','.ps1','.sh','.txt','.json','.yml','.yaml','.toml','.ini','.cfg')}
+          print('CURRENT_EXTRA_SOURCE_FILES',sorted(source_structure(current)-allowed))
+          print('ORIGINAL_OTHER_FILES',sorted(source_structure(original)-allowed))
+          assert not (source_structure(original)-allowed), 'UNCLASSIFIED_ORIGINAL_SOURCE_FILES'
+          assert not dest.exists()
+          with tempfile.TemporaryDirectory(prefix='.exact-windows-',dir=root) as td:
+              candidate=Path(td)/'candidate';candidate.mkdir()
+              for rel in sorted(allowed):
+                  src=original/rel;assert src.is_file()
+                  out=candidate/rel;out.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(src,out)
+                  assert sha(src)==sha(out)
+              files={str(x.relative_to(candidate)) for x in candidate.rglob('*') if x.is_file()}
+              assert files==allowed
+              for expected,rel in entries:assert sha(candidate/rel)==expected
+              assert sha(candidate/'SOURCE_SHA256.txt')==sha(manifest)
+              os.replace(candidate,dest)
+          print('EXACT_ORIGINAL_INSTALL_OK',dest,'manifest_files',len(entries),'all_files',len(allowed),'source_differences',0,flush=True)
+          PY
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u test_cdp_attach.py
+      - name: Read-only verify preserved production queue
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import sqlite3
+          from pathlib import Path
+          db=Path.home()/'HITEL-NaverPlace-9999/database-v1/place-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              print('PRODUCTION_SCOPE_PRESERVED',c.execute('SELECT count(*) FROM seoul_research_scope').fetchone()[0],c.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall())
+          PY
