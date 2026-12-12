@@ -40,7 +40,7 @@ jobs:
                       with c:
                           c.execute("CREATE TABLE IF NOT EXISTS excluded_response(request_id TEXT PRIMARY KEY,captured_at TEXT,frame_id TEXT,reason TEXT,roots_json TEXT,typenames_json TEXT,payload_json TEXT,sha256 TEXT)")
                           c.execute("INSERT OR IGNORE INTO excluded_response VALUES(?,?,?,?,?,?,?,?)",(item['request_id'],item['time'],item['frame_id'],reason or 'NO_PLACEDETAIL_ENTITY',json.dumps(sorted(set(rootnames))),json.dumps(types),evidence,hashlib.sha256(evidence.encode()).hexdigest()))
-                      self.record('RESPONSE_NO_DETAIL',request_id=item['request_id'],reason=reason or 'NO_PLACEDETAIL_ENTITY',roots=sorted(set(rootnames)),typenames=dict(types),archived=True);return'''.replace('\n          ','\n'))
+                      self.record('RESPONSE_NO_DETAIL',request_id=item['request_id'],reason=reason or 'NO_PLACEDETAIL_ENTITY',roots=sorted(set(rootnames)),typenames=dict(types),archived=True);return''')
           temp=p.with_suffix('.candidate.py');temp.write_text(s);py_compile.compile(str(temp),doraise=True)
           backup=p.with_name('place_detail_stream.before-snapshot-fix-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'.py')
           shutil.copy2(p,backup);os.chmod(temp,p.stat().st_mode&0o777);temp.replace(p)
