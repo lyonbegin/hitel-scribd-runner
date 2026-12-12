@@ -1,0 +1,65 @@
+name: Inspect actual collector faults and queue progress
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/collector-fault-diagnosis.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin'
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          python3 -u - <<'PY'
+          import pathlib,sqlite3,json,collections,re,os
+          h=pathlib.Path.home()
+          l=h/'HITEL-NaverLand/database-v1';p=h/'HITEL-NaverPlace-9999';k=h/'HITEL-Kyobo-mac/domestic-db'
+          def read(path):
+              try:return json.loads(path.read_text())
+              except Exception:return {}
+          def db(path,tag,queries):
+              with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=10) as c:
+                  for label,sql in queries:
+                      try:print(tag,label,c.execute(sql).fetchall())
+                      except Exception as e:print(tag,label,type(e).__name__,str(e))
+          def tail(path,tag):
+              if not path.is_file():return
+              with path.open('rb') as f:
+                  f.seek(max(0,path.stat().st_size-250000));s=f.read().decode(errors='replace').splitlines()
+              count=collections.Counter()
+              last=[]
+              for line in s:
+                  try:j=json.loads(line)
+                  except Exception:continue
+                  ev=j.get('event') or j.get('type') or j.get('state')
+                  reason=j.get('reason') or j.get('error_code') or j.get('error') or j.get('result')
+                  if not isinstance(reason,str):reason=None
+                  if reason:reason=re.sub(r'https?://\S+','[url]',reason)[:180]
+                  if ev:
+                      count[(str(ev),reason or '')]+=1
+                      if reason or re.search('FAILED|ERROR|SKIP|INCOMPLETE|QUEUE|DETAIL|STORE',str(ev)):
+                          last.append({x:j.get(x) for x in ('time','timestamp','event','phase','task','reason','error_code','status','count') if x in j})
+              print(tag,'EVENT_COUNTS',count.most_common(25));print(tag,'RECENT',json.dumps(last[-20:],ensure_ascii=False)[:10000])
+          print('LAND_HEARTBEAT',read(l/'collector-heartbeat.json'));print('LAND_RECOVERY',read(l/'sqlite-watchdog-recovery.json'))
+          db(l/'naverland-research-v1.sqlite3','LAND',[
+           ('TASKS',"select status,attempt_count,count(*) from capture_task group by 1,2"),('DETAILS',"select status,attempt_count,count(*) from detail_task group by 1,2"),
+           ('TASK_RETRY_REASON',"select prior_status,log_reason,prior_error,count(*) from watchdog_retry_history where kind='scope' group by 1,2,3 order by 4 desc limit 15"),
+           ('DETAIL_TIME',"select max(updated_at) from detail_task where status='COMPLETED'"),('RESPONSE_TIME',"select max(captured_at) from response"),
+           ('LAST_ATTEMPT',"select task_id,result,error_code,error_message,finished_at from capture_attempt order by attempt_id desc limit 12")])
+          tail(l/'collector.stdout.log','LAND')
+          print('PLACE_HEARTBEAT',read(p/'database-v1/collector-heartbeat.json'));print('PLACE_STREAM',read(p/'detail-stream-v1/status.json'))
+          m=read(p/'monitor-v1/status.json');print('PLACE_MONITOR',json.dumps({x:m.get(x) for x in ('timestamp','health','queue','detail','errors','heartbeat_source','progress_age_seconds','recovery','detail_stream')},ensure_ascii=False)[:10000])
+          print('PLACE_STREAM_FILES',[(x.name,x.stat().st_size) for x in (p/'detail-stream-v1').iterdir() if x.is_file()])
+          for x in (p/'detail-stream-v1').iterdir():
+              if x.is_file() and x.suffix in ('.jsonl','.log') and x.stat().st_size>0:tail(x,'PLACE_STREAM_'+x.name)
+          db(p/'database-v1/place-research-v1.sqlite3','PLACE',[('QUEUE',"select status,count(*) from collection_task group by 1"),('DETAIL',"select status,count(*) from place_detail_task group by 1"),('DETAIL_COLS',"pragma table_info(place_detail_task)")])
+          db(p/'detail-stream-v1/place-detail-stream.sqlite3','PLACE_STREAM',[('TABLES',"select name from sqlite_master where type='table'")])
+          for f,tag in [('collector-status.json','KYOBO'),('ddg-search-status.json','SCRIBD_SEARCH'),('scribd-ranked-ingest-status.json','SCRIBD_INGEST')]:
+              v=read(k/f);print(tag,{i:v.get(i) for i in ('time','heartbeat_utc','state','counts','completed','failed','jobs','candidates','processed') if i in v})
+          for file,tag in [('kyobo.sqlite3','KYOBO'),('scribd.sqlite3','SCRIBD')]:
+              db(k/file,tag,[('JOB_COLS',"pragma table_info(jobs)"),('JOB_EVENTS_COLS',"pragma table_info(job_events)"),('STATES',"select status,count(*) from jobs group by 1")])
+          tail(k/'collector-v4.stdout.log','KYOBO')
+          PY
