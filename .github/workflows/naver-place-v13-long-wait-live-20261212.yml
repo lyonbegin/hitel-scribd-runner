@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
-      - name: Build pinned recovery with only list deadline changes
+      - name: Build pinned recovery with explicit first-page deadline
         shell: bash
         run: |
           set -euo pipefail
