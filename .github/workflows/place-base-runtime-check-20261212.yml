@@ -1,0 +1,32 @@
+name: Check recovered Place runtime and primary-detail module activation
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-base-runtime-check-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,subprocess,collections,sqlite3,os
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          for p in [root/'detail-stream-v1/status.json',root/'monitor-v1/status.json',root/'monitor-v1/recovery-state.json']:
+              if p.exists():
+                  d=json.loads(p.read_text())
+                  print('STATUS',p.name,{k:d.get(k) for k in ['time','timestamp','pid','health','state','counts','phase','reason','error','new_pid','access_stop'] if k in d})
+          for p in [root/'detail-stream-v1/events.jsonl',root/'monitor-v1/recovery-events.jsonl',root/'monitor-v1/recovery-collector.log']:
+              if p.exists():
+                  print('FILE',p.name)
+                  with p.open(errors='replace') as f:
+                      for l in collections.deque(f,maxlen=24):
+                          if not any(x in l.lower() for x in ('token','authorization','password','cookie','secret')):print(l.strip()[:500])
+          with sqlite3.connect((root/'detail-stream-v1/place-detail-stream.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              print('BASE_TOTAL',c.execute('select count(*) from place_base_entity').fetchone()[0])
+          print('ACCESS_STOP_MARKER',(root/'database-v1/site-probe-stop.json').exists())
+          PY
