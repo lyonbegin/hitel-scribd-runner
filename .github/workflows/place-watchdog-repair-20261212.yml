@@ -1,0 +1,70 @@
+name: Repair Place watchdog only and verify live collector continuity
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-watchdog-repair-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  repair:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        env:
+          GH_READ: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          temp="$(mktemp -d)"
+          trap 'rm -rf "$temp"' EXIT
+          curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/place_collection_watchdog.py?ref=$GITHUB_SHA" > "$temp/watchdog.py"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$temp/watchdog.py" <<'PY'
+          import sys,importlib.util,pathlib,json,time,os,shutil,subprocess,datetime,hashlib
+          src=pathlib.Path(sys.argv[1]);compile(src.read_text(),str(src),'exec')
+          spec=importlib.util.spec_from_file_location('wd_new',src)
+          w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
+          good=dict(process_alive=True,age_seconds=12,state='RUNNING',observer_ready=True,counts={})
+          cases=[('RUNNING',good,False),('STALLED',dict(good,age_seconds=601),False),('COLLECTOR_EXITED',dict(good,process_alive=False),False),('STREAM_ERROR',dict(good,error='broken'),False),('ACCESS_STOP',good,True),('STREAM_NOT_RUNNING',dict(good,counts={'STREAM_STOP':1}),False),('STARTING',dict(good,observer_ready=False),False)]
+          for expected,state,marker in cases:
+              actual=w.stream_health(state,marker);assert actual==expected,(actual,expected);print('SELFTEST',expected)
+          root=w.ROOT
+          old=json.loads(w.STATE.read_text())
+          before=w.inspect()
+          print('BEFORE_OLD_HEALTH',old.get('health'),'NEW_HEALTH',before['health'],'STREAM',before.get('detail_stream'))
+          assert before['health']=='RUNNING' and before['detail_stream']['process_alive'], 'Do not install during actual outage'
+          pid=before['detail_stream']['pid']
+          target=root/'monitor-v1/collector_watchdog.py'
+          assert "collector_restart_policy='NO_UNVERIFIED_RESTART'" in target.read_text()
+          orig=root/'source-v13-windows-exact-original-20261212'
+          files=[p for name in ('windows_run.py','detail_public_v13.py') for p in orig.rglob(name)]
+          hashes=lambda:{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+          pristine=hashes()
+          backup=target.with_name(target.name+'.before-stream-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
+          shutil.copy2(target,backup)
+          label='com.hitel.naverplace.collection-watchdog-v1'
+          domain=None
+          for d in ('gui/'+str(os.getuid()),'user/'+str(os.getuid())):
+              if subprocess.run(['launchctl','print',d+'/'+label],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0:domain=d;break
+          assert domain,'Exact existing watchdog launch agent not found'
+          service=domain+'/'+label
+          def install(p):
+              tmp=target.with_suffix('.install.tmp')
+              shutil.copy2(p,tmp);os.chmod(tmp,target.stat().st_mode & 0o777);os.replace(tmp,target)
+          oldpid=old.get('monitor_pid')
+          try:
+              install(src)
+              subprocess.run(['launchctl','kickstart','-k',service],check=True,timeout=20)
+              for _ in range(25):
+                  time.sleep(1)
+                  v=json.loads(w.STATE.read_text())
+                  if v.get('monitor_pid')!=oldpid and v.get('heartbeat_source')=='detail-stream-v1/status.json':break
+              assert v['monitor_pid']!=oldpid and v['health']=='RUNNING' and v['detail_stream']['pid']==pid and v['detail_stream']['process_alive'],v
+              assert hashes()==pristine
+              print('AFTER_WATCHDOG_STATUS',v)
+              print('COLLECTOR_PID_UNCHANGED',pid,'ORIGINAL_HASHES_UNCHANGED',True,'BACKUP',backup.name)
+          except Exception:
+              install(backup)
+              subprocess.run(['launchctl','kickstart','-k',service],check=False,timeout=20)
+              raise
+          PY
