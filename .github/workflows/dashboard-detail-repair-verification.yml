@@ -1,0 +1,36 @@
+name: Verify both detail repairs and request fresh dashboard status
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-detail-repair-verification.yml']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  verify:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Verify new Place process and Land watchdog without changing collectors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import pathlib,json,subprocess,time,os,urllib.request
+          h=pathlib.Path.home(); p=h/'HITEL-NaverPlace-9999'; land=h/'HITEL-NaverLand/database-v1'
+          def read(p):
+              try:return json.loads(p.read_text())
+              except Exception:return {}
+          for i in range(9):
+              a=read(p/'monitor-v1/recovery-state.json');b=read(p/'detail-stream-v1/status.json')
+              if a.get('reason')=='OPERATOR_DETAIL_PACING_UPDATE' and a.get('phase') in ('RECOVERED','RECOVERY_FAILED'):break
+              if b.get('pid')!=57089 and b.get('counts',{}).get('OBSERVER_READY'):break
+              time.sleep(5)
+          a=read(p/'monitor-v1/recovery-state.json');b=read(p/'detail-stream-v1/status.json');c=read(land/'sqlite-watchdog-recovery.json')
+          print('PLACE_RECOVERY',json.dumps({k:a.get(k) for k in ('phase','reason','old_pid','new_pid','verified_at')},ensure_ascii=False))
+          print('PLACE_STREAM',json.dumps({k:b.get(k) for k in ('pid','time','state','counts')},ensure_ascii=False))
+          print('LAND_WATCHDOG',json.dumps({k:c.get(k) for k in ('time','decision','last_result','eligible_pending')},ensure_ascii=False))
+          endpoint='https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/workflows/collector-dashboard.yml/dispatches'
+          request=urllib.request.Request(endpoint,data=b'{"ref":"main","inputs":{}}',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','Content-Type':'application/json'},method='POST')
+          with urllib.request.urlopen(request,timeout=20) as response:print('DASHBOARD_REFRESH_REQUEST',response.status)
+          PY
