@@ -1,0 +1,34 @@
+name: Read exact stored legal dong and category catalogue
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-seoul-existing-inventory-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import sqlite3,json
+          from pathlib import Path
+          for base in ('HITEL-NaverPlace-9999','HITEL-NaverPlace-mac'):
+              p=Path.home()/base/'database-v1/place-research-v1.sqlite3'
+              if not p.is_file():continue
+              print('DB',base)
+              with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as c:
+                  for t in ('seoul_research_region','seoul_research_scope','seoul_active_district_inventory','category_route','category_root_contract','category_node'):
+                      cols=c.execute('PRAGMA table_info('+t+')').fetchall()
+                      if not cols:continue
+                      print('TABLE',t,'cols',[(r[1],r[2]) for r in cols],'count',c.execute('SELECT count(*) FROM '+t).fetchone()[0])
+                      rows=c.execute('SELECT * FROM '+t+' LIMIT 30').fetchall()
+                      print('ROWS',t,json.dumps(rows,ensure_ascii=False,default=str)[:12000])
+          PY
