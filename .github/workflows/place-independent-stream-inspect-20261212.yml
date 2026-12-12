@@ -1,0 +1,22 @@
+name: Inspect original native click producer and event hooks
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-independent-stream-inspect-20261212.yml]
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import inspect,pathlib,windows_run as w
+          for name in ('fixture_click_detail_page','resolve_detail_link','detail_one','capture_list','task','run','detail_evidence'):
+              f=getattr(w,name)
+              print('FUNCTION',name,inspect.getsource(f))
+          print('SOURCE_DIR',w.__file__)
+          PY
