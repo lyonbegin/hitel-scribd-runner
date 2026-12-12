@@ -1,6 +1,11 @@
 name: Four Mac collector status
 on:
   workflow_dispatch:
+    inputs:
+      request_id:
+        description: 'Dashboard client request UUID (optional)'
+        required: false
+        type: string
   schedule:
     - cron: '*/5 * * * *'
   push:
@@ -11,7 +16,7 @@ on:
 permissions:
   contents: write
 concurrency:
-  group: collector-dashboard-status
+  group: collector-dashboard-status-${{ github.event_name == 'workflow_dispatch' && github.event.inputs.request_id || 'background' }}
   cancel-in-progress: false
 jobs:
   sample:
@@ -22,12 +27,30 @@ jobs:
       - uses: actions/checkout@v4
       - name: Read current collector statuses on Mac
         shell: bash
+        env:
+          DASHBOARD_REQUEST_ID: ${{ github.event.inputs.request_id || '' }}
         run: |
           set -euo pipefail
           out="$(mktemp -d)"
           trap 'rm -rf "$out"' EXIT
           python3 -m py_compile dashboard/collect_status.py
           python3 dashboard/collect_status.py "$out"
+          if [[ -n "$DASHBOARD_REQUEST_ID" ]]; then
+            python3 - "$out/status.json" "$DASHBOARD_REQUEST_ID" <<'PY'
+          import json, pathlib, re, sys
+          p=pathlib.Path(sys.argv[1]); rid=sys.argv[2]
+          assert re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',rid), 'Invalid request ID'
+          d=json.loads(p.read_text()); d['request_id']=rid
+          p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
+          PY
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            DASHBOARD_REQUEST_ID="verify-$GITHUB_RUN_ID"
+            python3 - "$out/status.json" "$DASHBOARD_REQUEST_ID" <<'PY'
+          import json, pathlib, sys
+          p=pathlib.Path(sys.argv[1]); d=json.loads(p.read_text()); d['request_id']=sys.argv[2]
+          p.write_text(json.dumps(d,ensure_ascii=False,indent=2)+'\n')
+          PY
+          fi
           git fetch --no-tags origin collector-live-status
           work="$(mktemp -d)"
           rmdir "$work"
@@ -35,7 +58,26 @@ jobs:
           trap 'git worktree remove --force "$work" || true; rm -rf "$out"' EXIT
           mkdir -p "$work/dashboard"
           cp "$out/status.json" "$out/README.md" "$work/dashboard/"
-          git -C "$work" add dashboard/status.json dashboard/README.md
+          if [[ -n "$DASHBOARD_REQUEST_ID" ]]; then
+            mkdir -p "$work/dashboard/requests"
+            cp "$out/status.json" "$work/dashboard/requests/$DASHBOARD_REQUEST_ID.json"
+          fi
+          git -C "$work" add dashboard
           git -C "$work" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Refresh four collector status snapshot"
-          git -C "$work" push origin HEAD:collector-live-status
+          for attempt in 1 2 3; do
+            if git -C "$work" push origin HEAD:collector-live-status; then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            git -C "$work" fetch origin collector-live-status
+            # Recreate the small generated commit atop the latest snapshot rather than merge JSON.
+            git -C "$work" reset --hard FETCH_HEAD
+            mkdir -p "$work/dashboard"
+            cp "$out/status.json" "$out/README.md" "$work/dashboard/"
+            if [[ -n "$DASHBOARD_REQUEST_ID" ]]; then
+              mkdir -p "$work/dashboard/requests"
+              cp "$out/status.json" "$work/dashboard/requests/$DASHBOARD_REQUEST_ID.json"
+            fi
+            git -C "$work" add dashboard
+            git -C "$work" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Refresh four collector status snapshot"
+          done
+          echo "DASHBOARD_REQUEST_ID=$DASHBOARD_REQUEST_ID"
           cat "$out/README.md" >> "$GITHUB_STEP_SUMMARY"
