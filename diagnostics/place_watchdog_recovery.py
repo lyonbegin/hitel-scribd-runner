@@ -29,7 +29,9 @@ def table():
             # pid, ppid, weekday, month, day, clock, year, command
             a[int(parts[0])]=(int(parts[1]),' '.join(parts[2:7]),parts[7])
     return a
-def same(pid,identity):return table().get(pid)==identity
+def same(pid,identity):
+    found=table().get(pid)
+    return found is not None and found[1:]==identity[1:]
 def cwd(pid):
     q=subprocess.run(['/usr/sbin/lsof','-a','-p',str(pid),'-d','cwd','-Fn'],capture_output=True,text=True,timeout=8)
     return next((x[1:] for x in q.stdout.splitlines() if x.startswith('n')),None)
@@ -125,6 +127,11 @@ def defer_scope(data):
     return eligible
 def recover(data):
     # Called only on watchdog cycles; no actions for a healthy stream or explicit stop.
+    if data.get('health')=='RUNNING':
+        old=read(STATE,{})
+        if old.get('phase')=='COLLECTOR_LAUNCHED' and old.get('new_pid')==(data.get('detail_stream') or {}).get('pid'):
+            old.update(phase='RECOVERED',verified_at=utc());atomic(STATE,old);record('RECOVERED',pid=old['new_pid'])
+        return
     if data.get('health') not in FAILURES or data.get('access_stop') or stop_marker():return
     with (OUT/'recovery.lock').open('a+b') as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -139,6 +146,14 @@ def recover(data):
         if current.get('pid')!=pid or current.get('time')!=v.get('last_event_time'):return
         if stop_marker():return
         t=table()
+        pending=old.get('new_pid') if old.get('phase')=='COLLECTOR_LAUNCHED' else None
+        if pending and pending!=pid and pending in t:
+            if not collector_owned(pending,t):
+                record('RECOVERY_REFUSED',reason='PREVIOUS_LAUNCH_IDENTITY_UNVERIFIED',pid=pending);return
+            if stop_marker():return
+            terminate_tree(pending,t);t=table()
+        if pid is None:
+            record('RECOVERY_REFUSED',reason='STREAM_PID_UNKNOWN');return
         if pid in t and not collector_owned(pid,t):
             record('RECOVERY_REFUSED',reason='COLLECTOR_IDENTITY_UNVERIFIED',pid=pid);return
         state={'attempt_unix':now,'time':utc(),'phase':'RECOVERY_STARTED','old_pid':pid,'reason':data['health']}
