@@ -1,0 +1,98 @@
+name: Mac install rendered evidence guard and verify browser fixtures
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-rendered-evidence-install-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: naverplace-mac-9666
+          path: renderedguard
+      - name: Test corrected guard with real Chrome on local fixtures, then install
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$GITHUB_WORKSPACE/renderedguard/naverplace-mac-9666"
+          "$PY" -m py_compile "$SRC/observe-public.py" "$SRC/import-visible-list.py"
+          "$PY" -u "$SRC/observe-public.py" --self-test
+          "$PY" -u - "$SRC/observe-public.py" <<'PY'
+          import sys,importlib.util,tempfile
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          spec=importlib.util.spec_from_file_location("guard",sys.argv[1])
+          g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+          g.HOST="fixture.invalid"
+          with tempfile.TemporaryDirectory(prefix="guard-fixture-") as temp, sync_playwright() as p:
+              b=p.chromium.launch(channel="chrome",headless=True)
+              try:
+                  c=b.new_context(service_workers="block")
+                  def fixture(route):
+                      url=route.request.url
+                      if url=="https://fixture.invalid/normal":
+                          route.fulfill(status=200,content_type="text/html",body='<h1>Normal place list</h1><iframe id="captcha-placeholder" src="about:blank" style="display:none"></iframe>')
+                      elif url=="https://fixture.invalid/visible":
+                          route.fulfill(status=200,content_type="text/html",body='<h1>Access denied</h1><p>Verify that you are human</p>')
+                      elif url=="https://fixture.invalid/limited":
+                          route.fulfill(status=429,content_type="text/html",body='<h1>Too many requests</h1>')
+                      else:route.abort()
+                  c.route("**/*",fixture)
+                  page=c.new_page()
+                  r=page.goto("https://fixture.invalid/normal")
+                  assert r.status==200 and g.rendered_reason(page) is None
+                  print("REAL_CHROME_NORMAL_HIDDEN_ID_PASS")
+                  r=page.goto("https://fixture.invalid/visible")
+                  reason=g.rendered_reason(page)
+                  assert reason=="VISIBLE_RESTRICTION"
+                  file=g.capture_restriction(page,reason,Path(temp))
+                  assert file and file.is_file() and file.stat().st_size>0
+                  print("REAL_CHROME_VISIBLE_CHALLENGE_SCREENSHOT_PASS",file.stat().st_size)
+                  r=page.goto("https://fixture.invalid/limited")
+                  assert g.stop_reason(r.status,page.url,"document")=="HTTP_429"
+                  print("REAL_CHROME_HTTP_429_PASS")
+                  c.close()
+              finally:b.close()
+          PY
+          "$PY" -u "$TARGET/collector-mac.py" status
+          for file in observe-public.py import-visible-list.py; do
+            install -m 700 "$SRC/$file" "$TARGET/$file.stage.tmp"
+            mv "$TARGET/$file.stage.tmp" "$TARGET/$file"
+          done
+          echo RENDERED_GUARD_SOURCE_INSTALLED
+          "$PY" -u - <<'PY'
+          import importlib.util,json
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          root=Path.home()/"HITEL-NaverPlace-9666"
+          spec=importlib.util.spec_from_file_location("installed_guard",root/"observe-public.py")
+          g=importlib.util.module_from_spec(spec);spec.loader.exec_module(g)
+          markers=[root/"data/observer-access-stop",root/"data/worker-v3-stop.json",Path.home()/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"]
+          print("EXISTING_STOP_MARKERS",json.dumps({m.name:m.exists() for m in markers}))
+          with sync_playwright() as p:
+              try:b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=5000)
+              except Exception as e:print("CDP_UNAVAILABLE",type(e).__name__);raise SystemExit(0)
+              for c in b.contexts:
+                  for page in c.pages:
+                      if urlsplit(page.url).hostname!=g.HOST:continue
+                      status=page.evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus??0")
+                      reason=g.stop_reason(status,page.url,"document") or g.rendered_reason(page)
+                      print("EXISTING_TAB_HTTP",status)
+                      print("EXISTING_TAB_RENDERED_RESULT",reason or "NO_VISIBLE_RESTRICTION")
+                      if reason:g.capture_restriction(page,reason)
+          PY
+          "$PY" -u "$TARGET/collector-mac.py" status
+          echo NO_NEW_PROVIDER_NAVIGATION_OR_DB_IMPORT
