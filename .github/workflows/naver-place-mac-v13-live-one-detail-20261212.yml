@@ -1,0 +1,75 @@
+name: Mac V13 actual public page one-detail diagnostic
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-v13-live-one-detail-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  actual:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Run original V13 with a one-public-detail diagnostic limit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$HOME/HITEL-NaverPlace-9999/source-v13-ccf055c6b23a"
+          DB="$HOME/HITEL-NaverPlace-9999/database-v1/place-research-v1.sqlite3"
+          cd "$SRC"
+          date '+MAC_TIME %Y-%m-%d %H:%M:%S %z'
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - "$DB" <<'PY'
+          import sys,sqlite3,json
+          from pathlib import Path
+          import windows_run as v13
+          db=Path(sys.argv[1]).resolve()
+          def snapshot(label):
+              with sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=5) as c:
+                  counts={t:c.execute("select count(*) from "+t).fetchone()[0] for t in ("place_identity","search_page","search_page_member","capture_response","place_detail_section","place_detail_task")}
+                  print(label,json.dumps({"counts":counts,"detail":dict(c.execute("select state,count(*) from place_detail_task group by state")),"queue":dict(c.execute("select state,count(*) from collection_task group by state")),"integrity":c.execute("pragma quick_check").fetchone()[0]},ensure_ascii=False),flush=True)
+                  return counts
+          h=Path.home()
+          marks=[db.parent/"site-probe-stop.json",Path.cwd()/"database-v1/site-probe-stop.json",h/"HITEL-NaverPlace-9666/data/observer-access-stop",h/"HITEL-NaverPlace-9666/data/worker-v3-stop.json",h/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"]
+          before=snapshot("ACTUAL_DB_BEFORE")
+          if any(p.exists() for p in marks):
+              print("EXISTING_STOP_PRESENT", [str(p) for p in marks if p.exists()],flush=True)
+              raise SystemExit(2)
+          original=v13.detail_page
+          # A diagnostic bound only. No provider request replay, no changes to original files.
+          v13.post_v9.load_requests=lambda: {}
+          called=False
+          def one(c,m,g,frame,sid,seq,event):
+              global called
+              if called:raise v13.DetailPageIncomplete("DIAGNOSTIC_LIMIT")
+              called=True
+              group=event["value"]["businesses"]
+              rows=group["items"]
+              if not rows:return original(c,m,g,frame,sid,seq,event)
+              sample=dict(event,value=dict(event["value"],businesses=dict(group,items=rows[:1])))
+              report=original(c,m,g,frame,sid,seq,sample)
+              print("ACTUAL_DETAIL_DIAGNOSTIC_REPORT",json.dumps(report),flush=True)
+              if len(rows)>1:
+                  # Never mark an incomplete full-page detail queue as completed.
+                  raise v13.DetailPageIncomplete("DIAGNOSTIC_LIMIT_ONE_DETAIL")
+              return report
+          v13.detail_page=one
+          try:
+              v13.run(db,1,9566)
+          except v13.DetailPageIncomplete as exc:
+              if str(exc)!="DIAGNOSTIC_LIMIT_ONE_DETAIL":
+                  print("ACTUAL_RUN_ERROR",type(exc).__name__,str(exc),flush=True)
+                  raise
+              print("ACTUAL_DIAGNOSTIC_LIMIT_REACHED",flush=True)
+          except BaseException as exc:
+              print("ACTUAL_RUN_ERROR",type(exc).__name__,str(exc),flush=True)
+              raise
+          finally:
+              after=snapshot("ACTUAL_DB_AFTER")
+              print("ACTUAL_DB_DELTA",json.dumps({k:after[k]-before[k] for k in before}),flush=True)
+          PY
