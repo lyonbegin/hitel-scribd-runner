@@ -1,0 +1,36 @@
+name: Inspect independence of Place detail stream
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-independent-stream-audit.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Read Mac stream source and aggregate recent reason codes
+        run: |
+          python3 - <<'PY'
+          import pathlib,ast,collections,json
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; p=root/'monitor-v1/place_detail_stream.py'
+          s=p.read_text(); tree=ast.parse(s)
+          for n in ast.walk(tree):
+              if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                  seg=ast.get_source_segment(s,n)
+                  if any(x in seg for x in ('CLICK_SKIPPED','LINK_SNAPSHOT_MATCH','NO_UNIQUE_VISIBLE_LINK','def install(','PLACEDETAIL','PlaceDetail','CLICK_SENT')):
+                      if not any(isinstance(c,(ast.FunctionDef,ast.AsyncFunctionDef)) for c in n.body):
+                          print('FUNCTION',n.name,n.lineno);print(seg)
+          print('EVENT_FILE')
+          p=root/'detail-stream-v1/events.jsonl'
+          if p.exists():
+              with p.open('rb') as f:
+                  f.seek(max(0,p.stat().st_size-200000)); rows=f.read().decode(errors='replace').splitlines()
+              c=collections.Counter()
+              for line in rows:
+                  try:d=json.loads(line)
+                  except:continue
+                  c[(str(d.get('event',d.get('type',''))),str(d.get('reason','')))]+=1
+              print('COUNTS',dict((str(k),v) for k,v in c.items()))
+          PY
