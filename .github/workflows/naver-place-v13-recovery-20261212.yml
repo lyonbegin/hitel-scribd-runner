@@ -1,0 +1,49 @@
+name: V13 Mac recovery verification and isolated installation
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-recovery-20261212.yml, recovery-v13/**]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify reference, test full scoped candidate, install only on success
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$ROOT/source-v13-ccf055c6b23a"
+          DEST="$ROOT/source-v13-recovery-20261212"
+          WORK="$(mktemp -d "$ROOT/.v13-recovery.XXXXXX")"
+          trap 'rm -rf "$WORK"' EXIT
+          test ! -e "$DEST"
+          test ! -L "$ROOT"
+          "$PY" -u recovery-v13/build_recovery.py "$SRC" "$WORK/candidate"
+          cp recovery-v13/test_scoped.py "$WORK/candidate/"
+          cd "$WORK/candidate"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u test_cdp_attach.py
+          "$PY" -u windows_run.py --self-test
+          "$PY" -u test_post_v9.py
+          "$PY" -u test_public_v13.py
+          "$PY" -u windows_run.py --browser-test
+          "$PY" -u test_scoped.py
+          cd "$ROOT"
+          mv "$WORK/candidate" "$DEST"
+          echo "RECOVERY_INSTALL_OK $DEST"
+          for marker in "$ROOT/database-v1/site-probe-stop.json" "$HOME/HITEL-NaverPlace-mac/database-v1/site-probe-stop.json" "$HOME/HITEL-NaverPlace-9666/data/observer-access-stop" "$HOME/HITEL-NaverPlace-9666/data/worker-v3-stop.json"; do
+            if test -e "$marker"; then echo "EXISTING_STOP_PRESERVED $marker"; fi
+          done
+          echo "OFFLINE_VERIFICATION_ONLY: no provider request or production database change"
