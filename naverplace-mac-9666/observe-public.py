@@ -12,52 +12,94 @@ ROOTS={"placeList","restaurants","openingRestaurants","placeDetail","visitorRevi
 
 # Stop signals are evaluated on existing browser responses; no new requests.
 CHALLENGE_PATH=re.compile(r"/(?:captcha|challenge|blocked|access-denied)(?:/|$)",re.I)
-CHALLENGE_TEXT=re.compile(r"자동\s*입력\s*방지|비정상적인\s*접근|접근이\s*제한|접근이\s*차단|서비스\s*이용이\s*제한|verify\s+(?:that\s+)?you\s+are\s+human|access\s+denied|too\s+many\s+requests|captcha\s+(?:required|verification|challenge)",re.I)
-CHALLENGE_FORM=re.compile(r"<(?:input|iframe|form)\b[^>]*(?:name|id|src|action)\s*=\s*['\x22][^'\x22>]*(?:captcha|challenge)",re.I)
-CHALLENGE_ACTIVE_FORM=re.compile(r"<(?:iframe|form)\b[^>]*\s(?:src|action)\s*=\s*['\x22][^'\x22>]*(?:captcha|challenge)",re.I)
+CHALLENGE_TEXT=re.compile(r"자동\s*입력\s*방지|비정상적인\s*접근|접근이\s*제한|접근이\s*차단|서비스\s*이용이\s*제한|보안\s*확인|verify\s+(?:that\s+)?you\s+are\s+human|access\s+denied|too\s+many\s+requests|captcha\s+(?:required|verification|challenge)",re.I)
 def stop_reason(status,url,kind,body=None):
+    """Classify actual response status, active challenge URL, or explicit JSON denial.
+    Raw HTML and element identifiers are not rendered-screen evidence."""
     u=urlsplit(url)
     if u.hostname!=HOST:return None
     if status in (401,403,404,429):return "HTTP_"+str(status)
     if kind in ("document","xhr","fetch") and status>=400:return "HTTP_"+str(status)
     if CHALLENGE_PATH.search(u.path):return "CHALLENGE_PATH"
-    if body is not None:
-        if isinstance(body,str):
-            # Strip script/style bodies so mere references to captcha libraries do not count.
-            cleaned=re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>"," ",body,flags=re.I|re.S)
-            if CHALLENGE_TEXT.search(re.sub(r"<[^>]*>"," ",cleaned)):
-                return "CHALLENGE_BODY"
-            if CHALLENGE_ACTIVE_FORM.search(cleaned):
-                return "CHALLENGE_BODY"
-            if CHALLENGE_FORM.search(cleaned):
-                # An attribute match is only an indicator, not proof of an active challenge.
-                # Keep the existing stop behavior until independently verified.
-                return "CHALLENGE_FORM_UNVERIFIED"
-        elif isinstance(body,(dict,list)):
-            for item in body if isinstance(body,list) else [body]:
-                if not isinstance(item,dict):continue
-                for key in ("captchaRequired","captcha_required","challengeRequired","blocked"):
-                    if item.get(key) is True:return "CHALLENGE_JSON"
-                for key in ("error","errors","message","errorMessage","code"):
-                    if key in item and CHALLENGE_TEXT.search(json.dumps(item[key],ensure_ascii=False)):
-                        return "CHALLENGE_JSON"
+    if isinstance(body,(dict,list)):
+        for item in body if isinstance(body,list) else [body]:
+            if not isinstance(item,dict):continue
+            for key in ("captchaRequired","captcha_required","challengeRequired","blocked"):
+                if item.get(key) is True:return "CHALLENGE_JSON"
+            for key in ("error","errors","message","errorMessage","code"):
+                if key in item and CHALLENGE_TEXT.search(json.dumps(item[key],ensure_ascii=False)):
+                    return "CHALLENGE_JSON"
     return None
+
+def rendered_reason(page):
+    """Inspect the actual rendered page, not HTML source or hidden placeholder IDs."""
+    checked=0
+    for frame in page.frames:
+        u=urlsplit(frame.url)
+        if u.hostname!=HOST:continue
+        if CHALLENGE_PATH.search(u.path):return "CHALLENGE_PATH"
+        body=frame.locator("body")
+        # If the visible document cannot be read, report a technical error, not a restriction.
+        # Do not allow a write based on an unreadable document.
+        text=body.inner_text(timeout=2000)
+        checked+=1
+        if CHALLENGE_TEXT.search(text):return "VISIBLE_RESTRICTION"
+        for node in frame.locator('iframe[src],form[action]').all():
+            if not node.is_visible():continue
+            value=node.get_attribute("src") or node.get_attribute("action") or ""
+            if re.search(r"(?:captcha|challenge)",value,re.I):return "VISIBLE_CHALLENGE_FORM"
+    if not checked:raise RuntimeError("No scoped rendered frame to verify")
+    return None
+
+def capture_restriction(page,reason,evidence_dir=None):
+    """Save only local evidence; never upload page contents or screenshots automatically."""
+    if urlsplit(page.url).hostname!=HOST or PRIVATE.search(urlsplit(page.url).path):
+        return None
+    directory=Path(evidence_dir) if evidence_dir else ROOT/"data"/"restriction-evidence"
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    stamp=datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    dest=directory/(stamp+"-"+reason+".png")
+    try:
+        page.screenshot(path=str(dest),timeout=4000)
+        os.chmod(dest,0o600)
+        emit("SCREEN_EVIDENCE",reason=reason,path=str(dest))
+        return dest
+    except Exception as exc:
+        emit("SCREEN_EVIDENCE_ERROR",reason=reason,type=type(exc).__name__)
+        return None
+
 def self_test():
     u="https://"+HOST+"/restaurant/list"
     for code in (401,403,404,429,500,503):
         assert stop_reason(code,u,"document")=="HTTP_"+str(code)
-    assert stop_reason(200,u,"document","<h1>자동입력 방지</h1>")=="CHALLENGE_BODY"
-    assert stop_reason(200,u,"document",'<iframe src="/captcha/check"></iframe>')=="CHALLENGE_BODY"
-    assert stop_reason(200,u,"document",'<iframe id="captcha-placeholder" style="display:none"></iframe>')=="CHALLENGE_FORM_UNVERIFIED"
-    assert stop_reason(200,u,"document",'<input id="captcha" name="challenge">')=="CHALLENGE_FORM_UNVERIFIED"
-    assert stop_reason(200,u,"document",'<form action="/challenge"><h1>보안 확인: 자동입력 방지</h1></form>')=="CHALLENGE_BODY"
+    assert stop_reason(200,u,"document",'<iframe id="captcha-placeholder" style="display:none"></iframe>') is None
+    assert stop_reason(200,u,"document","<h1>자동입력 방지</h1>") is None
     assert stop_reason(200,u,"xhr",{"captchaRequired":True})=="CHALLENGE_JSON"
     assert stop_reason(200,u,"xhr",{"errors":[{"message":"Access denied"}]})=="CHALLENGE_JSON"
     assert stop_reason(200,"https://"+HOST+"/captcha/check","document")=="CHALLENGE_PATH"
-    assert stop_reason(200,u,"document","<script>captchaLib()</script><h1>음식점</h1>") is None
     assert stop_reason(200,u,"xhr",{"data":{"placeList":[]}}) is None
     assert stop_reason(404,"https://example.com/a","document") is None
-    print("STOP_TEST_OK: HTTP, challenge URL, JSON, body, and unverified form evidence",flush=True)
+    class Node:
+        def __init__(self,visible=False,value=""):self.visible=visible;self.value=value
+        def is_visible(self):return self.visible
+        def get_attribute(self,name):return self.value if name=="src" else None
+    class Body:
+        def __init__(self,text):self.text=text
+        def inner_text(self,timeout):return self.text
+    class Nodes:
+        def __init__(self,nodes):self.nodes=nodes
+        def all(self):return self.nodes
+    class Frame:
+        url=u
+        def __init__(self,text,nodes):self.text=text;self.nodes=nodes
+        def locator(self,selector):return Body(self.text) if selector=="body" else Nodes(self.nodes)
+    class Page:
+        def __init__(self,text,nodes):self.frames=[Frame(text,nodes)]
+    assert rendered_reason(Page("네이버 플레이스 음식점",[Node(False,"")])) is None
+    assert rendered_reason(Page("자동입력 방지",[]))=="VISIBLE_RESTRICTION"
+    assert rendered_reason(Page("음식점",[Node(True,"/captcha/check")]))=="VISIBLE_CHALLENGE_FORM"
+    assert rendered_reason(Page("음식점",[Node(False,"about:blank")])) is None
+    print("STOP_TEST_OK: actual HTTP, rendered page, active challenge, explicit JSON, hidden placeholder",flush=True)
 
 def emit(event,**kw):
     print(event+" "+json.dumps({"time":datetime.datetime.now(datetime.timezone.utc).isoformat(),**kw},ensure_ascii=False),flush=True)
@@ -102,8 +144,13 @@ def main():
                 if resp.status!=200:return
                 ctype=resp.headers.get("content-type","").lower()
                 if "html" in ctype or req.resource_type=="document":
-                    reason=stop_reason(resp.status,resp.url,req.resource_type,resp.text())
-                    if reason:halt(reason,resp.status)
+                    # Document rendering may still be in progress. Inspect again before any SQL write.
+                    if req.resource_type=="document":
+                        page=req.frame.page
+                        reason=rendered_reason(page)
+                        if reason:
+                            halt(reason,resp.status)
+                            capture_restriction(page,reason)
                     return
                 if "json" not in ctype:
                     emit("NON_JSON_RESPONSE",content_type=ctype.split(";")[0]);return
@@ -118,6 +165,13 @@ def main():
                     if clean:rows.append({"data":clean})
                 if not rows:
                     emit("JSON_NO_SUPPORTED_ROOT",entries=len(body) if isinstance(body,list) else 1);return
+                if stopped or STOP.exists():return
+                page=req.frame.page
+                reason=rendered_reason(page)
+                if reason:
+                    halt(reason,resp.status)
+                    capture_restriction(page,reason)
+                    return
                 if stopped or STOP.exists():return
                 counts["matched"]+=1
                 emit("JSON_MATCHED",entries=len(rows))
