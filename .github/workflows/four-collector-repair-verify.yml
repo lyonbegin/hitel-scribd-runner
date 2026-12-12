@@ -15,14 +15,11 @@ jobs:
         run: |
           python3 -u - <<'PY'
           import pathlib,re
-          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
-          for p in [root/'source/database-v1/worker-v3.py',root/'monitor-v1/place_detail_stream.py',root/'monitor-v1/place_recovery_launcher.py']:
-              ls=p.read_text().splitlines()
-              print('SOURCE',p.name)
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212'
+          for p in root.rglob('*.py'):
+              s=p.read_text(errors='replace');ls=s.splitlines()
               for i,line in enumerate(ls):
-                  if 'def resolve_detail_link' in line:
-                      for j in range(i,min(i+70,len(ls))):print(j+1,ls[j])
-                  if 'link=w.resolve_detail_link' in line:
-                      for j in range(max(i-8,0),min(i+30,len(ls))):print(j+1,ls[j])
-                  if p.name=='place_recovery_launcher.py' and re.search('source|worker|import|install\(',line,re.I):print(i+1,line[:200])
+                  if re.match(r'\s*def resolve_detail_link\(',line):
+                      print('SOURCE',p.relative_to(root))
+                      for j in range(i,min(i+65,len(ls))):print(j+1,ls[j])
           PY
