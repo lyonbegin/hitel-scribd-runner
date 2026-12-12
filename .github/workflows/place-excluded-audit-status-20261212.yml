@@ -1,0 +1,46 @@
+name: Read local excluded JSON audit progress and historical evidence
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-excluded-audit-status-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,sqlite3,collections,gzip,hashlib,time
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          base=root/'diagnostics/excluded-json-audit'
+          for _ in range(20):
+              dirs=sorted(base.glob('20*'))
+              if dirs and (dirs[-1]/'earlier_raw_inventory.json').exists():break
+              time.sleep(1)
+          assert dirs
+          d=dirs[-1];print('AUDIT_DIRECTORY',d)
+          print('STATUS',json.loads((d/'status.json').read_text()))
+          hist=json.loads((d/'historical_first_146_metadata.json').read_text())
+          print('HISTORICAL_146_METADATA',len(hist),'ROOTS',collections.Counter(tuple(x.get('roots',[])) for x in hist))
+          old=json.loads((d/'earlier_raw_inventory.json').read_text())
+          print('EARLIER_RAW_COUNT',len(old),'PLACEDETAIL_PATH_COUNT',sum(bool(x['place_detail_paths']) for x in old))
+          print('EARLIER_TYPES',collections.Counter(t for x in old for t in x['types']).most_common(50))
+          with sqlite3.connect((root/'database-v1/place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              start=hist[0]['time'];end=hist[-1]['time']
+              print('LEGACY_DB_ROWS_DURING_146',c.execute("select root,count(*) from capture_response where observed_at between ? and ? group by root",(start,end)).fetchall())
+          if (d/'index.jsonl').exists():
+              rows=[json.loads(x) for x in (d/'index.jsonl').read_text().splitlines() if x.strip()]
+              print('CAPTURED_TOTAL',len(rows),'EXCLUDED',sum(x['outcome']=='excluded' for x in rows))
+              print('EXCLUDED_NESTED_PLACEDETAIL',[(x['raw_file'],x['place_detail_paths']) for x in rows if x['outcome']=='excluded' and x['place_detail_paths']])
+              print('EXCLUDED_ROOT_TYPES',collections.Counter((tuple(x.get('roots',[])),tuple(sorted(x.get('types',{})))) for x in rows if x['outcome']=='excluded').most_common(20))
+              checks=0
+              for x in rows:
+                  raw=gzip.open(d/x['raw_file'],'rb').read()
+                  assert len(raw)==x['bytes'] and hashlib.sha256(raw).hexdigest()==x['sha256']
+                  checks+=1
+              print('RAW_SHA256_VERIFIED',checks)
+          PY
