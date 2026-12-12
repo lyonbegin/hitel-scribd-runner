@@ -25,7 +25,7 @@ function msg(s){$('warning').classList.remove('hide');$('warning').textContent=s
 async function getJSON(url,timeout=12000){const r=await fetch(url,{cache:'no-store',signal:AbortSignal.timeout(timeout)});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
 async function backup(){try{const d=await getJSON(raw+'?t='+Date.now());if(!latestSample||Date.parse(d.sampled_at)>=Date.parse(latestSample)){render(d);latestSample=d.sampled_at}msg('이전 자동 저장 스냅샷 · 실시간 응답이 아닙니다.')}catch{msg('상태 조회 불가')}}
 async function refresh(){if(busy)return;busy=true;const button=$('refresh');button.disabled=true;button.textContent='맥 조회 중…';msg('맥에서 네 수집기의 최신 상태를 조회하고 있습니다.');
-try{const config=await getJSON(endpointConfig+'?t='+Date.now());const endpoint=new URL(config.url);if(endpoint.protocol!=='https:'||!endpoint.hostname.endsWith('.trycloudflare.com')||endpoint.username||endpoint.password)throw Error('INVALID_ENDPOINT');
+try{const config=await getJSON(endpointConfig+'?t='+Date.now());const endpoint=new URL(config.url);if(endpoint.protocol!=='https:'||!(endpoint.hostname.endsWith('.trycloudflare.com')||endpoint.hostname.endsWith('.ts.net'))||endpoint.username||endpoint.password)throw Error('INVALID_ENDPOINT');
 const rid=crypto.randomUUID();const r=await fetch(endpoint.origin+'/api/status?request_id='+encodeURIComponent(rid),{cache:'no-store',signal:AbortSignal.timeout(65000)});if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();
 if(d.schema!==1||d.request_id!==rid||!Array.isArray(d.projects)||d.projects.map(p=>p.id).sort().join(',')!=='kyobo,land,place,scribd'||!Number.isFinite(Date.parse(d.sampled_at)))throw Error('응답 불일치');
 render(d);latestSample=d.sampled_at;$('time').textContent='맥 실시간 조회 완료: '+fmtTime(d.sampled_at)+' (KST) · 요청 '+rid.slice(0,8);
