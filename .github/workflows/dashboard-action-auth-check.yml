@@ -25,3 +25,15 @@ jobs:
                       print('GH_WORKFLOW_READABLE',q.returncode==0)
               except subprocess.TimeoutExpired:print('GH_CHECK_TIMEOUT')
           PY
+      - name: Inspect pre-existing noninteractive GitHub credential availability
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          print('GITHUB_CREDENTIAL_ENV_PRESENT', any(bool(os.environ.get(k)) for k in ('GH_TOKEN','GITHUB_TOKEN','GH_ENTERPRISE_TOKEN')))
+          env=dict(os.environ,GIT_TERMINAL_PROMPT='0',GIT_ASKPASS='/usr/bin/false',SSH_ASKPASS='/usr/bin/false')
+          try:
+              x=subprocess.run(['git','credential','fill'],input='protocol=https\nhost=github.com\n\n',text=True,capture_output=True,env=env,timeout=12)
+              fields=dict(line.split('=',1) for line in x.stdout.splitlines() if '=' in line)
+              print('EXISTING_GITHUB_CREDENTIAL_AVAILABLE', bool(fields.get('password')) and x.returncode==0)
+          except subprocess.TimeoutExpired:print('CREDENTIAL_CHECK_TIMEOUT')
+          PY
