@@ -52,12 +52,24 @@ jobs:
                   samples[key]=(score,dict(db_entity_id=entity,frame_id=frame,identity_state=state,request_ids=json.loads(rids or '[]'),response_entity_ids=json.loads(eids or '[]'),operation=op,root=rootname,structure=info,payload=clean(v)))
           print('DETAIL_CLASSES',[(op,rootname,list(keys),n) for (op,rootname,keys),n in groups.most_common()])
           print('BODY_ENTITY_ID_COUNT',embedded_id_count,'CORE_FIELD_COUNT',core_count)
+          print('SPORTS_ITEMS_DISTRIBUTION',collections.Counter(len((json.loads(x[-1]).get('sports') or {}).get('items') or []) for x in rows))
           for score,sample in samples.values():print('DETAIL_SAMPLE',json.dumps(sample,ensure_ascii=False)[:9000])
           # Compare the actual list payload structure from the existing database, without disclosing business data.
           with sqlite3.connect((root/'database-v1/place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
-              for name,payload in c.execute("select root,public_payload_json from capture_response where root like '%business%' or root like '%search%' order by response_id desc limit 8"):
+              print('LEGACY_ROOTS',c.execute('select root,count(*) from capture_response group by root').fetchall())
+              for name,payload in c.execute("select root,public_payload_json from capture_response where public_payload_json like '%businesses%' order by response_id desc limit 5"):
                   try:
                       v=json.loads(payload);info=inspect_body(v)
                       print('LIST_SHAPE',name,'root_fields',info['root_fields'],'id_paths',info['id_paths'][:6],'core_paths',info['core_paths'][:20])
+                      def find_lists(x,p='
+                  except (ValueError,TypeError):pass
+          PY
+):
+                          if isinstance(x,dict):
+                              for k,a in x.items():find_lists(a,p+'.'+k)
+                          elif isinstance(x,list):
+                              b=[a for a in x if isinstance(a,dict) and (a.get('id') or a.get('placeId') or a.get('businessId'))]
+                              if len(b)>1:print('MULTIPLE_ENTITY_ARRAY',p,'count',len(b),'first_item_fields',sorted(b[0]),'ids',[str(a.get('id') or a.get('placeId') or a.get('businessId')) for a in b[:5]])
+                      find_lists(v)
                   except (ValueError,TypeError):pass
           PY
