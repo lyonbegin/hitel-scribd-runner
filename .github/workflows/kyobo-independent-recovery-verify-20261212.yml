@@ -1,0 +1,46 @@
+name: Verify actual independent Kyobo and Scribd restart and progress
+on:
+  push:
+    branches: [feature/kyobo-imac-runner-20261204]
+    paths: [.github/workflows/kyobo-independent-recovery-verify-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-kyobo-mac
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-kyobo-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-Kyobo-Mac
+          "$HOME/HITEL-Kyobo-mac/.venv/bin/python" -u - <<'PY'
+          import json,os,sqlite3,subprocess,datetime,socket
+          from pathlib import Path
+          r=Path.home()/'HITEL-Kyobo-mac';d=r/'domestic-db';m=r/'recovery-v1'
+          for label in ('com.hitel.kyobo.independent-recovery-v1','com.hitel.kyobo.catalog-collector-v3','com.hitel.kyobo.ddg-search-v1','com.hitel.kyobo.progress-watchdog','com.hitel.kyobo.sql-maintenance-v2'):
+              x=subprocess.run(['launchctl','print','gui/'+str(os.getuid())+'/'+label],text=True,capture_output=True)
+              print('SERVICE',label,x.returncode,*[l.strip() for l in x.stdout.splitlines() if any(k in l for k in ('state =','pid =','runs =','last exit code','last terminating signal'))])
+          try:
+              with socket.create_connection(('127.0.0.1',9888),timeout=2):print('CDP_9888','READY')
+          except OSError as e:print('CDP_9888','UNAVAILABLE',type(e).__name__)
+          for p in (m/'supervisor-state.json',d/'collector-status.json',d/'ddg-search-status.json',d/'access-stop.json',d/'ddg-search-stop.json',d/'technical-stop-v4.json'):
+              if p.exists():print('STATUS',p.name,p.read_text()[:2600])
+          for p in (m/'recovery-events.jsonl',m/'supervisor.stderr.log',d/'collector-v4.stderr.log',d/'collector-v4.stdout.log',d/'ddg-search.stderr.log',d/'ddg-search.stdout.log'):
+              if p.exists():
+                  print('LOG',p.name,datetime.datetime.fromtimestamp(p.stat().st_mtime).isoformat())
+                  for line in p.read_text(errors='replace').splitlines()[-8:]:
+                      # Hide search terms and raw URLs from remote diagnostics.
+                      try:
+                          a=json.loads(line)
+                          print('LOG_EVENT',json.dumps({k:a[k] for k in ('time','event','reason','state','worker','result','consecutive','type') if k in a},ensure_ascii=False)[:500])
+                      except ValueError:print('LOG_TEXT',line.split(' at https:')[0][:220])
+          for n in ('kyobo','scribd'):
+              with sqlite3.connect((d/(n+'.sqlite3')).as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  print('LIVE_QUEUE',n,c.execute('SELECT status,count(*) FROM jobs GROUP BY status').fetchall())
+                  print('LAST_JOB_UPDATE',n,c.execute('SELECT max(updated_at) FROM jobs').fetchone()[0])
+                  print('COUNT',n,c.execute('SELECT count(*) FROM '+('books' if n=='kyobo' else 'candidates')).fetchone()[0])
+          PY
