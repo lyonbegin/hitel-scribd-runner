@@ -53,8 +53,10 @@ def main():
             raise SystemExit("STATUS_NOT_200")
         obs=importlib.util.spec_from_file_location("stop_guard",ROOT/"observe-public.py")
         guard=importlib.util.module_from_spec(obs);obs.loader.exec_module(guard)
-        reason=guard.stop_reason(200,page.url,"document",page.content())
-        if reason:raise SystemExit("PAGE_RESTRICTION "+reason)
+        reason=guard.stop_reason(200,page.url,"document") or guard.rendered_reason(page)
+        if reason:
+            guard.capture_restriction(page,reason)
+            raise SystemExit("PAGE_RESTRICTION "+reason)
         result=page.evaluate(JS)
     guarded()
     print("PUBLIC_LIST_SHAPE",json.dumps(result.get("metadata",[]),ensure_ascii=False),flush=True)
