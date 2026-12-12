@@ -1,0 +1,45 @@
+name: Verify stored legal dong names and scope call sites
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-seoul-name-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-recovery-dynamic-pagination-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import sqlite3, inspect, tempfile, re
+          from pathlib import Path
+          import windows_run as wr
+          home=Path.home()
+          p=home/'HITEL-NaverPlace-mac/database-v1/place-research-v1.sqlite3'
+          with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as c:
+              for t in ['region_observation','seoul_research_scope','seoul_research_region']:
+                  print('COLUMNS',t,c.execute('PRAGMA table_info('+t+')').fetchall())
+                  print('EXAMPLE',t,c.execute('SELECT * FROM '+t+' LIMIT 3').fetchall())
+                  print('COUNT',t,c.execute('SELECT count(*) FROM '+t).fetchone())
+              print('DISTRICT_COUNTS',c.execute('SELECT district_code,count(*) FROM seoul_research_region GROUP BY district_code').fetchall())
+              print('CATEGORY_COUNTS',c.execute('SELECT category,count(*) FROM seoul_research_scope GROUP BY category').fetchall())
+          with tempfile.TemporaryDirectory() as d:
+              m=wr.configure(Path(d)/'inspect.db')
+              for name in ('validate_region_job','recover_region_jobs'):
+                  print('FUNCTION',name,inspect.getsource(getattr(m,name)))
+              for name in ('configure','migrate_test_scope','run'):
+                  print('FUNCTION',name,inspect.getsource(getattr(wr,name)))
+              for file in Path(m.__file__).parent.glob('*.py'):
+                  for i,line in enumerate(file.read_text().splitlines(),1):
+                      if re.search(r'region\.(scope|key|seed|CATEGORIES|FIRST_DONGS)|ROUTES\[',line):print('CALL',file.name,i,line)
+          for f in (home/'HITEL-NaverPlace-mac/database-v1').glob('region-queue-v1.py.before*'):
+              print('OLD_QUEUE',f.name,f.read_text()[:10000])
+          PY
