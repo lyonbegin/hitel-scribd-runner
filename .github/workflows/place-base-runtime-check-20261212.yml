@@ -1,4 +1,4 @@
-name: Check recovered Place runtime and primary-detail module activation
+name: Read latest live primary detail DB and watchdog status
 on:
   push:
     branches: [fix/v13-mac-original-contract-20261212]
@@ -28,5 +28,12 @@ jobs:
                           if not any(x in l.lower() for x in ('token','authorization','password','cookie','secret')):print(l.strip()[:500])
           with sqlite3.connect((root/'detail-stream-v1/place-detail-stream.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
               print('BASE_TOTAL',c.execute('select count(*) from place_base_entity').fetchone()[0])
+              print('BASE_EVENTS',c.execute('select count(*) from base_event').fetchone()[0])
+              print('FRAGMENTS_TOTAL',c.execute('select count(*) from detail_event').fetchone()[0])
+              print('BASE_LATEST',c.execute("select entity_id,last_seen,json_extract(payload_json,'$.__typename'),json_extract(payload_json,'$.phone') is not null,json_extract(payload_json,'$.openingHours') is not null from place_base_entity order by last_seen desc limit 10").fetchall())
+              print('DB_INTEGRITY',c.execute('pragma quick_check').fetchone()[0])
+          with sqlite3.connect((root/'database-v1/place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True) as c:
+              print('TASK_STATES',c.execute('select state,count(*) from collection_task group by state').fetchall())
+              print('ACTIVE_SCOPE',c.execute("select task_id from collection_task where state='RUNNING'").fetchall())
           print('ACCESS_STOP_MARKER',(root/'database-v1/site-probe-stop.json').exists())
           PY
