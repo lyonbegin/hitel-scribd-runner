@@ -1,0 +1,103 @@
+name: Restore original V13 response pipeline and inspect existing PCMAP document metadata
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-v13-restore-response-evidence-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  restore:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Restore scoped V13 response pipeline without V14 DOM adapter
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          SRC="$ROOT/source-v13-pcmap-scope-20261212"
+          DST="$ROOT/source-v13-response-restored-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - "$SRC" "$DST" <<'PY'
+          import ast,hashlib,os,shutil,sys,tempfile
+          from pathlib import Path
+          src,dst=map(Path,sys.argv[1:])
+          assert not dst.exists()
+          with tempfile.TemporaryDirectory(dir=dst.parent) as t:
+              stage=Path(t)/"source";stage.mkdir()
+              rows=[line.split("  ",1) for line in (src/"SOURCE_SHA256.txt").read_text().splitlines()]
+              for h,rel in rows:
+                  p=src/rel
+                  assert hashlib.sha256(p.read_bytes()).hexdigest()==h,rel
+                  q=stage/rel;q.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,q)
+              shutil.copy2(src/"schema-only.sql",stage/"schema-only.sql")
+              # Retain original Browser.done, event projection, commit, detail and queue.
+              # Bind response provenance to the same request and original URL.
+              rel="database-v1/collector-windows-v5.py"
+              p=stage/rel;s=p.read_text()
+              anchor='            if not r or r.status!=200 or "json" not in r.headers.get("content-type","").lower():'
+              assert s.count(anchor)==1
+              s=s.replace(anchor,'''            if r and (urlsplit(r.url).hostname != u.hostname or r.url != req.url):
+                  json_diagnostic("TRACE_RESPONSE_ORIGIN_MISMATCH",phase=self.phase,**info)
+                  return
+          '''.rstrip()+'\n'+anchor,1)
+              anchor='        if u.path!="/graphql" or req.resource_type not in ("xhr","fetch"):'
+              assert s.count(anchor)==1
+              # Preserve original parser and metadata validation; distinguish a
+              # received HTML document from a genuine JSON response.
+              s=s.replace(anchor,'''        if req.resource_type == "document":
+              r=req.response()
+              if r and r.status==200:
+                  json_diagnostic("SCOPED_DOCUMENT_RECEIVED",phase=self.phase,host=u.hostname,content_type=str(r.headers.get("content-type","")).split(";")[0],**{"resource":"document"})
+          '''.rstrip()+'\n'+anchor,1)
+              compile(s,str(p),"exec")
+              p.write_text(s)
+              out=[]
+              for old,rel in rows:
+                  q=stage/rel
+                  compile(q.read_bytes(),str(q),"exec")
+                  out.append(hashlib.sha256(q.read_bytes()).hexdigest()+"  "+rel)
+              (stage/"SOURCE_SHA256.txt").write_text("\n".join(out)+"\n")
+              os.replace(stage,dst)
+          print("RESTORED_ORIGINAL_RESPONSE_PIPELINE",dst)
+          print("PATCHED_FILE database-v1/collector-windows-v5.py")
+          print("NO_V14_DOM_ADAPTER")
+          PY
+          cd "$DST"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u windows_run.py --self-test
+          "$PY" -u windows_run.py --browser-test
+          echo ORIGINAL_PIPELINE_REGRESSION_OK
+      - name: Read metadata only from an existing scoped browser document; no new requests
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" -u - <<'PY'
+          import json
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=10000)
+              pages=[pg for c in b.contexts for pg in c.pages if urlsplit(pg.url).scheme=="https" and urlsplit(pg.url).netloc=="pcmap.place.naver.com"]
+              print("PCMAP_OPEN_PAGES",len(pages))
+              if len(pages)!=1:raise RuntimeError("EXPECTED_ONE_SCOPED_PAGE")
+              pg=pages[0]
+              # Inspect published structured-data script metadata only. Never
+              # read account data, hidden JS globals, or cross-origin resources.
+              data=pg.evaluate("""() => ({
+                status: performance.getEntriesByType('navigation')[0]?.responseStatus ?? null,
+                path: location.pathname,
+                scripts: Array.from(document.querySelectorAll('script[type="application/json"],script[type="application/ld+json"]')).map(s=>({type:s.type,size:s.textContent.length,hasListRoot:/\\b(placeList|openingRestaurants|restaurants)\\b/.test(s.textContent),hasBusinesses:/\\bbusinesses\\b/.test(s.textContent)})),
+                denial: /자동입력 방지|비정상적인 접근|접근이 제한|접근이 차단|access denied/i.test(document.body?.innerText || '')
+              })""")
+              print("EXISTING_DOCUMENT_METADATA",json.dumps(data,ensure_ascii=False))
+              if data["denial"]:raise RuntimeError("VISIBLE_RESTRICTION")
+          print("NO_NEW_PROVIDER_REQUEST_OR_PRODUCTION_DB_WRITE")
+          PY
