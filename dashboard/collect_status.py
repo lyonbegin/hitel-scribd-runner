@@ -85,8 +85,15 @@ def land():
     detail_time=db_scalar(p/'naverland-research-v1.sqlite3',"select max(updated_at) from detail_task where status='COMPLETED'")
     list_time=db_scalar(p/'naverland-research-v1.sqlite3',"select max(captured_at) from response")
     warnings=[]
+    recent_detail=db_scalar(p/'naverland-research-v1.sqlite3',"select count(*) from detail_task where status='COMPLETED' and julianday(updated_at)>=julianday('now','-30 minutes')")
+    if isinstance(recent_detail,int):db['counts']['detail_recent_30m']=recent_detail
+    unresolved=sum(db.get('queues',{}).get('detail_task',{}).get(s,0) for s in ('PENDING','FAILED','SKIPPED'))
+    detail_stalled=bool(unresolved and (age(detail_time) is None or age(detail_time)>900 or (isinstance(recent_detail,int) and recent_detail<=1)))
     if age(detail_time) is not None and age(detail_time)>900 and sum(db.get('queues',{}).get('detail_task',{}).get(s,0) for s in ('PENDING','FAILED','SKIPPED')):warnings.append('상세 데이터 정체: 마지막 저장 후 15분 이상 경과')
-    return {'health':health(w,[sv['collector']],(p/'collector-stop.json').exists()),'worker':w,'watchdog':wd,'services':sv,'database':db,'recovery':{'decision':enum(r.get('decision')),'result':enum((r.get('last_result') or {}).get('result')),'recent_technical_faults':len(r.get('fault_streak') or [])},'progress':[{'metric':'detail_observation','last_increase_at':detail_time},{'metric':'listing_observation','last_increase_at':list_time}],'warnings':warnings}
+    if detail_stalled and not warnings:warnings.append('상세 수집 저속: 최근 30분 '+str(recent_detail)+'건 · 미완료 '+str(unresolved)+'건')
+    current_health=health(w,[sv['collector']],(p/'collector-stop.json').exists())
+    if detail_stalled and current_health in ('RUNNING','IDLE'):current_health='DEGRADED'
+    return {'health':current_health,'worker':w,'watchdog':wd,'services':sv,'database':db,'recovery':{'decision':enum(r.get('decision')),'result':enum((r.get('last_result') or {}).get('result')),'recent_technical_faults':len(r.get('fault_streak') or [])},'progress':[{'metric':'detail_observation','last_increase_at':detail_time},{'metric':'listing_observation','last_increase_at':list_time}],'warnings':warnings}
 def place():
     p=HOME/'HITEL-NaverPlace-9999'; b=p/'database-v1'; m=read(p/'monitor-v1/status.json')
     w=beat(read(b/'collector-heartbeat.json')); wd=beat(m)
@@ -102,9 +109,19 @@ def place():
     if stream.get('counts',{}).get('BASE_SNAPSHOT_READ_ERROR',0):warnings.append('기본 데이터 읽기 오류 누적: '+str(stream['counts']['BASE_SNAPSHOT_READ_ERROR']))
     if stream.get('counts',{}).get('RESPONSE_ERROR',0):warnings.append('응답 오류 누적: '+str(stream['counts']['RESPONSE_ERROR']))
     rec=recovery(read(p/'monitor-v1/recovery-state.json'))
+    detail_db=p/'detail-stream-v1/place-detail-stream.sqlite3'
+    detail_time=db_scalar(detail_db,'select max(observed_at) from detail_event')
+    base_time=db_scalar(detail_db,'select max(observed_at) from base_event')
+    recent_detail=db_scalar(detail_db,"select count(*) from detail_event where julianday(observed_at)>=julianday('now','-30 minutes')")
+    if isinstance(recent_detail,int):db['counts']['detail_recent_30m']=recent_detail
+    detail_pending=sum(db.get('queues',{}).get('place_detail_task',{}).get(s,0) for s in ('PENDING','PARTIAL','FAILED'))
+    detail_stalled=bool(detail_pending and (age(detail_time) is None or age(detail_time)>900))
+    if detail_stalled:warnings.append('상세 데이터 정체: 마지막 전체 상세 저장 '+str(age(detail_time)//60 if age(detail_time) is not None else '미확인')+'분 전 · 미완료 '+str(detail_pending)+'건')
+    if sc.get('RESPONSE_NO_DETAIL',0) and not sc.get('ENTITY_STORED',0):warnings.append('현재 실행에서 전체 상세 엔티티 없는 응답 '+str(sc['RESPONSE_NO_DETAIL'])+'건')
     current_health=health(actual,[sv['legacy_collector']],m.get('access_stop') is True)
+    if detail_stalled and current_health in ('RUNNING','IDLE'):current_health='DEGRADED'
     if current_health in ('STOPPED','STALE','UNKNOWN') and rec.get('phase')=='RECOVERY_STARTED':current_health='RECOVERING'
-    return {'warnings':warnings,'health':current_health,'worker':actual,'legacy_worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
+    return {'warnings':warnings,'health':current_health,'worker':actual,'legacy_worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'progress':[{'metric':'stored_detail_event','last_increase_at':detail_time},{'metric':'stored_base_event','last_increase_at':base_time}],'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
 def kyobo():
     p=HOME/'HITEL-Kyobo-mac'; b=p/'domestic-db'; j=read(b/'collector-status.json')
     w=beat(j); wd=beat(read(p/'recovery-v1/supervisor-state.json'))
