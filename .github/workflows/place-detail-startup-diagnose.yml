@@ -1,0 +1,43 @@
+name: Diagnose Place startup without native detail requests
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-detail-startup-diagnose.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Check owned process state, recent task events and protective markers
+        run: |
+          python3 - <<'PY'
+          import pathlib,json,sqlite3,collections,re,subprocess,datetime
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; b=root/'database-v1'; m=root/'monitor-v1'
+          def safe(x):
+              x=re.sub(r'https?://[^\s]+','[URL]',str(x or ''));x=re.sub(r'\b\d{7,}\b','[ID]',x)
+              return x[:180]
+          print('ACCESS_STOP_PRESENT',(b/'site-probe-stop.json').exists())
+          for p in (m/'recovery-state.json',m/'status.json',root/'detail-stream-v1/status.json',b/'collector-heartbeat.json'):
+              try:o=json.loads(p.read_text())
+              except Exception:continue
+              print('STATE',str(p.relative_to(root)),{k:o.get(k) for k in ('time','timestamp','pid','monitor_pid','state','phase','reason','health','error','counts','queue') if k in o})
+          with sqlite3.connect((b/'place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=4) as c:
+              print('TASK_LATEST',[(x,safe(e),t) for x,e,t in c.execute('select state,last_error,updated_at from collection_task order by updated_at desc limit 8')])
+          for folder in (m,b,root/'detail-stream-v1'):
+              for p in folder.glob('*'):
+                  if not p.is_file() or p.suffix not in ('.log','.jsonl') or p.stat().st_size==0:continue
+                  events=[]
+                  with p.open('rb') as f:
+                      f.seek(max(0,p.stat().st_size-150000));s=f.read().decode(errors='replace')
+                  for line in s.splitlines():
+                      try:o=json.loads(line)
+                      except Exception:
+                          if any(x in line for x in ('Traceback','Error','Exception','Timeout','ACCESS_STOP')):events.append(('MESSAGE',safe(line)))
+                          continue
+                      if not isinstance(o,dict):continue
+                      event=o.get('event') or o.get('stage') or o.get('state')
+                      if event:events.append((o.get('time') or o.get('timestamp'),event,safe(o.get('reason') or o.get('error') or o.get('error_code') or '')))
+                  if events:print('RECENT_LOG',str(p.relative_to(root)),events[-18:])
+          PY
