@@ -1,0 +1,44 @@
+name: NaverLand recovery policy and remaining native queue preflight
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-recovery-policy-preflight-20261212.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import ast,json,sqlite3,re,datetime
+          from pathlib import Path
+          from urllib.request import urlopen,Request
+          from urllib.robotparser import RobotFileParser
+          h=Path.home();d=h/'HITEL-NaverLand/database-v1';s=(d/'collector-v1.py').read_text();t=ast.parse(s)
+          for n in ast.walk(t):
+              if isinstance(n,ast.FunctionDef) and n.name in ('route','on_response','open','open_complex','check','detail'):
+                  print('NATIVE_METHOD',n.name,ast.get_source_segment(s,n)[:5000])
+          with sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              print('REMAINING_NATIVE_SCOPES',c.execute("SELECT t.category,count(DISTINCT t.task_id),count(DISTINCT o.article_no) FROM capture_task t JOIN response r ON t.region_code=r.region_code AND t.category=r.category JOIN listing_observation o USING(response_id) JOIN detail_task d ON d.article_no=o.article_no WHERE t.status='PARTIAL' AND t.attempt_count<3 AND d.status='PENDING' AND r.http_status=200 GROUP BY t.category").fetchall())
+              print('PENDING_DETAILS',c.execute("SELECT count(*) FROM detail_task WHERE status='PENDING'").fetchone()[0])
+          for r in (h/'HITEL-NaverLand-mac',h/'HITEL-NaverLand',h/'Library/Application Support/Google/Chrome'):
+              if r.exists():
+                  for p in r.iterdir():
+                      if '9777' in p.name or ('naverland' in p.name.lower() and 'profile' in p.name.lower()):print('EXISTING_PROFILE',p,p.is_dir())
+          for p in (h/'HITEL-NaverLand-mac/run_local.sh',):
+              print('START_SCRIPT',p.read_text()[:1000])
+          # One policy retrieval; no catalog/detail request.
+          try:
+              u='https://new.land.naver.com/robots.txt'
+              with urlopen(Request(u,headers={'User-Agent':'HITELResearchBot/1.0'}),timeout=20) as response:
+                  raw=response.read(131073).decode('utf-8','replace')
+                  print('ROBOTS_HTTP',response.status,response.geturl(),'RULES',raw[:6000])
+                  rp=RobotFileParser();rp.parse(raw.splitlines())
+                  print('ROBOTS_PUBLIC_UI_ALLOWED',rp.can_fetch('HITELResearchBot','https://new.land.naver.com/'))
+          except Exception as e:print('ROBOTS_UNAVAILABLE',type(e).__name__,str(e)[:150])
+          PY
