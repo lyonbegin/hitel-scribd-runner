@@ -1,0 +1,36 @@
+name: Locate original NaverLand 9777 browser and resumable native scopes
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-original-resume-preflight-20261212.yml]
+permissions: {}
+jobs:
+  preflight:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import os,sqlite3,hashlib,json
+          from pathlib import Path
+          h=Path.home();r=h/'HITEL-NaverLand';d=r/'database-v1'
+          print('ORIGINAL_HASH',hashlib.sha256((d/'collector-v1.py').read_bytes()).hexdigest())
+          for root in (h,h/'Library/Application Support',h/'Library/Application Support/Google',h/'HITEL-NaverLand',h/'HITEL-NaverLand-mac',Path('/tmp')):
+              if not root.exists():continue
+              for p in root.iterdir():
+                  if p.is_dir() and any(k in p.name.lower() for k in ('9777','naverland','naver-land','land-chrome','land_profile','chrome-land')):
+                      print('CANDIDATE_DIR',p,'existing_chrome_profile',(p/'Local State').exists(),(p/'Default').exists())
+                      for q in p.iterdir():
+                          if q.is_dir() and any(k in q.name.lower() for k in ('chrome','profile','9777')):
+                              print('CANDIDATE_SUBDIR',q,'existing_chrome_profile',(q/'Local State').exists(),(q/'Default').exists())
+          with sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              q="""SELECT t.task_id,t.category,count(DISTINCT o.article_no) FROM capture_task t JOIN response r ON t.region_code=r.region_code AND t.category=r.category JOIN listing_observation o USING(response_id) JOIN detail_task d ON d.article_no=o.article_no WHERE t.status='PARTIAL' AND t.last_error IS NULL AND t.attempt_count<3 AND d.status='PENDING' AND r.http_status=200 GROUP BY t.task_id,t.category ORDER BY t.task_id"""
+              rows=c.execute(q).fetchall()
+              print('RESUMABLE_NATIVE_SCOPES',len(rows),json.dumps(rows,ensure_ascii=False))
+              print('PENDING_SCOPE_COUNT',c.execute("SELECT count(*) FROM capture_task WHERE status='PENDING'").fetchone()[0])
+          print('STOP_PRESENT',(d/'collector-stop.json').exists())
+          PY
