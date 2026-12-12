@@ -1,0 +1,30 @@
+name: Mac V13 original CDP connection and status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-v13-native-attach-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  attach:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Run exact installed native CDP attachment
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          SRC="$HOME/HITEL-NaverPlace-9999/source-v13-ccf055c6b23a"
+          DB="$HOME/HITEL-NaverPlace-9999/database-v1/place-research-v1.sqlite3"
+          cd "$SRC"
+          date '+MAC_TIME %Y-%m-%d %H:%M:%S %z'
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u cdp_attach.py --cdp-port 9566
+          "$PY" -u windows_run.py --status --db "$DB"
+          echo ORIGINAL_V13_NATIVE_ATTACH_COMPLETE
+          echo NO_NEW_PROVIDER_REQUESTS
