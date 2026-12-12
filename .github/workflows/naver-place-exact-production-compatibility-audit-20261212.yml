@@ -1,0 +1,39 @@
+name: Verify exact original runner and existing Seoul queue compatibility
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-exact-production-compatibility-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          from pathlib import Path
+          import ast,inspect,sqlite3
+          import windows_run as w
+          root=Path.home()/'HITEL-NaverPlace-9999'
+          for name in ('configure','migrate_test_scope','run','task','detail_page','writer_lock','connect'):
+              f=getattr(w,name)
+              print('FUNCTION',name,inspect.getsource(f))
+          p=root/'source-v13-seoul-map-shell-native-20261212/database-v1/region-queue-v1.py'
+          s=p.read_text();t=ast.parse(s)
+          for n in t.body:
+              if isinstance(n,ast.FunctionDef) and n.name in ('scope','key','seed','claim','fail','complete_page','metrics'):
+                  print('QUEUE_FUNCTION',n.name,ast.get_source_segment(s,n))
+          db=root/'database-v1/place-research-v1.sqlite3'
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              print('PRODUCTION_STATUS',c.execute('SELECT state,count(*) FROM collection_task GROUP BY state').fetchall())
+              print('SCOPE_CAPS',c.execute("SELECT json_extract(scope_json,'$.max_results'),count(*) FROM collection_task GROUP BY 1").fetchall())
+              print('NEXT_PENDING',c.execute("SELECT task_id,scope_json FROM collection_task WHERE kind='place_dong_test_v1' AND state='PENDING' ORDER BY attempt_count,task_id LIMIT 3").fetchall())
+          PY
