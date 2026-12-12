@@ -1,0 +1,57 @@
+name: Audit GraphQL operation and actual place identity association
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-graphql-association-audit-20261212.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-windows-exact-original-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,gzip,hashlib,inspect,collections,datetime
+          import windows_run as w, detail_public_v13 as p
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          print('UTC',datetime.datetime.now(datetime.timezone.utc).isoformat())
+          print('REQUEST_ID_RULE',inspect.getsource(p.request_id))
+          print('PARSER_RULE',inspect.getsource(p.project_batch))
+          for n in ('detail_page','detail_one','fixture_click_detail_page'):
+              fn=getattr(w,n)
+              print('FUNCTION',n)
+              for l in inspect.getsource(fn).splitlines():
+                  if any(k in l for k in ('PUBLIC_PAGE_NO_CLICK','public_v13.capture','link.click','POST_ONLY','verified_detail_events','break','resolve_detail_link','detail_one(','fixture_click')): print(l.strip())
+          for f in sorted((root/'diagnostics/detail-v1').glob('*/events.jsonl'))[-1:]:
+              es=[]
+              for line in f.read_text().splitlines():
+                  try:es.append(json.loads(line))
+                  except ValueError:pass
+              print('LOG_EVENTS',len(es))
+              a={}
+              for e in es:
+                  k=e.get('attempt_id'); typ=e['event']
+                  if typ=='ATTEMPT_START':a[k]={'pid':e.get('place_id'),'raw':[],'parsed':[],'failure':None}
+                  if k not in a:continue
+                  if typ=='DETAIL_RAW_JSON':
+                      obj=json.loads(gzip.decompress((f.parent/e['file']).read_bytes()))
+                      req=e.get('request_shape') or {};ops=req.get('first',[]) if req.get('type')=='list' else [req]
+                      info=[]
+                      for idx,el in enumerate(obj if isinstance(obj,list) else [obj]):
+                          if not isinstance(el,dict):continue
+                          operation=(ops[idx] if idx<len(ops) else {}).get('operationName')
+                          for key,v in (el.get('data') or {}).items() if isinstance(el.get('data'),dict) else []:
+                              rid=(v.get('id') or v.get('placeId')) if isinstance(v,dict) else None
+                              # Only public place IDs and root names; never profile content.
+                              info.append({'operation':operation,'root':key,'approved':key in p.ROOTS,'root_identity':str(rid) if key in p.ROOTS and rid is not None else None,'expected_identity_match':str(rid)==str(e['place_id']) if key in p.ROOTS and rid is not None else None})
+                      a[k]['raw'].extend(info)
+                  if typ=='PARSER_FINAL':a[k]['parsed'].extend(e.get('roots',[]))
+                  if typ=='DETAIL_PUBLIC_FAILED':a[k]['failure']=e.get('reason')
+              print('SAMPLE_FAILED',json.dumps([v for v in a.values() if v['pid']=='1557876737'],ensure_ascii=False))
+              print('SAMPLE_ACCEPTED',json.dumps([v for v in a.values() if v['parsed']][:4],ensure_ascii=False))
+              print('TOTAL',len(a),'accepted',sum(bool(v['parsed']) for v in a.values()),'failure',sum(bool(v['failure']) for v in a.values()))
+              print('APPROVED_ROOT_ID_MATCH',dict(collections.Counter((v['root'],str(v['expected_identity_match'])) for t in a.values() for v in t['raw'] if v['approved'])))
+          PY
