@@ -15,17 +15,17 @@ jobs:
         shell: bash
         run: |
           "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
-          import os,json,time,pathlib,sqlite3,collections,hashlib
+          import os,json,time,pathlib,sqlite3,collections,hashlib,datetime,bisect
           root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
           d=root/'detail-stream-v1'; db=d/'place-detail-stream.sqlite3'
-          for j in range(15):
+          for j in range(3):
               if (d/'status.json').exists() and db.exists():
                   try:
                       s=json.loads((d/'status.json').read_text())
                       with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=3) as c:
                           n=c.execute('select count(*) from detail_event').fetchone()[0]
                           print('OBSERVATION',j,s,'DB_EVENTS',n,flush=True)
-                          if n>0 and s['counts'].get('CLICK_SENT',0)>0:break
+                          if j==2:break
                   except (OSError,sqlite3.Error,ValueError) as e:print('OBSERVATION_WAIT',type(e).__name__)
               else:print('WAIT_STREAM',j,flush=True)
               time.sleep(5)
@@ -39,7 +39,22 @@ jobs:
           if (d/'events.jsonl').exists():
               data=[json.loads(x) for x in (d/'events.jsonl').read_text().splitlines() if x.strip()]
               print('EVENT_COUNTS',collections.Counter(x['event'] for x in data))
-              for r in data[-30:]:print('EVENT',r)
+              starts={x['request_id']:x for x in data if x['event']=='DETAIL_REQUEST_STARTED'}
+              terminal={x['request_id']:x for x in data if 'request_id' in x and x['event'] in ('RESPONSE_ENQUEUED','RESPONSE_ERROR')}
+              dt=lambda x:datetime.datetime.fromisoformat(x['time']).timestamp()
+              clicks=sorted(dt(x) for x in data if x['event']=='CLICK_SENT')
+              later=[(round(dt(x)-dt(starts[k]),2),x['event']) for k,x in terminal.items() if k in starts and bisect.bisect_right(clicks,dt(x))>bisect.bisect_right(clicks,dt(starts[k]))]
+              delays=[dt(x)-dt(starts[k]) for k,x in terminal.items() if k in starts and x['event']=='RESPONSE_ENQUEUED']
+              print('TIMING',{'responses_crossing_later_click':len(later),'pending_requests':len(set(starts)-set(terminal)),'max_response_seconds':round(max(delays),2) if delays else None,'late_examples':later[-10:]})
+              print('ERROR_REASONS',collections.Counter(x.get('reason') for x in data if x['event'] in ('RESPONSE_ERROR','CLICK_SKIPPED','WRITER_ERROR','OBSERVER_ERROR')))
+              for r in data[-12:]:print('EVENT',r)
+              for r in [x for x in data if x['event']=='ENTITY_STORED'][-8:]:print('STORED',r)
+          hb=root/'database-v1/collector-heartbeat.json'
+          if hb.exists():
+              h=json.loads(hb.read_text());print('COLLECTOR_HEARTBEAT',h)
+          with sqlite3.connect((root/'database-v1/place-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+              print('TASK_STATES',c.execute('select state,count(*) from collection_task group by state').fetchall())
+              print('ACTIVE_SCOPE',c.execute("select task_id from collection_task where state='RUNNING'").fetchall())
           src=root/'source-v13-windows-exact-original-20261212'
           for f in ['windows_run.py','detail_public_v13.py']:
               matches=list(src.rglob(f))
