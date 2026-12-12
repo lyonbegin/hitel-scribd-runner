@@ -13,7 +13,7 @@ def request_ids(op):
     return ids(v)|ids(v.get('input',{})) if isinstance(v,dict) else set()
 def frame_id(url):
     path=urlsplit(url).path
-    a=re.search(r'/(?:place|restaurant|hospital|beauty|hairshop|accommodation|cafe|bank|pharmacy|shopping|attraction|sports|school|pet|hotel)/([0-9]{4,20})(?:/|$)',path)
+    a=re.search(r'/[^/]+/([0-9]{4,20})(?:/|$)',path)
     return a.group(1) if a else None
 EXCLUDED={'user','myprofile','userprofile','reviewer','reviewerprofile','userprofileimg','profileimage','authorization','cookie','password','token','accesstoken','refreshtoken','advertisement','advertisements','advertising','ad','ads','banner','banners','housebanners','noticehousebanners','coupon','coupons','unifiedcoupons','navertalk'}
 def sanitize(x):
@@ -29,7 +29,6 @@ def extract(raw,ops,frame):
         if not isinstance(en,dict) or en.get('errors') or not isinstance(en.get('data'),dict):continue
         for root,obj in en['data'].items():
             if not isinstance(obj,dict) or obj.get('__typename')!='PlaceDetail':continue
-            if root not in ('business','placeDetail'):continue
             eids=ids(obj);rids=request_ids(op)
             if len(eids)>1 or len(rids)>1 or (eids and rids and eids!=rids) or (frame and eids and frame not in eids) or (frame and rids and frame not in rids):
                 identity=None;state='IDENTITY_CONFLICT'
@@ -46,8 +45,7 @@ class Stream:
         self.db=self.dir/'place-detail-stream.sqlite3';self.logfile=self.dir/'events.jsonl';self.status=self.dir/'status.json'
         self.q=queue.Queue(maxsize=1000);self.stop=object();self.stats=collections.Counter();self.lock=threading.Lock();self.failed=None
         self.worker=threading.Thread(target=self.work,daemon=True,name='place-detail-writer');self.worker.start()
-        self.ready=threading.Event() # separate startup check below
-        self.record('STREAM_START',pid=os.getpid())
+            self.record('STREAM_START',pid=os.getpid())
     def record(self,event,**kw):
         with self.lock:
             self.stats[event]+=1
@@ -181,7 +179,10 @@ def install(w,root,cadence=12.0):
             report=detail_page(c,m,g,frame,sid,1,ev)
         log('DETAIL_CLICKS_DISPATCHED',page_id=pg,**report)"""
     assert task.count(before)==1
-    task=task.replace(before,after)
+    task=task.replace(before,"        log('DETAIL_CLICKS_DISPATCHED',page_id=pg,**report)")
+    needle='        with stage("LIST_SQL_WRITE", rows=len(rows)):'
+    assert task.count(needle)==1
+    task=task.replace(needle,"        with stage('DETAIL_CLICK_PRODUCER'):\n            report=detail_page(c,m,g,frame,sid,1,ev)\n"+needle)
     run=inspect.getsource(w.run)
     start=run.index('        if jobs == 0:\n            candidates =')
     end=run.index('        i = 0',start)
