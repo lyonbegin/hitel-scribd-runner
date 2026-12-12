@@ -1,0 +1,46 @@
+name: Verify native pagination fix and fresh status
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/place-native-pagination-verify.yml']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  verify:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - name: Observe actual process, pagination events and detail storage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import pathlib,json,sqlite3,time,collections,urllib.request,os
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'; d=root/'detail-stream-v1'; m=root/'monitor-v1'; b=root/'database-v1'
+          def read(p):
+              try:return json.loads(p.read_text())
+              except Exception:return {}
+          def count(db,query):
+              with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:return c.execute(query).fetchone()[0]
+          for i in range(7):
+              st=read(d/'status.json'); rec=read(m/'recovery-state.json')
+              details=count(d/'place-detail-stream.sqlite3','select count(*) from detail_event')
+              bases=count(d/'place-detail-stream.sqlite3','select count(*) from base_event')
+              pages=count(b/'place-research-v1.sqlite3','select count(*) from search_page')
+              print('VERIFY',i,'PID',st.get('pid'),'RECOVERY',rec.get('phase'),'PAGES',pages,'DETAIL',details,'BASE',bases,'STREAM',st.get('counts'),flush=True)
+              if details>86 and st.get('pid')!=60998:break
+              if i<6:time.sleep(15)
+          ops=collections.Counter(); configured=False
+          for line in (d/'events.jsonl').open():
+              try:x=json.loads(line)
+              except Exception:continue
+              if x.get('time','')<'2026-12-12T15:22:45':continue
+              if x.get('event')=='PAGINATION_TIMEOUTS_CONFIGURED':configured=True
+              if x.get('event')=='DETAIL_REQUEST_STARTED':
+                  for op in x.get('operations',[]):ops[op]+=1
+          print('PAGINATION_CONFIGURED',configured,'NATIVE_OPERATIONS',ops.most_common(20))
+          uri='https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/workflows/collector-dashboard.yml/dispatches'
+          r=urllib.request.Request(uri,data=b'{"ref":"main","inputs":{}}',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','Content-Type':'application/json'},method='POST')
+          with urllib.request.urlopen(r,timeout=20) as response:print('FRESH_DASHBOARD_REQUEST',response.status)
+          PY
