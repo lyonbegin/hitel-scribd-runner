@@ -1,0 +1,27 @@
+name: Audit actual native pagination click contract
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-pagination-click-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-seoul-full-scope-20261212"
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import inspect
+          import windows_run as w
+          for name in ('eligible_page_controls','click_page','capture_list','reach_page','task','list_reasons','matching'):
+              print('FUNCTION',name)
+              print(inspect.getsource(getattr(w,name)))
+          PY
