@@ -1,0 +1,53 @@
+name: Install validated PlaceDetailBase collector and save actual observed primary detail
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-base-install-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  install:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        env:
+          GH_READ: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TEMP="$(mktemp -d)"
+          trap 'rm -rf "$TEMP"' EXIT
+          curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/place_detail_stream.py?ref=$GITHUB_SHA" > "$TEMP/place_detail_stream.py"
+          export PYTHONDONTWRITEBYTECODE=1
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$TEMP" <<'PY'
+          import sys,pathlib,sqlite3,json,os,shutil,hashlib,datetime,tempfile,time
+          src=pathlib.Path(sys.argv[1]);sys.path.insert(0,str(src))
+          import place_detail_stream as m
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          e={'id':'123456','__typename':'PlaceDetailBase','name':'fixture','address':'fixture','phone':None}
+          assert m.base_entity(e,'123456') and not m.base_entity(e,'123457')
+          assert not m.base_entity({'__typename':'PlaceDetail','sports':{'items':[]}},'123456')
+          assert not m.base_entity({'id':'123456','__typename':'PlaceDetailBase','name':'fixture'},'123456')
+          print('CLASSIFICATION_TEST_OK')
+          stream=m.Stream.__new__(m.Stream)
+          stream.record=lambda event,**kw:print('BASE_WRITE_EVENT',event,kw)
+          db=root/'detail-stream-v1/place-detail-stream.sqlite3'
+          proof=root/'diagnostics/detail-base-verified/1493388531.json'
+          v=json.loads(proof.read_text());assert m.base_entity(v,'1493388531')
+          with sqlite3.connect(db,timeout=15) as c:
+              m.Stream.schema(stream,c)
+              m.Stream.process(stream,c,{'kind':'base','entity':v,'frame_id':'1493388531','time':m.utc()})
+              print('BASE_DB_COUNT',c.execute('select count(*) from place_base_entity').fetchone()[0],'EVENT_COUNT',c.execute('select count(*) from base_event').fetchone()[0],'OLD_FRAGMENTS',c.execute('select count(*) from detail_event').fetchone()[0])
+              print('DB_CHECK',c.execute('pragma quick_check').fetchone()[0])
+          dest=root/'monitor-v1/place_detail_stream.py'
+          backup=dest.with_name(dest.name+'.before-base-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
+          shutil.copy2(dest,backup)
+          tmp=dest.with_suffix('.install.tmp');shutil.copy2(src/'place_detail_stream.py',tmp);os.chmod(tmp,0o600);os.replace(tmp,dest)
+          print('PERSISTENT_RECOVERY_MODULE_INSTALLED',hashlib.sha256(dest.read_bytes()).hexdigest())
+          # Check actual runtime status. No browser actions or restart here.
+          for f in [root/'detail-stream-v1/status.json',root/'monitor-v1/status.json',root/'monitor-v1/recovery-state.json']:
+              if f.exists():
+                  x=json.loads(f.read_text());print('STATE',f.name,{k:x.get(k) for k in ['time','timestamp','health','state','pid','phase','counts','reason','error'] if k in x})
+          print('ACCESS_STOP', (root/'database-v1/site-probe-stop.json').exists())
+          PY
