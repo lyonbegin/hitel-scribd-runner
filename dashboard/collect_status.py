@@ -94,7 +94,7 @@ def place():
     stream=read(p/'detail-stream-v1/status.json'); sw=beat(stream)
     actual=sw if sw['process_live'] and sw['age_seconds'] is not None and sw['age_seconds']<=300 else w
     db=dbread(b/'place-research-v1.sqlite3',['place_identity','capture_response','search_page','search_page_member','place_observation','detail_observation','region'],['capture_task','detail_task','search_task','list_task','task_queue','queue','collection_task','place_detail_task'])
-    stream_db=dbread(p/'detail-stream-v1/place-detail-stream.sqlite3',['place_entity','place_base_entity','detail_event','base_event','place_component'],[])
+    stream_db=dbread(p/'detail-stream-v1/place-detail-stream.sqlite3',['place_entity','place_base_entity','detail_event','base_event','place_component','excluded_response'],[])
     for key,val in stream_db.get('counts',{}).items():db['counts']['stored_'+key]=val
     warnings=[]
     if stream.get('counts',{}).get('BASE_SNAPSHOT_READ_ERROR',0):warnings.append('기본 데이터 읽기 오류 누적: '+str(stream['counts']['BASE_SNAPSHOT_READ_ERROR']))
