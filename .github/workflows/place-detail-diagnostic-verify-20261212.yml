@@ -16,7 +16,7 @@ jobs:
           import pathlib,json,time,gzip,hashlib,collections,datetime,sqlite3
           root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
           d=root/'diagnostics/detail-v1'
-          deadline=time.monotonic()+155
+          deadline=time.monotonic()+130
           events=[];p=None
           while time.monotonic()<deadline:
               files=sorted(d.glob('*/events.jsonl'),key=lambda v:v.stat().st_mtime,reverse=True)
@@ -26,7 +26,7 @@ jobs:
                       try:events.append(json.loads(l))
                       except ValueError:pass
                   n=collections.Counter(e.get('event') for e in events)
-                  if n['DETAIL_VERIFICATION_TIMEOUT'] or n['DETAIL_TRACE_PAGE_EXCEPTION'] or n['DETAIL_RAW_JSON']>=3:break
+                  if n['DETAIL_VERIFICATION_TIMEOUT'] or n['DETAIL_TRACE_PAGE_EXCEPTION'] or n['DETAIL_RAW_JSON']>=6:break
               time.sleep(4)
           if not p:print('NO_LIVE_DIAGNOSTIC_FILES_YET');raise SystemExit()
           print('LIVE_LOG_PATH',p)
