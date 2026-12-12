@@ -1,0 +1,177 @@
+name: V13 PCMAP-only source patch and offline regression
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-v13-pcmap-scope-test-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  test:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Derive scoped candidate from exact V13, retain original
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          SRC="$ROOT/source-v13-ccf055c6b23a"
+          DST="$ROOT/source-v13-pcmap-scope-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$SRC"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - "$SRC" "$DST" <<'PYCODE'
+          import hashlib, pathlib, shutil, sys, tempfile, os
+          src,dst=map(pathlib.Path,sys.argv[1:])
+          assert not dst.exists(),str(dst)
+          with tempfile.TemporaryDirectory(dir=dst.parent) as t:
+              stage=pathlib.Path(t)/'candidate';stage.mkdir()
+              rows=[x.split('  ',1) for x in (src/'SOURCE_SHA256.txt').read_text().splitlines()]
+              for digest,rel in rows:
+                  p=src/rel
+                  assert hashlib.sha256(p.read_bytes()).hexdigest()==digest
+                  q=stage/rel;q.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,q)
+              shutil.copy2(src/'schema-only.sql',stage/'schema-only.sql')
+              changed=set()
+              def edit(rel,fn):
+                  p=stage/rel;old=p.read_text();new=fn(old)
+                  assert new!=old,rel
+                  compile(new,str(p),'exec')
+                  p.write_text(new);changed.add(rel)
+              def replace(s,old,new):
+                  assert s.count(old)==1,repr(old)
+                  return s.replace(old,new,1)
+              def routes(s):
+                  return s+'''
+          # PCMAP-only navigation and collector scope. No new provider API requests.
+          import re
+          from urllib.parse import quote, urlsplit
+          HOST = 'pcmap.place.naver.com'
+          ROUTES = dict(OBSERVED_ROUTES, 음식점='/restaurant/list')
+          LIST_PATHS = frozenset(ROUTES.values())
+          DETAIL_PATH = re.compile(r'/(?:place|restaurant|accommodation)/[0-9]{4,20}(?:/home)?/?$')
+          def same_host(url):
+              try:
+                  u=urlsplit(url)
+                  return u.scheme=='https' and u.netloc.lower() in (HOST,HOST+':443')
+              except ValueError:
+                  return False
+          def document_allowed(url):
+              if not same_host(url):return False
+              path=urlsplit(url).path
+              return path in LIST_PATHS or bool(DETAIL_PATH.fullmatch(path))
+          def search_url(query, category):
+              if not query.strip() or category not in ROUTES:raise ValueError('UNKNOWN_SEARCH_SCOPE')
+              return 'https://'+HOST+ROUTES[category]+'?query='+quote(query,safe='')
+          def detail_url(pid):
+              if not re.fullmatch(r'[0-9]{4,20}',pid):raise ValueError('INVALID_PLACE_ID')
+              return 'https://'+HOST+'/place/'+pid+'/home'
+          def allow_request(url,resource_type):
+              if not same_host(url):return False
+              return resource_type!='document' or document_allowed(url)
+          def guard_page(page):
+              # Prevent out-of-scope requests at the page routing boundary. Response
+              # handlers independently reject off-host data; no redirects are replayed.
+              def route_request(route):
+                  if allow_request(route.request.url,route.request.resource_type):
+                      route.continue_()
+                  else:
+                      route.abort('blockedbyclient')
+              page.route('**/*',route_request)
+              return route_request
+          '''
+              edit('category_routes_v5.py',routes)
+              def runner(s):
+                  s=replace(s,'from category_routes_v5 import OBSERVED_ROUTES','from category_routes_v5 import OBSERVED_ROUTES, HOST, search_url, document_allowed, LIST_PATHS, guard_page')
+                  s=replace(s,"    f = page.frame(name='searchIframe')\n    return f if f and urlsplit(f.url).hostname == ('127.0.0.1' if fixture else 'pcmap.place.naver.com') else None","    if not fixture:\n        f=page.main_frame\n        return f if document_allowed(f.url) and urlsplit(f.url).path in LIST_PATHS else None\n    f = page.frame(name='searchIframe')\n    return f if f and urlsplit(f.url).hostname == '127.0.0.1' else None")
+                  s=replace(s,"        url = (fixture_base if fixture else 'https://map.naver.com') + '/p/search/' + quote(scope['query'], safe='')","        url = fixture_base + '/p/search/' + quote(scope['query'], safe='') if fixture else search_url(scope['query'],scope['category'])")
+                  s=replace(s,'        diagnostics = BrowserTrace(page, log, m.ALLOWED)','        if not fixture:\n            guard_page(page)\n        diagnostics = BrowserTrace(page, log, m.ALLOWED)')
+                  s=replace(s,"            log('NAVIGATION_HTTP', status=response.status if response else None, wait_until=\"commit\")","            log('NAVIGATION_HTTP', status=response.status if response else None, wait_until=\"commit\")\n            if not fixture and (response is None or response.status!=200 or not document_allowed(response.url)):\n                raise RuntimeError('PCMAP_DOCUMENT_NOT_CONFIRMED')")
+                  s=replace(s,'    """Use exact approved POST or ordinary public-page navigation, never DOM clicks."""','    """Only native responses of direct, scoped public detail navigation."""')
+                  s=replace(s,'    requests=post_v9.load_requests()','    requests={}  # No external descriptor or direct POST replay.')
+                  start=s.index("        current=g.page.frame(name='searchIframe')",s.index('def detail_page('))
+                  end=s.index('    outcomes=',start)
+                  s=s[:start]+s[end:]
+                  return s
+              edit('windows_run.py',runner)
+              def collector(s):
+                  return replace(s,'ALLOWED={"map.naver.com","pcmap.place.naver.com","pcmap-api.place.naver.com","porta.place.naver.com"}','ALLOWED={"pcmap.place.naver.com"}')
+              edit('database-v1/collector-windows-v5.py',collector)
+              def detail(s):
+                  s=replace(s,'from urllib.parse import urlsplit','from urllib.parse import urlsplit\nfrom category_routes_v5 import HOST, same_host, detail_url, guard_page, document_allowed')
+                  s=replace(s,"HOSTS={'map.naver.com','pcmap.place.naver.com','pcmap-api.place.naver.com'}","HOSTS={HOST}")
+                  s=replace(s,'    page=g.page.context.new_page();ctx=page.context','    page=g.page.context.new_page();ctx=page.context\n    guard_page(page)')
+                  s=replace(s,"u.hostname=='pcmap-api.place.naver.com'","same_host(req.url)")
+                  s=replace(s,"nav=page.goto('https://map.naver.com/p/entry/place/'+pid,wait_until='commit',timeout=15000)","nav=page.goto(detail_url(pid),wait_until='commit',timeout=15000)")
+                  s=replace(s,"if nav is None or nav.status!=200:raise RuntimeError('PUBLIC_DOCUMENT_NOT_200')","if nav is None or nav.status!=200 or not document_allowed(nav.url):raise RuntimeError('PUBLIC_DOCUMENT_NOT_200')")
+                  return s
+              edit('detail_public_v13.py',detail)
+              def attach(s):
+                  s=replace(s,'import argparse','import argparse\nfrom category_routes_v5 import document_allowed')
+                  s=replace(s,"if u.scheme == 'https' and u.hostname == 'map.naver.com' and u.port in (None, 443):","if document_allowed(page.url):")
+                  return s.replace('Naver Map tab','PCMAP public tab')
+              edit('cdp_attach.py',attach)
+              edit('test_cdp_attach.py',lambda s:s.replace('https://map.naver.com/p/','https://pcmap.place.naver.com/place/list').replace('https://map.naver.com.example.test/','https://pcmap.place.naver.com.example.test/place/list'))
+              new=[]
+              for old,rel in rows:
+                  p=stage/rel;h=hashlib.sha256(p.read_bytes()).hexdigest()
+                  assert (h!=old)==(rel in changed),rel
+                  compile(p.read_bytes(),str(p),'exec')
+                  new.append(h+'  '+rel)
+              (stage/'SOURCE_SHA256.txt').write_text('\n'.join(new)+'\n')
+              os.replace(stage,dst)
+              print('PATCH_INSTALLED',dst,flush=True)
+              print('CHANGED_FILES',sorted(changed),flush=True)
+              print('ORIGINAL_UNCHANGED',src,flush=True)
+          PYCODE
+          cd "$DST"
+          "$PY" -u windows_client.py verify-source
+      - name: Verify routes, request boundary, original SQLite and browser fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-pcmap-scope-20261212"
+          "$PY" -u - <<'PYCODE'
+          from urllib.parse import urlsplit,parse_qs
+          from types import SimpleNamespace as N
+          import category_routes_v5 as s
+          import windows_run as wr
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          assert len(s.ROUTES)==17 and len(s.LIST_PATHS)==11
+          for category,path in s.ROUTES.items():
+              for query in ('서울 종로구 가회동 '+category,'서울 강서구 마곡동 '+category):
+                  url=s.search_url(query,category)
+                  assert s.document_allowed(url) and urlsplit(url).path==path
+                  assert parse_qs(urlsplit(url).query)=={'query':[query]}
+          print('DIRECT_ROUTE_OK categories=17 paths=11 cases=34')
+          for url in ('https://map.naver.com/p/search/x','https://pcmap-api.place.naver.com/graphql','https://pcmap.place.naver.com.evil.example/place/list','https://pcmap.place.naver.com@evil.example/place/list','http://pcmap.place.naver.com/place/list','https://pcmap.place.naver.com:444/place/list'):
+              assert not s.allow_request(url,'document') and not s.allow_request(url,'fetch')
+          for url in ('https://pcmap.place.naver.com/login','https://pcmap.place.naver.com/captcha'):
+              assert not s.document_allowed(url)
+          assert s.document_allowed(s.detail_url('1234567890'))
+          assert s.document_allowed('https://pcmap.place.naver.com/accommodation/1234567890/home')
+          calls=[]
+          page=N(route=lambda pattern,callback:calls.append(callback))
+          handler=s.guard_page(page)
+          assert len(calls)==1 and calls[0] is handler
+          for url,kind,accepted in ((s.search_url('서울 호텔','호텔'),'document',True),(s.detail_url('1234567890'),'document',True),('https://pcmap-api.place.naver.com/graphql','fetch',False),('https://map.naver.com/p/','document',False),('https://pcmap.place.naver.com/login','document',False)):
+              result=[]
+              handler(N(request=N(url=url,resource_type=kind),continue_=lambda:result.append(True),abort=lambda reason:result.append(False)))
+              assert result==[accepted]
+          with TemporaryDirectory() as t:
+              m=wr.configure(Path(t)/'fixture.sqlite3')
+              assert m.ALLOWED=={s.HOST}
+          print('SINGLE_HOST_BOUNDARY_OK: URL, navigation and response filter; no provider traffic')
+          PYCODE
+          "$PY" -u test_cdp_attach.py
+          "$PY" -u windows_run.py --self-test
+          "$PY" -u windows_run.py --browser-test
+          "$PY" -u test_public_v13.py
+          echo SCOPED_OFFLINE_REGRESSION_COMPLETE
+          echo NO_LIVE_PROVIDER_REQUEST_OR_PRODUCTION_DB_WRITE
