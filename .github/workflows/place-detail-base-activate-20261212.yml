@@ -1,0 +1,75 @@
+name: Activate PlaceDetailBase module through existing Mac watchdog
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-base-activate-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  activate:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        env:
+          GH_READ: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TEMP="$(mktemp -d)"
+          trap 'rm -rf "$TEMP"' EXIT
+          for f in place_detail_stream.py place_watchdog_recovery.py; do
+            curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/$f?ref=$GITHUB_SHA" > "$TEMP/$f"
+          done
+          export PYTHONDONTWRITEBYTECODE=1
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - "$TEMP" <<'PY'
+          import sys,pathlib,os,sqlite3,json,hashlib,shutil,fcntl,time,datetime,subprocess
+          src=pathlib.Path(sys.argv[1]);sys.path.insert(0,str(src))
+          import place_detail_stream as m
+          import place_watchdog_recovery as r
+          for p in src.glob('*.py'):compile(p.read_text(),str(p),'exec')
+          assert m.base_entity({'id':'12345','name':'fixture','address':'fixture','__typename':'PlaceDetailBase'},'12345')
+          assert not m.base_entity({'id':'12345','name':'fixture','address':'fixture','__typename':'PlaceDetailBase'},'12346')
+          root=r.ROOT;out=r.OUT
+          assert not r.stop_marker(),'Explicit access stop is active; no restart'
+          label='com.hitel.naverplace.collection-watchdog-v1'
+          service=next((d+'/'+label for d in ('gui/'+str(os.getuid()),'user/'+str(os.getuid())) if subprocess.run(['launchctl','print',d+'/'+label],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0),None)
+          assert service
+          with (out/'recovery.lock').open('a+b') as lock:
+              deadline=time.monotonic()+75
+              while True:
+                  try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);break
+                  except BlockingIOError:
+                      if time.monotonic()>deadline:raise RuntimeError('Existing recovery still running')
+                      time.sleep(1)
+              assert not r.stop_marker()
+              state=r.read(root/'detail-stream-v1/status.json',{})
+              oldpid=state.get('pid');assert oldpid
+              print('BEFORE_ACTIVATION',state)
+              t=r.table()
+              if oldpid in t:assert r.collector_owned(oldpid,t),'Unverified existing process'
+              stamp=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
+              for f in ('place_detail_stream.py','place_watchdog_recovery.py'):
+                  dest=out/f
+                  shutil.copy2(dest,dest.with_name(f+'.before-base-activation-'+stamp))
+                  temp=dest.with_suffix('.install.tmp');shutil.copy2(src/f,temp);os.chmod(temp,0o600);os.replace(temp,dest)
+              sha=hashlib.sha256((out/'place_detail_stream.py').read_bytes()).hexdigest()
+              if not state.get('counts',{}).get('BASE_COLLECTION_ENABLED'):
+                  r.atomic(r.RESTART_REQUEST,{'pid':oldpid,'module_sha256':sha,'requested_at':r.utc(),'reason':'User authorized PlaceDetailBase activation'})
+                  print('PLANNED_RESTART_REQUEST',oldpid,sha)
+              else:print('BASE_ALREADY_ACTIVE',oldpid)
+              subprocess.run(['launchctl','kickstart','-k',service],check=True,timeout=20)
+          db=root/'detail-stream-v1/place-detail-stream.sqlite3'
+          for j in range(24):
+              time.sleep(5)
+              state=r.read(root/'detail-stream-v1/status.json',{})
+              recovery=r.read(r.STATE,{})
+              with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+                  n=c.execute('select count(*) from place_base_entity').fetchone()[0]
+              print('ACTIVATION_PROGRESS',j,'PID',state.get('pid'),'COUNTS',state.get('counts'),'RECOVERY',recovery.get('phase'),'BASE_TOTAL',n,flush=True)
+              if state.get('counts',{}).get('BASE_COLLECTION_ENABLED') and state.get('counts',{}).get('OBSERVER_READY') and n>1:
+                  print('LIVE_BASE_CAPTURE_CONFIRMED',state.get('pid'),n);break
+              if r.stop_marker():print('ACCESS_STOP_RESPECTED');break
+          print('FINAL_ACTIVATION_STATE',r.read(root/'detail-stream-v1/status.json',{}))
+          print('FINAL_RECOVERY_STATE',r.read(r.STATE,{}))
+          PY
