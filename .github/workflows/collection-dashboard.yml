@@ -1,0 +1,60 @@
+name: Four collectors dashboard
+on:
+  push:
+    branches: [main]
+    paths: [collection-dashboard/**, .github/workflows/collection-dashboard.yml]
+  workflow_dispatch:
+  schedule:
+    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
+permissions: {}
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner'
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    concurrency:
+      group: collection-dashboard-status
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Read all four monitors, publish aggregate status only
+        env:
+          STATUS_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          TEMP="$(mktemp -d)"
+          trap 'rm -rf "$TEMP"' EXIT
+          curl --fail --silent --show-error --max-time 25 -H "Authorization: Bearer $STATUS_TOKEN" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/collection-dashboard/read_status.py?ref=$GITHUB_SHA" > "$TEMP/read_status.py"
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u "$TEMP/read_status.py" --publish
+  deploy:
+    if: github.event_name == 'push' && github.repository == 'lyonbegin/hitel-scribd-runner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: collection-dashboard-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: collection-dashboard
+      - name: Prepare static web page
+        run: |
+          mkdir -p site
+          cp collection-dashboard/index.html site/index.html
+          touch site/.nojekyll
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
