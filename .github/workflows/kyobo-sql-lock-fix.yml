@@ -1,0 +1,82 @@
+name: Repair local SQL maintenance write-lock scope
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/kyobo-sql-lock-fix.yml]
+permissions:
+  contents: read
+jobs:
+  repair:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 5
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          python3 -u - <<'PY'
+          import pathlib,shutil,datetime,py_compile,hashlib,sqlite3,os
+          b=pathlib.Path.home()/'HITEL-Kyobo-mac/domestic-db'
+          p=b/'sql_maintenance_v2.py'
+          s=p.read_text()
+          before={n:hashlib.sha256((b/n).read_bytes()).hexdigest() for n in ('catalog_collector_v4.py','ddg_search_v2.py')}
+          def replace(old,new):
+              global s
+              assert s.count(old)==1, 'PATCH_ANCHOR_NOT_UNIQUE:'+old[:90]
+              s=s.replace(old,new)
+          replace('def upsert(db,jid,code,kind,page,state,evidence):','def upsert(db,plan,jid,code,kind,page,state,evidence):')
+          replace('    db.execute("INSERT INTO catalog_verification_jobs VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET state=excluded.state,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at",(jid,code,kind,page,state,raw,now()))','    plan.append((jid,code,kind,page,state,raw,now()))')
+          replace('    changes=0\n','    changes=0;plan=[]\n')
+          assert s.count('upsert(db,')==5
+          s=s.replace('changes+=upsert(db,','changes+=upsert(db,plan,')
+          replace('    db.execute("BEGIN IMMEDIATE")\n    try:','    # Read verification data before acquiring any write transaction.\n    try:')
+          replace('        db.commit()\n    except Exception:db.rollback();raise','''        if plan:
+                  db.executemany("INSERT INTO catalog_verification_jobs VALUES(?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET state=excluded.state,evidence_json=excluded.evidence_json,updated_at=excluded.updated_at",plan)
+              retry_local_lock(db,"job_id","failed")
+              db.commit()
+          except Exception:db.rollback();raise'''.replace('\n          except','\n    except').replace('\n              ','\n        ').replace('\n                  ','\n            '))
+          # Replace the expensive repeated all-books write loop with missing-link-only insertion.
+          old='''    sdb.execute("BEGIN IMMEDIATE")
+          try:
+              import schema_v1 as schema
+              for ident,title in db.execute("SELECT identity_key,title FROM books"):
+                  q,t=schema.title_key(title)
+                  sdb.execute("INSERT OR IGNORE INTO jobs(query_key,query,status) VALUES(?,?,'pending')",(q,t))
+                  sdb.execute("INSERT OR IGNORE INTO book_links VALUES(?,?,?)",(ident,q,title))
+              sdb.commit()
+          except Exception:sdb.rollback();raise'''
+          # YAML indentation strips ten spaces; construct exact original indentation explicitly.
+          old="    sdb.execute(\"BEGIN IMMEDIATE\")\n    try:\n        import schema_v1 as schema\n        for ident,title in db.execute(\"SELECT identity_key,title FROM books\"):\n            q,t=schema.title_key(title)\n            sdb.execute(\"INSERT OR IGNORE INTO jobs(query_key,query,status) VALUES(?,?,'pending')\",(q,t))\n            sdb.execute(\"INSERT OR IGNORE INTO book_links VALUES(?,?,?)\",(ident,q,title))\n        sdb.commit()\n    except Exception:sdb.rollback();raise"
+          new="    try:\n        import schema_v1 as schema\n        known={row[0] for row in sdb.execute('SELECT * FROM book_links')}\n        missing=[]\n        for ident,title in db.execute('SELECT identity_key,title FROM books'):\n            if ident in known:continue\n            q,t=schema.title_key(title);missing.append((ident,q,title,t))\n        for ident,q,title,t in missing:\n            sdb.execute(\"INSERT OR IGNORE INTO jobs(query_key,query,status) VALUES(?,?,'pending')\",(q,t))\n            sdb.execute('INSERT OR IGNORE INTO book_links VALUES(?,?,?)',(ident,q,title))\n        retry_local_lock(sdb,'query_key','partial')\n        sdb.commit()\n    except Exception:sdb.rollback();raise"
+          replace(old,new)
+          helper="""def retry_local_lock(c,key,old_status):
+              rows=c.execute(f"SELECT {key},attempts FROM jobs WHERE status=? AND last_error='database is locked' AND attempts<3 ORDER BY updated_at LIMIT 40",(old_status,)).fetchall()
+              for ident,attempts in rows:
+                  c.execute(f"INSERT INTO job_events({key},time_utc,event,detail_json) VALUES(?,?,?,?)",(ident,now(),'LOCAL_LOCK_REQUEUED',json.dumps({'prior_status':old_status,'prior_error':'database is locked','attempts':attempts})))
+                  c.execute(f"UPDATE jobs SET status='pending',updated_at=?,last_error=NULL WHERE {key}=? AND status=? AND last_error='database is locked'",(now(),ident,old_status))
+          """
+          replace('def reconcile(db,sdb):',helper+'def reconcile(db,sdb):')
+          replace('INTERVAL=15','INTERVAL=60')
+          replace('if time.monotonic()-last_beat>120:','if time.monotonic()-last_beat>300:')
+          # Compile before touching the running installation.
+          tmp=p.with_name('sql_maintenance_v2.candidate.py')
+          tmp.write_text(s);py_compile.compile(str(tmp),doraise=True)
+          backup=p.with_name('sql_maintenance_v2.before-lock-fix-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S')+'.py')
+          shutil.copy2(p,backup)
+          os.chmod(tmp,p.stat().st_mode & 0o777);tmp.replace(p)
+          print('MAINTENANCE_SOURCE_PATCHED',backup.name)
+          print('COLLECTOR_HASH_UNCHANGED',before=={n:hashlib.sha256((b/n).read_bytes()).hexdigest() for n in before})
+          PY
+          launchctl kickstart -k "gui/$(id -u)/com.hitel.kyobo.sql-maintenance-v2"
+          sleep 30
+          python3 -u - <<'PY'
+          import pathlib,json,sqlite3
+          b=pathlib.Path.home()/'HITEL-Kyobo-mac/domestic-db'
+          for file in ('maintenance-status.json','collector-status.json','ddg-search-status.json'):
+              j=json.loads((b/file).read_text())
+              print('STATE',file,{k:j[k] for k in ('time','heartbeat_utc','state','counts','processed') if k in j})
+          for file in ('kyobo.sqlite3','scribd.sqlite3'):
+              with sqlite3.connect((b/file).as_uri()+'?mode=ro',uri=True) as c:
+                  print('LOCK_FAILED',file,c.execute("SELECT status,count(*) FROM jobs WHERE last_error='database is locked' GROUP BY 1").fetchall())
+                  print('REQUEUED',file,c.execute("SELECT count(*) FROM job_events WHERE event='LOCAL_LOCK_REQUEUED'").fetchone())
+          PY
