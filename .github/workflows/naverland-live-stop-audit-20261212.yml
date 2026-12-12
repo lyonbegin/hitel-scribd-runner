@@ -14,44 +14,34 @@ jobs:
       - shell: bash
         run: |
           "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
-          import pathlib,os,json,subprocess,collections,datetime,re,sqlite3,plistlib
-          h=pathlib.Path.home()
-          roots=[h/'HITEL-NaverLand',h/'HITEL-NaverLand-mac']
-          def safe(s):
-              if re.search(r'(?i)(authorization|access.token|refresh.token|cookie|password|secret)',s):return '[credential-bearing line omitted]'
-              return s[:1600]
-          for root in roots:
-              if not root.exists():continue
-              print('ROOT',root)
-              for p in root.iterdir():print('ITEM',p.name)
-              found=[]
-              for d,dirs,files in os.walk(root):
-                  dirs[:]=[x for x in dirs if x not in ('.venv','.git','node_modules','Cache','GPUCache','blob_storage') and not x.startswith(('chrome','profile','backup'))]
-                  if len(pathlib.Path(d).relative_to(root).parts)>4:dirs[:]=[];continue
-                  for f in files:
-                      p=pathlib.Path(d)/f
-                      if re.search(r'(?i)(heartbeat|watchdog|guardian|status|progress|stop|recovery|collector|runner)',f) and p.suffix in ('.json','.jsonl','.log','.py','.sh','.sqlite3'):
-                          found.append(p)
-              found.sort(key=lambda p:p.stat().st_mtime,reverse=True)
-              for p in found[:45]:
-                  age=round(datetime.datetime.now().timestamp()-p.stat().st_mtime)
-                  print('FILE',p.relative_to(h),'AGE_SEC',age,'SIZE',p.stat().st_size)
-                  if p.suffix=='.json' and p.stat().st_size<100000:
-                      try:
-                          v=json.loads(p.read_text())
-                          if isinstance(v,dict):
-                              print('JSON_STATE',p.name,safe(json.dumps(v,ensure_ascii=False)))
-                              pid=v.get('pid') or v.get('collector_pid') or v.get('worker_pid')
-                              if isinstance(pid,int):
-                                  q=subprocess.run(['ps','-p',str(pid),'-o','pid=,ppid=,etime=,comm='],capture_output=True,text=True);print('PID_CHECK',pid,q.returncode,q.stdout.strip())
-                      except (ValueError,OSError):pass
-                  if p.suffix in ('.jsonl','.log') and p.stat().st_size>0:
-                      with p.open(errors='replace') as f:
-                          for l in collections.deque(f,maxlen=12):print('TAIL',p.name,safe(l.strip()))
-          for p in (h/'Library/LaunchAgents').glob('*naverland*.plist'):
-              v=plistlib.loads(p.read_bytes());print('AGENT',p.name,'LABEL',v.get('Label'),'INTERVAL',v.get('StartInterval'),'KEEPALIVE',v.get('KeepAlive'), 'ARGS',[safe(str(x)) for x in v.get('ProgramArguments',[])])
-          for l in subprocess.check_output(['launchctl','list'],text=True).splitlines():
-              if 'naverland' in l.lower():print('LAUNCHCTL',l)
-          for l in subprocess.check_output(['ps','-axo','pid=,ppid=,etime=,command='],text=True).splitlines():
-              if 'HITEL-NaverLand' in l and 'grep' not in l and 'Helper' not in l:print('PROCESS',safe(l))
+          import pathlib,sqlite3,json,re,collections
+          base=pathlib.Path.home()/'HITEL-NaverLand/database-v1'
+          for f in ('collector-v1.py','sqlite-progress-watchdog.py'):
+              p=base/f;lines=p.read_text().splitlines();print('SOURCE',f)
+              selected=set()
+              pat=r'QUEUE_DRAINED|QUEUE_READY|QUEUE_PASS_FINISHED|WORKER_FINISHED|(?:task|detail)_status|PENDING|SKIPPED|def .*queue|def .*recover|def .*task|stop_marker|POLICY_REVIEW'
+              for i,l in enumerate(lines):
+                  if re.search(pat,l):
+                      selected.update(range(max(0,i-3),min(len(lines),i+5)))
+              for i in sorted(selected):
+                  if not re.search(r'(?i)(token|password|cookie|authorization|secret)',lines[i]):print('CODE',i+1,lines[i][:400])
+          for p in base.glob('*.sqlite*'):
+              if not p.is_file() or p.name.endswith(('-wal','-shm')) or 'backup' in p.name or 'before' in p.name:continue
+              try:
+                  with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as c:
+                      tables=[x[0] for x in c.execute("select name from sqlite_master where type='table'")]
+                      if 'capture_task' not in tables:continue
+                      print('DB',p.name,'TABLES',tables)
+                      for tab in ('capture_task','detail_task'):
+                          if tab not in tables:continue
+                          cols=[x[1] for x in c.execute("pragma table_info("+tab+")")]
+                          print('TABLE_FIELDS',tab,cols)
+                          status=next((x for x in ('status','state') if x in cols),None)
+                          if status:
+                              print('STATUS_COUNTS',tab,c.execute("select "+status+", count(*) from "+tab+" group by "+status).fetchall())
+                          for err in ('last_error','error','skip_reason','reason'):
+                              if err in cols and status:
+                                  print('ERROR_COUNTS',tab,err,c.execute("select "+status+",substr(coalesce("+err+",'NULL'),1,100),count(*) from "+tab+" group by 1,2 order by 3 desc limit 25").fetchall())
+                      break
+              except sqlite3.Error as e:print('DB_READ_ERROR',p.name,type(e).__name__)
           PY
