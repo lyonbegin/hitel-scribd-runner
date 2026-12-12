@@ -1,0 +1,45 @@
+name: Continue next pending Seoul production tasks
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-seoul-next-batch-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  run:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 45
+    steps:
+      - name: Verify production queue and resume next pending scope
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-seoul-full-scope-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          from pathlib import Path
+          import sqlite3,contextlib
+          import windows_run as wr
+          home=Path.home();root=home/'HITEL-NaverPlace-9999';db=root/'database-v1/place-research-v1.sqlite3'
+          marks=[db.parent/'site-probe-stop.json',home/'HITEL-NaverPlace-mac/database-v1/site-probe-stop.json',home/'HITEL-NaverPlace-9666/data/observer-access-stop',home/'HITEL-NaverPlace-9666/data/worker-v3-stop.json']
+          marks+=list(root.glob('recovery-*/site-probe-stop.json'))+list(root.glob('source-v13-*/database-v1/site-probe-stop.json'))
+          if any(p.exists() for p in marks):raise RuntimeError('EXISTING_STOP_PRESERVED')
+          with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+              assert c.execute('SELECT count(*) FROM seoul_research_scope').fetchone()[0]==6538
+              assert not c.execute('PRAGMA foreign_key_check(seoul_research_scope)').fetchall()
+              print('RESUME_SCOPE_CONFIRMED',c.execute("SELECT state,count(*) FROM collection_task GROUP BY state").fetchall(),flush=True)
+              print('NEXT_PENDING',c.execute("SELECT task_id FROM collection_task WHERE state='PENDING' AND kind='place_dong_test_v1' ORDER BY attempt_count,task_id LIMIT 1").fetchone(),flush=True)
+          # A new bounded, normal public-page task, not a retry of the unresolved previous task.
+          # Preserve all guards and stop on any access restriction or unresolved page evidence.
+          try:
+              wr.run(db,3,9999)
+          finally:
+              with contextlib.closing(sqlite3.connect(db.as_uri()+'?mode=ro',uri=True)) as c:
+                  print('FINAL_QUEUE',c.execute("SELECT state,count(*) FROM collection_task GROUP BY state").fetchall(),flush=True)
+                  print('FINAL_DETAIL',c.execute("SELECT state,count(*) FROM place_detail_task GROUP BY state").fetchall(),flush=True)
+          PY
