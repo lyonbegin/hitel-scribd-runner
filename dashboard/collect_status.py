@@ -99,7 +99,10 @@ def place():
     warnings=[]
     if stream.get('counts',{}).get('BASE_SNAPSHOT_READ_ERROR',0):warnings.append('기본 데이터 읽기 오류 누적: '+str(stream['counts']['BASE_SNAPSHOT_READ_ERROR']))
     if stream.get('counts',{}).get('RESPONSE_ERROR',0):warnings.append('응답 오류 누적: '+str(stream['counts']['RESPONSE_ERROR']))
-    return {'warnings':warnings,'health':health(actual,[sv['legacy_collector']],m.get('access_stop') is True),'worker':actual,'legacy_worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
+    rec=recovery(read(p/'monitor-v1/recovery-state.json'))
+    current_health=health(actual,[sv['legacy_collector']],m.get('access_stop') is True)
+    if current_health in ('STOPPED','STALE','UNKNOWN') and rec.get('phase')=='RECOVERY_STARTED':current_health='RECOVERING'
+    return {'warnings':warnings,'health':current_health,'worker':actual,'legacy_worker':w,'watchdog':wd,'services':sv,'database':db,'monitor_counts':counts(m.get('counts')),'queue':counts(m.get('queue')),'detail_queue':counts(m.get('detail')),'detail_stream':{'worker':beat(stream),'counts':counts(stream.get('counts')),'queue_size':stream.get('queue_size') if isinstance(stream.get('queue_size'),int) else None},'recovery':recovery(read(p/'monitor-v1/recovery-state.json'))}
 def kyobo():
     p=HOME/'HITEL-Kyobo-mac'; b=p/'domestic-db'; j=read(b/'collector-status.json')
     w=beat(j); wd=beat(read(p/'recovery-v1/supervisor-state.json'))
