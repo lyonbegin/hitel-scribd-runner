@@ -1,0 +1,74 @@
+name: Mac original source and SQLite contract validation
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-original-contract-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  original:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - name: Verify installed original modules and original database contract on temporary SQLite
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import ast, contextlib, hashlib, importlib.util, json, sqlite3, tempfile
+          from pathlib import Path
+          home=Path.home()
+          root=home/"HITEL-NaverPlace-mac"
+          target=home/"HITEL-NaverPlace-9666"
+          original=root/"database-v1"
+          files=("collector-v1.py","worker-v3.py","region-queue-v1.py","detail-state-v7.py")
+          for name in files:
+              p=original/name
+              if not p.is_file():
+                  print("ORIGINAL_MISSING",name);continue
+              s=p.read_text(encoding="utf-8")
+              tree=ast.parse(s)
+              print("ORIGINAL_PRESENT",name,hashlib.sha256(p.read_bytes()).hexdigest())
+              if name=="worker-v3.py":
+                  for node in tree.body:
+                      if isinstance(node,ast.FunctionDef) and node.name=="source":
+                          print("ORIGINAL_SOURCE_FUNCTION",ast.get_source_segment(s,node))
+              if name=="collector-v1.py":
+                  print("ORIGINAL_FUNCTIONS",json.dumps([x.name for x in tree.body if isinstance(x,ast.FunctionDef)]))
+          print("ORIGINAL_PYTHON_FILES",json.dumps(sorted(p.name for p in original.glob("*.py"))))
+          for folder in (root,root/"naverplace_windows_client",home/"naverplace_windows_client",target):
+              if folder.is_dir():
+                  print("CLIENT_FILES",str(folder.relative_to(home)),json.dumps(sorted(p.name for p in folder.glob("*.py"))))
+          spec=importlib.util.spec_from_file_location("existing_local_adapter",target/"collector-mac.py")
+          m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          worker,_=m.modules()
+          print("LIVE_DB_BEFORE",json.dumps(m.status(m.DB)))
+          with sqlite3.connect(m.DB.as_uri()+"?mode=ro",uri=True) as c:
+              ddl=c.execute("SELECT sql FROM sqlite_master WHERE name='capture_source'").fetchone()[0]
+              print("CAPTURE_SOURCE_DDL",ddl)
+          with tempfile.TemporaryDirectory(prefix="original-contract-") as tmp:
+              db=Path(tmp)/"test.sqlite3";m.init(db)
+              for mode in ("visible_public_page","authorized_input","fixture"):
+                  f=Path(tmp)/(mode+".jsonl")
+                  f.write_text(json.dumps({"event":"AJAX_BODY","status":200,"body":{"data":{"placeList":{"businesses":{"items":[{"id":"1234567890","name":"Synthetic contract test "+mode}],"total":1}}}}})+"\n",encoding="utf-8")
+                  try:
+                      with contextlib.closing(worker.conn(db)) as c:
+                          sid=worker.source(c,f,mode)
+                          c.rollback()
+                      print("MODE_TEST",mode,"ACCEPTED",sid)
+                  except Exception as e:
+                      print("MODE_TEST",mode,"REJECTED",type(e).__name__,str(e))
+              with contextlib.closing(worker.conn(db)) as c:
+                  f=Path(tmp)/"authorized_input.jsonl"
+                  n=worker.ingest(c,f,"authorized_input")
+                  worker.verify(c)
+                  print("ORIGINAL_STORAGE_TEST",n,json.dumps(m.status(db)))
+                  assert n==1
+                  assert worker.ingest(c,f,"authorized_input")==0
+                  print("ORIGINAL_DUPLICATE_TEST_OK")
+          print("LIVE_DB_AFTER",json.dumps(m.status(m.DB)))
+          PY
