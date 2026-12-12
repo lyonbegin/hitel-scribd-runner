@@ -1,0 +1,27 @@
+name: Verify dashboard live refresh REST dispatch
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-refresh-verify.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  launch:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Send same GitHub API request as browser refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request, uuid
+          rid=str(uuid.uuid4())
+          payload=json.dumps({'ref':'main','inputs':{'request_id':rid}}).encode()
+          target='https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/workflows/collector-dashboard.yml/dispatches'
+          req=urllib.request.Request(target,data=payload,headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','Content-Type':'application/json','X-GitHub-Api-Version':'2022-11-28'},method='POST')
+          with urllib.request.urlopen(req,timeout=25) as response:
+              print('REST_DISPATCH_STATUS='+str(response.status))
+          print('REST_REQUEST_ID='+rid)
+          PY
