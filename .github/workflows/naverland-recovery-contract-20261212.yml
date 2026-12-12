@@ -1,0 +1,46 @@
+name: Verify NaverLand queue termination and exact local recovery contract
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-recovery-contract-20261212.yml]
+permissions: {}
+concurrency:
+  group: naverland-recovery-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import ast,json,sqlite3,plistlib
+          from pathlib import Path
+          h=Path.home();d=h/'HITEL-NaverLand/database-v1';p=d/'collector-v1.py'
+          s=p.read_text();t=ast.parse(s)
+          for n in t.body:
+              if isinstance(n,ast.FunctionDef) and n.name in ('main','run_task','run_complex_task','detail_fail','connect'):
+                  print('FUNCTION',n.name,ast.get_source_segment(s,n))
+              if isinstance(n,ast.ClassDef):
+                  for m in n.body:
+                      if isinstance(m,ast.FunctionDef) and m.name in ('__init__','check','close','watchdog'):
+                          print('METHOD',n.name,m.name,ast.get_source_segment(s,m))
+              if isinstance(n,ast.If) and '__main__' in ast.get_source_segment(s,n):print('ENTRY',ast.get_source_segment(s,n))
+          print('SOURCE_HEADER','\n'.join(s.splitlines()[:45]))
+          with sqlite3.connect((d/'naverland-research-v1.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=5) as c:
+              for t in ('capture_task','detail_task'):
+                  print('REASONS',t,c.execute("SELECT status,coalesce(last_error,'<none>'),count(*) FROM "+t+" GROUP BY 1,2 ORDER BY 1,3 DESC LIMIT 60").fetchall())
+                  print('ATTEMPTS',t,c.execute('SELECT status,attempt_count,count(*) FROM '+t+' GROUP BY 1,2 ORDER BY 1,2').fetchall())
+              print('CAPTURE_ATTEMPT_RESULTS',c.execute('SELECT result,coalesce(error_code,""),count(*) FROM capture_attempt GROUP BY 1,2 ORDER BY 3 DESC LIMIT 30').fetchall())
+              print('COMPLEX_SCHEMA',c.execute('PRAGMA table_info(complex_collection)').fetchall())
+          print('PROFILE_DIRS',[(str(p),p.is_dir()) for r in (h/'HITEL-NaverLand-mac',h/'HITEL-NaverLand') for p in r.iterdir() if 'profile' in p.name.lower() or 'chrome' in p.name.lower()])
+          for p in sorted(d.iterdir()):
+              if p.is_file() and ('stop' in p.name or 'collector' in p.name and p.suffix=='.json'):
+                  print('STATE_FILE',p.name,p.read_text()[:1200])
+          for p in (h/'Library/LaunchAgents/com.hitel.naverland.sqlite-collector.plist',):
+              print('PLIST',plistlib.loads(p.read_bytes()))
+          PY
