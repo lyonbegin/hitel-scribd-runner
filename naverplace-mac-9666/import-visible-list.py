@@ -51,6 +51,10 @@ def main():
         page=pages[0]
         if page.evaluate("performance.getEntriesByType('navigation')[0]?.responseStatus??0")!=200:
             raise SystemExit("STATUS_NOT_200")
+        obs=importlib.util.spec_from_file_location("stop_guard",ROOT/"observe-public.py")
+        guard=importlib.util.module_from_spec(obs);obs.loader.exec_module(guard)
+        reason=guard.stop_reason(200,page.url,"document",page.content())
+        if reason:raise SystemExit("PAGE_RESTRICTION "+reason)
         result=page.evaluate(JS)
     guarded()
     print("PUBLIC_LIST_SHAPE",json.dumps(result.get("metadata",[]),ensure_ascii=False),flush=True)
@@ -62,11 +66,11 @@ def main():
         raise SystemExit("INVALID_ITEMS")
     print("VERIFIED_VISIBLE_ITEMS",len(items),flush=True)
     with tempfile.TemporaryDirectory(prefix="visible-place-") as tmp:
-        f=Path(tmp)/"input.jsonl"
-        payload={"event":"AJAX_BODY","status":200,"body":{"data":{"placeList":{"businesses":{"items":items,"total":len(items)}}}}}
+        f=Path(tmp)/"visible-public-list-sample.jsonl"
+        payload={"event":"AJAX_BODY","status":200,"provenance":"visible_public_page_sample_not_network_capture","body":{"data":{"placeList":{"businesses":{"items":items}}}}}
         f.write_text(json.dumps(payload,ensure_ascii=False)+"\n",encoding="utf-8")
         guarded()
-        n=collector.ingest(collector.DB,f,mode="visible_public_page")
+        n=collector.ingest(collector.DB,f,mode="authorized_input")
     print("IMPORTED_ROOTS",n,flush=True)
     print("AFTER",json.dumps(collector.status(collector.DB)),flush=True)
 if __name__=="__main__":main()
