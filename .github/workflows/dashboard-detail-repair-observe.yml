@@ -1,0 +1,50 @@
+name: Observe repaired collectors for actual detailed database changes
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-detail-repair-observe.yml']
+permissions:
+  contents: read
+  actions: write
+jobs:
+  observe:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - name: Observe existing process progress only, then refresh dashboard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import collections,json,pathlib,sqlite3,time,os,urllib.request
+          h=pathlib.Path.home(); land=h/'HITEL-NaverLand/database-v1'; p=h/'HITEL-NaverPlace-9999'; d=p/'detail-stream-v1'
+          def stat(path):
+              try:return json.loads(path.read_text())
+              except Exception:return {}
+          def count(path,sql):
+              try:
+                  with sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=4) as c:return c.execute(sql).fetchone()[0]
+              except Exception:return None
+          for n in range(5):
+              l=count(land/'naverland-research-v1.sqlite3','select count(*) from detail_observation')
+              de=count(d/'place-detail-stream.sqlite3','select count(*) from detail_event')
+              base=count(d/'place-detail-stream.sqlite3','select count(*) from base_event')
+              st=stat(d/'status.json'); rec=stat(land/'sqlite-watchdog-recovery.json')
+              print('OBSERVE',n,'LAND_DETAIL',l,'PLACE_DETAIL',de,'PLACE_BASE',base,'LAND_DECISION',rec.get('decision'),'PLACE_COUNTS',st.get('counts'),flush=True)
+              if de is not None and de>86 and l is not None and l>21245:break
+              if n<4:time.sleep(15)
+          ops=collections.Counter()
+          log=d/'events.jsonl'
+          if log.exists():
+              with log.open(errors='replace') as f:
+                  for line in f:
+                      try:o=json.loads(line)
+                      except Exception:continue
+                      if o.get('time','')<'2026-12-12T15:17:00':continue
+                      if o.get('event')=='DETAIL_REQUEST_STARTED':
+                          for op in o.get('operations',[]):ops[op]+=1
+              print('NEW_NATIVE_OPERATIONS',ops.most_common(20),flush=True)
+          ep='https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/workflows/collector-dashboard.yml/dispatches'
+          rq=urllib.request.Request(ep,data=b'{"ref":"main","inputs":{}}',headers={'Authorization':'Bearer '+os.environ['GH_TOKEN'],'Accept':'application/vnd.github+json','Content-Type':'application/json'},method='POST')
+          with urllib.request.urlopen(rq,timeout=20) as r:print('DASHBOARD_REFRESH_REQUEST',r.status)
+          PY
