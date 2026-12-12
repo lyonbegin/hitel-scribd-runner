@@ -1,0 +1,47 @@
+name: Verify live independent PlaceDetail stream on Mac
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-independent-stream-live-verify-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  observe:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 5
+    steps:
+      - name: Read independent stream counters without modifying collectors
+        shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import os,json,time,pathlib,sqlite3,collections,hashlib
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          d=root/'detail-stream-v1'; db=d/'place-detail-stream.sqlite3'
+          for j in range(24):
+              if (d/'status.json').exists() and db.exists():
+                  try:
+                      s=json.loads((d/'status.json').read_text())
+                      with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+                          n=c.execute('select count(*) from detail_event').fetchone()[0]
+                          print('OBSERVATION',j,s,'DB_EVENTS',n,flush=True)
+                          if n>0 and s['counts'].get('CLICK_SENT',0)>0:break
+                  except (OSError,sqlite3.Error,ValueError) as e:print('OBSERVATION_WAIT',type(e).__name__)
+              else:print('WAIT_STREAM',j,flush=True)
+              time.sleep(5)
+          if not db.exists(): print('STREAM_DB_NOT_CREATED');raise SystemExit()
+          with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as c:
+              print('DB_CHECK',c.execute('PRAGMA quick_check').fetchone()[0])
+              for tab in ('detail_event','place_entity','place_component'):
+                  print('TABLE_COUNT',tab,c.execute('SELECT count(*) FROM '+tab).fetchone()[0])
+              print('ENTITY_TYPES',c.execute('select entity_type,identity_state,count(*) from detail_event group by entity_type,identity_state').fetchall())
+              print('COMPONENTS',c.execute('select component,count(*) from place_component group by component order by count(*) desc limit 20').fetchall())
+          if (d/'events.jsonl').exists():
+              data=[json.loads(x) for x in (d/'events.jsonl').read_text().splitlines() if x.strip()]
+              print('EVENT_COUNTS',collections.Counter(x['event'] for x in data))
+              for r in data[-20:]:print('EVENT',r)
+          src=root/'source-v13-windows-exact-original-20261212'
+          for f in ['windows_run.py','detail_public_v13.py']:
+              matches=list(src.rglob(f))
+              if matches:print('ORIGINAL_HASH',f,hashlib.sha256(matches[0].read_bytes()).hexdigest())
+          PY
