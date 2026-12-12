@@ -24,3 +24,20 @@ jobs:
               except OSError:print(port,'IN_USE')
               finally:s.close()
           PY
+      - name: Check existing Tailscale public endpoint capability
+        run: |
+          python3 - <<'PY'
+          import json,subprocess
+          for command in (['tailscale','status','--json'],['tailscale','funnel','status','--json']):
+              p=subprocess.run(command,capture_output=True,text=True,timeout=10)
+              if p.returncode:print(command[1], 'UNAVAILABLE',p.returncode);continue
+              try:d=json.loads(p.stdout)
+              except ValueError:print(command[1], 'NO_JSON');continue
+              if command[1]=='status':
+                  s=d.get('Self',{});c=list(s.get('Capabilities') or [])+list((s.get('CapMap') or {}).keys())
+                  print('TAILSCALE_STATE',d.get('BackendState'))
+                  print('FUNNEL_CAPS',[x for x in c if 'funnel' in x])
+              else:
+                  print('FUNNEL_CONFIG_EXISTS', bool(d))
+                  print('FUNNEL_PORTS', sorted({x.rsplit(':',1)[-1] for x in (d.get('Web') or {})}))
+          PY
