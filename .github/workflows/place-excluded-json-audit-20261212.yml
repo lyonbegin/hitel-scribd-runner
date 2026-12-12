@@ -9,16 +9,23 @@ jobs:
   capture:
     if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
     runs-on: [self-hosted, macOS, hitel-naverland-mac]
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - shell: bash
         env:
           GH_READ: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Continue only after the preceding passive audit has finished.
+          for i in $(seq 1 60); do
+            state=$(curl --fail --silent --show-error --max-time 15 -H "Authorization: Bearer $GH_READ" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/actions/runs/48968182331" | "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -c 'import json,sys;print(json.load(sys.stdin)["status"])')
+            if [ "$state" = completed ]; then break; fi
+            sleep 15
+          done
+          test "$state" = completed
           TEMP="$(mktemp -d)"
           trap 'rm -rf "$TEMP"' EXIT
           curl --fail --silent --show-error --max-time 30 -H "Authorization: Bearer $GH_READ" -H "Accept: application/vnd.github.raw+json" "https://api.github.com/repos/lyonbegin/hitel-scribd-runner/contents/diagnostics/place_excluded_json_audit.py?ref=$GITHUB_SHA" > "$TEMP/place_excluded_json_audit.py"
           cp "$HOME/HITEL-NaverPlace-9999/monitor-v1/place_detail_stream.py" "$TEMP/place_detail_stream.py"
           export PYTHONDONTWRITEBYTECODE=1
-          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u "$TEMP/place_excluded_json_audit.py" --target 146 --seconds 720
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u "$TEMP/place_excluded_json_audit.py" --target 146 --seconds 2400 --resume
