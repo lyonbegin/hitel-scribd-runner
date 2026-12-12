@@ -1,0 +1,83 @@
+name: Read-only NaverLand and NaverPlace incident diagnosis
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/dual-collector-incident-readonly-20261212.yml]
+permissions: {}
+jobs:
+  diagnose:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib as P, json, datetime as D, os, re, sqlite3, subprocess, socket
+          h=P.Path.home(); land=h/'HITEL-NaverLand/database-v1'; place=h/'HITEL-NaverPlace-9999'; print('UTC',D.datetime.now(D.timezone.utc).isoformat())
+          def utc(t): return D.datetime.fromtimestamp(t,D.timezone.utc).isoformat()
+          def clean(s):
+              s=re.sub(r'https?://[^\s"\x27]+','[URL_REDACTED]',str(s))
+              s=re.sub(r'(?i)(authorization|cookie|password|token|secret|api[_-]?key)\s*[:=].*','[REDACTED]',s)
+              return s[:1300]
+          def read(p):
+              if p.exists():
+                  try:
+                      j=json.loads(p.read_text())
+                      if isinstance(j,dict):
+                          allowed=('time','timestamp','pid','state','health','worker_state','worker_heartbeat_age','worker','recovery','decision','service','last_attempt','last_result','queue','detail','counts','progress','current','errors','access_stop','heartbeat_age_seconds','progress_age_seconds','collector_restart_policy','reason','code','phase','task','error','status','exit_code','message','updated_at')
+                          print('JSON',str(p.relative_to(h)),utc(p.stat().st_mtime),clean(json.dumps({k:v for k,v in j.items() if k in allowed},ensure_ascii=False)))
+                  except Exception as e: print('JSON_ERROR',p.name,type(e).__name__)
+              else: print('MISSING',str(p.relative_to(h)))
+          for p in [land/'collector-heartbeat.json',land/'sqlite-progress-watchdog.json',land/'sqlite-watchdog-recovery.json',land/'collector-stop.json',place/'monitor-v1/status.json']:
+              read(p)
+          uid=str(os.getuid())
+          for label in ['com.hitel.naverland.sqlite-collector','com.hitel.naverland.sqlite-progress-watchdog','com.hitel.naverland.progress-watchdog','com.hitel.naverland.incident-relay','com.hitel.naverland.incident-outbox']:
+              q=subprocess.run(['launchctl','print','gui/'+uid+'/'+label],capture_output=True,text=True,timeout=5)
+              print('SERVICE',label,'rc',q.returncode,clean(' | '.join(x.strip() for x in q.stdout.splitlines() if re.match(r'\s*(state|pid|runs|last exit code|last terminating signal|program|stdout path|stderr path) =',x))))
+          q=subprocess.run(['launchctl','list'],capture_output=True,text=True,timeout=5)
+          for line in q.stdout.splitlines():
+              if re.search(r'naverplace|naverland',line,re.I): print('LAUNCH_LIST',clean(line))
+          q=subprocess.run(['ps','-axo','pid,ppid,etime,state,command'],capture_output=True,text=True,timeout=5)
+          for line in q.stdout.splitlines():
+              if re.search(r'HITEL-NaverLand|HITEL-NaverPlace|sqlite-progress-watchdog|place.*collector',line,re.I) and 'ps -axo' not in line:
+                  fields=line.strip().split(None,4); print('PROCESS',*fields[:4], 'LAND' if 'NaverLand' in line else 'PLACE', 'WATCHDOG' if 'watchdog' in line else 'CHROME' if 'Chrome' in line else 'COLLECTOR_OR_MONITOR')
+          for port in [9777,9999]:
+              try:
+                  with socket.create_connection(('127.0.0.1',port),timeout=2): print('CDP',port,'CONNECTED')
+              except OSError as e: print('CDP',port,type(e).__name__)
+          for root in [land,place]:
+              files=[]
+              for base,ds,fs in os.walk(root):
+                  ds[:]=[x for x in ds if x not in ('node_modules','.venv','venv','.git','profiles','profile','browser-profile','Cache','cache','snapshots','captures','artifacts','screenshots','responses','html')]
+                  if len(P.Path(base).relative_to(root).parts)>3: ds[:]=[];continue
+                  for f in fs:
+                      if f.endswith(('.log','.jsonl','.out','.err')) and re.search(r'collector|watchdog|recovery|monitor|stdout|stderr|event|incident|progress|error|run',f,re.I):
+                          p=P.Path(base)/f
+                          try: files.append((p.stat().st_mtime,p))
+                          except OSError: pass
+                      elif f.endswith('.json') and re.search(r'stop|heartbeat|recovery|status',f,re.I) and len(P.Path(base).relative_to(root).parts)<=2:
+                          p=P.Path(base)/f
+                          if p not in [land/'collector-heartbeat.json',land/'sqlite-progress-watchdog.json',land/'sqlite-watchdog-recovery.json',land/'collector-stop.json',place/'monitor-v1/status.json'] and p.stat().st_size<50000: read(p)
+              for mt,p in sorted(files,reverse=True)[:15]:
+                  print('LOG_FILE',str(p.relative_to(h)),utc(mt),p.stat().st_size)
+                  try:
+                      with p.open('rb') as f:f.seek(max(0,p.stat().st_size-65536)); lines=f.read().decode('utf-8','replace').splitlines()
+                      matched=[x for x in lines if re.search(r'Traceback|Exception|Error|ERROR|FAILED|STOP|RESTART|RECOVERY|STALE|CLOSED|Timeout|exit|SIGTERM|SIGKILL|not confirmed|INCOMPLETE|finished|complete',x,re.I)]
+                      for x in matched[-9:]: print('LOG',clean(x))
+                  except Exception as e: print('LOG_READ',type(e).__name__)
+          for db in [land/'naverland-research-v1.sqlite3',place/'database-v1/place-research-v1.sqlite3']:
+              if not db.exists():print('DB_MISSING',db.name);continue
+              with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=3) as c:
+                  for (t,) in c.execute("select name from sqlite_master where type='table' and (name like '%task%' or name like '%error%' or name like '%event%')"):
+                      if not re.fullmatch(r'[A-Za-z0-9_]+',t):continue
+                      cc=[r[1] for r in c.execute('pragma table_info('+t+')')]
+                      print('TABLE',db.name,t,','.join(cc))
+                      if 'status' in cc:print('QUEUE',t,c.execute('select status,count(*) from '+t+' group by status').fetchall())
+                      sel=[x for x in ('task_id','status','state','updated_at','last_error','error_code','error','attempts','retry_count','finished_at','completed_at','created_at') if x in cc]
+                      timecol=next((x for x in ('updated_at','finished_at','created_at') if x in cc),None)
+                      if sel and timecol:
+                          for row in c.execute('select '+','.join(sel)+' from '+t+' order by '+timecol+' desc limit 5'): print('RECENT',t,clean(json.dumps(dict(zip(sel,row)),ensure_ascii=False)))
+          PY
