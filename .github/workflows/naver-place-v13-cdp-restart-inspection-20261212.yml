@@ -1,0 +1,39 @@
+name: Inspect existing Mac Place browser launcher
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-cdp-restart-inspection-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          for port in 9566 9555 9666; do
+            echo "PORT $port"
+            lsof -nP -iTCP:$port -sTCP:LISTEN || true
+          done
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          from pathlib import Path
+          import re
+          home=Path.home()
+          for d in (home/'HITEL-NaverPlace-9999',home/'HITEL-NaverPlace-mac',home/'HITEL-NaverPlace-9666'):
+              if not d.is_dir():continue
+              print('ROOT',d)
+              for p in sorted(d.iterdir()):
+                  if p.is_dir() and re.search(r'chrome|profile|browser|cdp',p.name,re.I):print('EXISTING_BROWSER_DIR',p)
+                  elif p.is_file() and re.search(r'chrome|browser|cdp|launch|start',p.name,re.I) and p.suffix in ('.sh','.command','.py','.plist'):
+                      print('LAUNCHER',p)
+                      for line in p.read_text(errors='replace').splitlines():
+                          if re.search(r'remote-debugging-port|user-data-dir|9566|Google Chrome|chrome-profile',line,re.I) and not re.search(r'password|token|secret|cookie',line,re.I):print('LAUNCHER_MATCH',line[:500])
+          for p in sorted((home/'Library/LaunchAgents').glob('*.plist')):
+              if re.search(r'hitel|naverplace',p.name,re.I):print('RELATED_AGENT',p.name)
+          PY
