@@ -42,6 +42,27 @@ jobs:
                   assert dest.execute('PRAGMA quick_check').fetchone()[0]=='ok'
               print('PRODUCTION_BACKUP',backup,'STATES',states,'SCOPES',scopes,flush=True)
           PY
+      - name: Remove only orphan detail tab left by previous cancelled collector
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import json,urllib.request,urllib.parse,re
+          base='http://127.0.0.1:9999'
+          def targets():
+              with urllib.request.urlopen(base+'/json/list',timeout=8) as r:return json.load(r)
+          def map_targets():
+              return [x for x in targets() if x.get('type')=='page' and urllib.parse.urlsplit(x.get('url','')).hostname=='map.naver.com']
+          tabs=map_targets()
+          for t in tabs:print('MAP_TAB',t['id'],urllib.parse.urlsplit(t['url']).path)
+          if len(tabs)>1:
+              orphan=[t for t in tabs if re.fullmatch(r'/p/entry/place/\d+/?(?:home/?)?',urllib.parse.urlsplit(t['url']).path)]
+              primary=[t for t in tabs if t not in orphan]
+              assert len(primary)==1 and len(orphan)==len(tabs)-1,'Ambiguous tabs; refuse automatic close'
+              for t in orphan:
+                  with urllib.request.urlopen(base+'/json/close/'+urllib.parse.quote(t['id'],safe=''),timeout=8) as r:print('ORPHAN_DETAIL_TAB_CLOSED',r.status)
+          assert len(map_targets())==1,'Original portal tab not uniquely available'
+          PY
       - name: Execute original native collector with independent local detail diagnostics
         shell: bash
         env:
