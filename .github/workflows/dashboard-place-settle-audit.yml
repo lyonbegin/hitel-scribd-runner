@@ -1,0 +1,26 @@
+name: Inspect Place click settle time and active recovery boundary
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-place-settle-audit.yml']
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 2
+    steps:
+      - name: Inspect actual click wait and recovery configuration
+        run: |
+          python3 - <<'PY'
+          import pathlib,re,json
+          h=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          for file in ('place_detail_stream.py','place_watchdog_recovery.py','place_recovery_launcher.py'):
+              p=h/'monitor-v1'/file
+              lines=p.read_text().splitlines()
+              print('SOURCE',file)
+              for i,l in enumerate(lines):
+                  if (file=='place_detail_stream.py' and (i>=295 or 'dwell' in l or 'wait_ms' in l)) or (file!='place_detail_stream.py' and any(t in l.lower() for t in ('detail_stream','access_stop','stop_marker','kickstart','recovery_started','cooldown','stalled','wait','dwell','--port'))):
+                      if re.search(r'(?i)(password|secret|token|cookie|authorization)\s*[:=]',l):continue
+                      print('LINE',i+1,l[:350])
+          PY
