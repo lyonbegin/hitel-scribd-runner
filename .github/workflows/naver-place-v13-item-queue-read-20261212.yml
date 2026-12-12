@@ -1,0 +1,23 @@
+name: V13 queue continuation source review
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-item-queue-read-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  review:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-recovery-20261212"
+          echo QUEUE_SOURCE_START
+          nl -ba windows_run.py | sed -n '1,125p;550,805p'
+          echo QUEUE_SOURCE_END
