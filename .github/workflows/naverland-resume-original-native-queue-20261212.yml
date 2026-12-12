@@ -1,0 +1,74 @@
+name: Resume original NaverLand native collector and existing pending detail queue
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naverland-resume-original-native-queue-20261212.yml]
+permissions: {}
+concurrency:
+  group: naverland-resume-original
+  cancel-in-progress: false
+jobs:
+  resume:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 4
+    steps:
+      - name: Restore only dedicated existing local browser and verify original collector
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverLand-Mac
+          ROOT="$HOME/HITEL-NaverLand/database-v1"
+          test ! -e "$ROOT/collector-stop.json"
+          test "$(shasum -a 256 "$ROOT/collector-v1.py" | awk '{print $1}')" = f0aeffb415f791f86bdb9e2ff40d7e949dc5e6cfb9a0dca9470c09d16a094269
+          PROFILE="$HOME/Library/Application Support/HITEL-NaverLand-Chrome"
+          test -f "$PROFILE/Local State"
+          if ! curl --noproxy '*' -fsS --max-time 3 http://127.0.0.1:9777/json/version >/dev/null; then
+            open -na "Google Chrome" --args --remote-debugging-address=127.0.0.1 --remote-debugging-port=9777 --user-data-dir="$PROFILE" --no-first-run --no-default-browser-check about:blank
+          fi
+          for i in $(seq 1 35); do
+            if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:9777/json/version >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:9777/json/version | "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -c 'import json,sys;print("CHROME_READY",json.load(sys.stdin)["Browser"])'
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" - "$PROFILE" <<'PY'
+          import subprocess,sys
+          pids=subprocess.check_output(['/usr/sbin/lsof','-nP','-t','-iTCP:9777','-sTCP:LISTEN'],text=True).split()
+          assert any('--user-data-dir='+sys.argv[1] in subprocess.check_output(['ps','-p',pid,'-o','command='],text=True) for pid in pids),'ORIGINAL_PROFILE_MISMATCH'
+          print('ORIGINAL_PROFILE_VERIFIED')
+          PY
+      - name: Back up queue and resume only existing evidence-linked incomplete tasks
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import datetime,sqlite3,subprocess,os
+          from pathlib import Path
+          d=Path.home()/'HITEL-NaverLand/database-v1';db=d/'naverland-research-v1.sqlite3'
+          label='gui/'+str(os.getuid())+'/com.hitel.naverland.sqlite-collector'
+          q=subprocess.run(['launchctl','print',label],capture_output=True,text=True)
+          assert q.returncode==0 and 'state = running' not in q.stdout,'COLLECTOR_ALREADY_RUNNING'
+          assert not (d/'collector-stop.json').exists()
+          with sqlite3.connect(db,timeout=30) as c:
+              c.execute('PRAGMA busy_timeout=30000')
+              backup=d.parent/'recovery-v1'/('resume-before-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'.sqlite3')
+              backup.parent.mkdir(exist_ok=True)
+              with sqlite3.connect(backup) as b:
+                  c.backup(b)
+                  assert b.execute('PRAGMA quick_check').fetchone()[0]=='ok'
+              print('DB_BACKUP_OK',backup)
+              c.execute('BEGIN IMMEDIATE')
+              sql="""SELECT DISTINCT t.task_id FROM capture_task t JOIN response r ON t.region_code=r.region_code AND t.category=r.category JOIN listing_observation o USING(response_id) JOIN detail_task d ON d.article_no=o.article_no WHERE t.status='PARTIAL' AND t.last_error IS NULL AND t.attempt_count<3 AND d.status='PENDING' AND r.http_status=200"""
+              rows=[x[0] for x in c.execute(sql)]
+              assert 0<len(rows)<=28,rows
+              assert not (d/'collector-stop.json').exists()
+              c.executemany("UPDATE capture_task SET status='PENDING',updated_at=? WHERE task_id=? AND status='PARTIAL' AND last_error IS NULL",[(datetime.datetime.now(datetime.timezone.utc).isoformat(),k) for k in rows])
+              c.commit()
+              print('EXISTING_SCOPES_REQUEUED',len(rows))
+              print('QUEUE',c.execute('SELECT status,count(*) FROM capture_task GROUP BY status').fetchall())
+          PY
+          test ! -e "$HOME/HITEL-NaverLand/database-v1/collector-stop.json"
+          launchctl kickstart "gui/$(id -u)/com.hitel.naverland.sqlite-collector"
+          sleep 15
+          launchctl print "gui/$(id -u)/com.hitel.naverland.sqlite-collector" | grep -E 'state =|pid =|runs ='
+          cat "$HOME/HITEL-NaverLand/database-v1/collector-heartbeat.json"
