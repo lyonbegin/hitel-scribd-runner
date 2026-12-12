@@ -1,6 +1,7 @@
 import datetime as dt
 import json, os, sqlite3, time, subprocess
 from pathlib import Path
+import place_watchdog_recovery as recovery
 ROOT=Path.home()/'HITEL-NaverPlace-9999'
 DATA=ROOT/'database-v1'
 DB=DATA/'place-research-v1.sqlite3'
@@ -63,7 +64,7 @@ def inspect():
     last_change=prior.get('last_progress_unix',now) if prior.get('progress_signature')==progress_signature else now
     health='ACCESS_STOP' if marker else 'STALLED' if current and now-last_change>=STALE_SECONDS else 'RUNNING' if current else 'IDLE_OR_BETWEEN_TASKS' if queue.get('PENDING',0) or queue.get('PARTIAL',0) else 'QUEUE_DRAINED'
     if stream is not None:health=stream_health(stream,marker)
-    return dict(timestamp=stamp(),monitor_pid=os.getpid(),interval_seconds=INTERVAL,health=health,queue=queue,detail=detail,counts=counts,current=current,errors=errors,access_stop=marker,heartbeat_age_seconds=stream.get('age_seconds') if stream is not None else legacy_age,legacy_heartbeat_age_seconds=legacy_age,heartbeat_source='detail-stream-v1/status.json' if stream is not None else 'database-v1/collector-heartbeat.json',detail_stream=stream,last_progress_unix=last_change,progress_age_seconds=round(now-last_change),progress_signature=progress_signature,collector_restart_policy='NO_UNVERIFIED_RESTART')
+    return dict(timestamp=stamp(),monitor_pid=os.getpid(),interval_seconds=INTERVAL,health=health,queue=queue,detail=detail,counts=counts,current=current,errors=errors,access_stop=marker,heartbeat_age_seconds=stream.get('age_seconds') if stream is not None else legacy_age,legacy_heartbeat_age_seconds=legacy_age,heartbeat_source='detail-stream-v1/status.json' if stream is not None else 'database-v1/collector-heartbeat.json',detail_stream=stream,last_progress_unix=last_change,progress_age_seconds=round(now-last_change),progress_signature=progress_signature,collector_restart_policy='PLACE_ONLY_VERIFIED_RESTART',recovery=recovery.read(recovery.STATE,{}))
 def run():
     last=None
     while True:
@@ -77,6 +78,8 @@ def run():
             with EVENTS.open('a',encoding='utf-8') as f:
                 f.write(json.dumps(dict(timestamp=data['timestamp'],health=health,queue=data.get('queue'),counts=data.get('counts'),detail_stream=data.get('detail_stream')),ensure_ascii=False)+'\n')
             last=health
+        try:recovery.recover(data)
+        except Exception as exc:recovery.record('WATCHDOG_RECOVERY_ERROR',error=type(exc).__name__+':'+str(exc)[:250])
         time.sleep(INTERVAL)
 if __name__=='__main__':run()
 
