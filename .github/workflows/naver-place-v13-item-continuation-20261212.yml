@@ -1,0 +1,46 @@
+name: V13 item continuation offline verification and install
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-v13-item-continuation-20261212.yml]
+permissions:
+  contents: read
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test exact native path with synthetic HTTP failures
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          ROOT="$HOME/HITEL-NaverPlace-9999"
+          SRC="$ROOT/source-v13-ccf055c6b23a"
+          DEST="$ROOT/source-v13-recovery-item-continuation-20261212"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          WORK="$(mktemp -d "$ROOT/.v13-item.XXXXXX")"
+          trap 'rm -rf "$WORK"' EXIT
+          test ! -e "$DEST"
+          test ! -L "$ROOT"
+          "$PY" -u recovery-v13/build_recovery.py "$SRC" "$WORK/candidate"
+          "$PY" -u recovery-v13/repair_item_failures.py "$WORK/candidate"
+          cp recovery-v13/test_scoped.py recovery-v13/test_item_continuation.py "$WORK/candidate/"
+          cd "$WORK/candidate"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u test_cdp_attach.py
+          "$PY" -u windows_run.py --self-test
+          "$PY" -u test_public_v13.py
+          "$PY" -u windows_run.py --browser-test
+          "$PY" -u test_scoped.py
+          "$PY" -u test_item_continuation.py normal
+          "$PY" -u test_item_continuation.py restricted
+          cd "$ROOT"
+          mv "$WORK/candidate" "$DEST"
+          echo "ITEM_RECOVERY_INSTALL_OK $DEST"
+          echo "OFFLINE_VERIFICATION_ONLY: no provider request or production database change"
