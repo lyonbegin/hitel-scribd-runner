@@ -1,0 +1,68 @@
+name: Mac current Chrome window and database status
+on:
+  push:
+    branches: [probe/naverland-mac-9777-once-20261203]
+    paths: [.github/workflows/naver-place-mac-current-window-status-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-9666-install
+  cancel-in-progress: false
+jobs:
+  status:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 2
+    steps:
+      - name: Inspect existing browser only and read DB
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          TARGET="$HOME/HITEL-NaverPlace-9666"
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          date '+MAC_TIME %Y-%m-%d %H:%M:%S %z'
+          /usr/sbin/sysctl -n kern.boottime
+          /usr/bin/pgrep -x "Google Chrome" || true
+          /usr/sbin/lsof -nP -iTCP:9566 -sTCP:LISTEN || true
+          launchctl print "gui/$(id -u)/com.hitel.naverplace9666.passive-observer" 2>/dev/null | grep -E 'state =|pid =|last exit code =' || true
+          "$PY" -u "$TARGET/collector-mac.py" status
+          "$PY" -u - <<'PY'
+          import json,urllib.request,re,importlib.util
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          from playwright.sync_api import sync_playwright
+          root=Path.home()/"HITEL-NaverPlace-9666"
+          marks=[root/"data/observer-access-stop",root/"data/worker-v3-stop.json",Path.home()/"HITEL-NaverPlace-mac/database-v1/site-probe-stop.json"]
+          print("STOP_MARKERS",json.dumps({p.name:p.exists() for p in marks}))
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:9566/json/version",timeout=2) as r:
+                  print("CDP_VERSION",json.load(r).get("Browser"))
+          except Exception as e:
+              print("CDP_NOT_AVAILABLE",type(e).__name__);raise SystemExit(0)
+          with sync_playwright() as p:
+              b=p.chromium.connect_over_cdp("http://127.0.0.1:9566",timeout=5000)
+              print("BROWSER_CONTEXTS",len(b.contexts),"TOTAL_TABS",sum(len(c.pages) for c in b.contexts))
+              spec=importlib.util.spec_from_file_location("guard",root/"observe-public.py")
+              guard=importlib.util.module_from_spec(spec);spec.loader.exec_module(guard)
+              for c in b.contexts:
+                  for page in c.pages:
+                      u=urlsplit(page.url)
+                      public=u.hostname=="pcmap.place.naver.com" and not guard.PRIVATE.search(u.path)
+                      try:
+                          session=c.new_cdp_session(page)
+                          win=session.send("Browser.getWindowForTarget")
+                          session.detach()
+                          print("WINDOW_STATUS",json.dumps({"public_pcmap":public,"window":win.get("bounds",{})}))
+                      except Exception as e:print("WINDOW_QUERY_ERROR",type(e).__name__)
+                      if not public:continue
+                      try:
+                          m=page.evaluate("""() => ({visibility:document.visibilityState,focus:document.hasFocus(),ready:document.readyState,navigationStatus:performance.getEntriesByType('navigation')[0]?.responseStatus??0,bodyLength:(document.body?.innerText||'').length,viewport:[innerWidth,innerHeight],visibleChallengeElements:[...document.querySelectorAll('input,iframe,form')].filter(e=>{const a=[e.id,e.name,e.getAttribute('src'),e.getAttribute('action')].join(' ');const r=e.getBoundingClientRect();const s=getComputedStyle(e);return /captcha|challenge/i.test(a)&&r.width>0&&r.height>0&&s.visibility!=='hidden'&&s.display!=='none'}).length,bodyText:document.body?.innerText||''})""")
+                          visible=m.pop("bodyText")
+                          m["visibleRestrictionText"]=bool(guard.CHALLENGE_TEXT.search(visible))
+                          m["path"]=u.path if u.path in ("/restaurant/list","/place/list","/hospital/list") else "[other public page]"
+                          m["title"]=page.title()[:120] if u.path in ("/restaurant/list","/place/list","/hospital/list") else "[omitted]"
+                          m["htmlGuardResult"]=guard.stop_reason(m["navigationStatus"],page.url,"document",page.content())
+                          print("PUBLIC_TAB_STATUS",json.dumps(m,ensure_ascii=False))
+                      except Exception as e:print("TAB_INSPECTION_ERROR",type(e).__name__)
+          PY
+          tail -n 3 "$TARGET/observer.stdout.log" || true
