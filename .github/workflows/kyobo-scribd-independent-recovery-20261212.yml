@@ -62,10 +62,7 @@ jobs:
                   s=''.join(lines)
                   assert 'except AccessStop:raise' in s and 'ACCESS_STOP' in s
               else:
-                  s=replace(s,'                        if failures>=3:raise Stop("THREE_CONSECUTIVE_SEARCH_ERRORS")','''                        # The failed query is durable and is not selected again in this run.
-                          if blocked:raise Stop("HTTP_RESTRICTED_"+str(blocked[0]))
-                          if any(x in reason for x in ("ERR_INTERNET_DISCONNECTED","Target page, context or browser has been closed","Browser has been closed")):
-                              raise RuntimeError("LOCAL_SEARCH_TRANSPORT_FAILURE") from e'''.replace('\n  ','\n'))
+                  s=replace(s,'                        if failures>=3:raise Stop("THREE_CONSECUTIVE_SEARCH_ERRORS")','\n'.join([' '*24+'# Failed query persisted; continue to the next pending query.',' '*24+'if blocked:raise Stop("HTTP_RESTRICTED_"+str(blocked[0]))',' '*24+'if any(x in reason for x in ("ERR_INTERNET_DISCONNECTED","Target page, context or browser has been closed","Browser has been closed")):',' '*28+'raise RuntimeError("LOCAL_SEARCH_TRANSPORT_FAILURE") from e']))
                   assert 'if blocked:raise Stop("HTTP_RESTRICTED_"' in s and 'QUERY_POLICY_DENIED' in s
               compile(s,str(p),'exec')
               patched[name]=s
