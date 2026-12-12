@@ -1,0 +1,49 @@
+name: Compare Windows original and Mac error handling
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naver-place-response-error-original-audit-20261212.yml]
+permissions: {}
+concurrency:
+  group: hitel-place-v13-live
+  cancel-in-progress: false
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverplace-mac]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = HITEL-NaverPlace-Mac
+          PY="$HOME/HITEL-NaverPlace-mac/.venv/bin/python"
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-ccf055c6b23a"
+          "$PY" -u windows_client.py verify-source
+          cd "$HOME/HITEL-NaverPlace-9999/source-v13-seoul-map-shell-native-20261212"
+          "$PY" -u windows_client.py verify-source
+          "$PY" -u - <<'PY'
+          from pathlib import Path
+          import ast,difflib,re
+          root=Path.home()/'HITEL-NaverPlace-9999'
+          a=root/'source-v13-ccf055c6b23a';b=root/'source-v13-seoul-map-shell-native-20261212'
+          pat=re.compile(r'ERR_BLOCKED_BY_RESPONSE|requestfailed|request_failed|blockedbyclient|disable.web.security|ignore_https_errors|ignoreHTTPSErrors|security|captcha|challenge|AccessStop|web_security|route\.abort|set_extra_http_headers|user_agent|launch\(|connect_over_cdp',re.I)
+          for label,p in [('ORIGINAL',a),('CURRENT',b)]:
+              print('SOURCE',label,p)
+              files=[line.split('  ',1)[1] for line in (p/'SOURCE_SHA256.txt').read_text().splitlines()]
+              for rel in files:
+                  f=p/rel
+                  if f.suffix!='.py':continue
+                  for i,line in enumerate(f.read_text().splitlines(),1):
+                      if pat.search(line):print('MATCH',rel,i,line[:460])
+              print('EXACT_ERR_LITERAL_COUNT',sum((p/r).read_text().count('ERR_BLOCKED_BY_RESPONSE') for r in files if r.endswith('.py')))
+          for rel in ('database-v1/collector-windows-v5.py','trace_diagnostics.py','cdp_attach.py','category_routes_v5.py','detail_public_v13.py'):
+              old=(a/rel).read_text().splitlines();new=(b/rel).read_text().splitlines()
+              print('DIFF',rel)
+              for line in difflib.unified_diff(old,new,fromfile='original/'+rel,tofile='current/'+rel,n=2):
+                  if line.startswith(('+++','---','@@')) or pat.search(line):print(line[:600])
+          # Read only exact relevant Chrome startup configuration files of this project,
+          # if present. No browser navigation, no changes to profile or access controls.
+          for p in (a,b):
+              print('SOURCE_FILES',p.name,sorted(x.name for x in p.iterdir() if x.is_file()))
+          PY
