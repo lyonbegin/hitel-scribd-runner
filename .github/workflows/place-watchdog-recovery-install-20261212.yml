@@ -1,4 +1,4 @@
-name: Install Place-only automatic recovery and validate without interrupting production
+name: Install Place-only automatic recovery with locale-safe PID verification
 on:
   push:
     branches: [fix/v13-mac-original-contract-20261212]
