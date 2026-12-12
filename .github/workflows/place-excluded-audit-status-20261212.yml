@@ -1,4 +1,4 @@
-name: Read local excluded JSON audit progress and historical evidence
+name: Read latest live excluded JSON audit and collector progress
 on:
   push:
     branches: [fix/v13-mac-original-contract-20261212]
@@ -24,6 +24,10 @@ jobs:
           assert dirs
           d=dirs[-1];print('AUDIT_DIRECTORY',d)
           print('STATUS',json.loads((d/'status.json').read_text()))
+          print('LIVE_COLLECTOR',json.loads((root/'detail-stream-v1/status.json').read_text()))
+          p=root/'monitor-v1/status.json'
+          if p.exists():
+              m=json.loads(p.read_text());print('WATCHDOG',m.get('health'),m.get('collector_restart_policy'),m.get('timestamp'),m.get('recovery'))
           hist=json.loads((d/'historical_first_146_metadata.json').read_text())
           print('HISTORICAL_146_METADATA',len(hist),'ROOTS',collections.Counter(tuple(x.get('roots',[])) for x in hist))
           old=json.loads((d/'earlier_raw_inventory.json').read_text())
