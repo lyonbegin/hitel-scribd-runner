@@ -1,0 +1,42 @@
+name: Verify real PlaceDetailBase JSON and current collection state
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-detail-base-proof-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,gzip,sqlite3,hashlib,os
+          root=pathlib.Path.home()/'HITEL-NaverPlace-9999'
+          for p in [root/'detail-stream-v1/status.json',root/'monitor-v1/status.json',root/'monitor-v1/recovery-state.json']:
+              if p.exists():
+                  d=json.loads(p.read_text())
+                  print('STATUS',p.name,{k:d.get(k) for k in ['time','timestamp','pid','health','state','counts','phase','reason','access_stop'] if k in d})
+          marker=root/'database-v1/site-probe-stop.json'
+          print('ACCESS_STOP_MARKER',marker.exists())
+          d=sorted((root/'diagnostics/detail-origin-audit').glob('*'))[-1]
+          for p in d.glob('*.json.gz'):
+              v=json.loads(gzip.open(p,'rb').read())
+              if not isinstance(v,dict):continue
+              for key,entity in v.items():
+                  if not isinstance(entity,dict) or entity.get('__typename')!='PlaceDetailBase':continue
+                  pid=str(entity.get('id'))
+                  assert key=='PlaceDetailBase:'+pid
+                  values={k:entity.get(k) for k in ['name','address','roadAddress','category','coordinate','phone','openingHours']}
+                  print('BASE_ENTITY',pid,'KEY',key,'FIELDS',sorted(entity))
+                  print('BASE_FIELD_VALUE_STATES',[(k,'NULL' if x is None else 'EMPTY' if x in ([],{},'') else 'PRESENT') for k,x in values.items()])
+                  print('BASE_RELATION_TYPES',[(k,x.get('__ref') if isinstance(x,dict) else None) for k,x in values.items() if isinstance(x,dict)])
+                  verified=root/'diagnostics/detail-base-verified';verified.mkdir(mode=0o700,exist_ok=True)
+                  target=verified/(pid+'.json')
+                  # Persist the specific public business base object, not the entire cache.
+                  target.write_text(json.dumps(entity,ensure_ascii=False,indent=2));os.chmod(target,0o600)
+                  print('BASE_FILE_VERIFIED',target,'SHA256',hashlib.sha256(target.read_bytes()).hexdigest())
+          PY
