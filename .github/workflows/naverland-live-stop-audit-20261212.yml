@@ -1,0 +1,57 @@
+name: Diagnose Naver Land Mac collection stop without changing any process
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/naverland-live-stop-audit-20261212.yml]
+permissions:
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 4
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverLand-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,os,json,subprocess,collections,datetime,re,sqlite3,plistlib
+          h=pathlib.Path.home()
+          roots=[h/'HITEL-NaverLand',h/'HITEL-NaverLand-mac']
+          def safe(s):
+              if re.search(r'(?i)(authorization|access.token|refresh.token|cookie|password|secret)',s):return '[credential-bearing line omitted]'
+              return s[:1600]
+          for root in roots:
+              if not root.exists():continue
+              print('ROOT',root)
+              for p in root.iterdir():print('ITEM',p.name)
+              found=[]
+              for d,dirs,files in os.walk(root):
+                  dirs[:]=[x for x in dirs if x not in ('.venv','.git','node_modules','Cache','GPUCache','blob_storage') and not x.startswith(('chrome','profile','backup'))]
+                  if len(pathlib.Path(d).relative_to(root).parts)>4:dirs[:]=[];continue
+                  for f in files:
+                      p=pathlib.Path(d)/f
+                      if re.search(r'(?i)(heartbeat|watchdog|guardian|status|progress|stop|recovery|collector|runner)',f) and p.suffix in ('.json','.jsonl','.log','.py','.sh','.sqlite3'):
+                          found.append(p)
+              found.sort(key=lambda p:p.stat().st_mtime,reverse=True)
+              for p in found[:45]:
+                  age=round(datetime.datetime.now().timestamp()-p.stat().st_mtime)
+                  print('FILE',p.relative_to(h),'AGE_SEC',age,'SIZE',p.stat().st_size)
+                  if p.suffix=='.json' and p.stat().st_size<100000:
+                      try:
+                          v=json.loads(p.read_text())
+                          if isinstance(v,dict):
+                              print('JSON_STATE',p.name,safe(json.dumps(v,ensure_ascii=False)))
+                              pid=v.get('pid') or v.get('collector_pid') or v.get('worker_pid')
+                              if isinstance(pid,int):
+                                  q=subprocess.run(['ps','-p',str(pid),'-o','pid=,ppid=,etime=,comm='],capture_output=True,text=True);print('PID_CHECK',pid,q.returncode,q.stdout.strip())
+                      except (ValueError,OSError):pass
+                  if p.suffix in ('.jsonl','.log') and p.stat().st_size>0:
+                      with p.open(errors='replace') as f:
+                          for l in collections.deque(f,maxlen=12):print('TAIL',p.name,safe(l.strip()))
+          for p in (h/'Library/LaunchAgents').glob('*naverland*.plist'):
+              v=plistlib.loads(p.read_bytes());print('AGENT',p.name,'LABEL',v.get('Label'),'INTERVAL',v.get('StartInterval'),'KEEPALIVE',v.get('KeepAlive'), 'ARGS',[safe(str(x)) for x in v.get('ProgramArguments',[])])
+          for l in subprocess.check_output(['launchctl','list'],text=True).splitlines():
+              if 'naverland' in l.lower():print('LAUNCHCTL',l)
+          for l in subprocess.check_output(['ps','-axo','pid=,ppid=,etime=,command='],text=True).splitlines():
+              if 'HITEL-NaverLand' in l and 'grep' not in l and 'Helper' not in l:print('PROCESS',safe(l))
+          PY
