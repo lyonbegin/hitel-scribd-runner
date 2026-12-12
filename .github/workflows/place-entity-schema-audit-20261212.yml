@@ -1,0 +1,40 @@
+name: Inspect actual business entity and Apollo identity fields
+on:
+  push:
+    branches: [fix/v13-mac-original-contract-20261212]
+    paths: [.github/workflows/place-entity-schema-audit-20261212.yml]
+permissions: {}
+jobs:
+  audit:
+    if: github.repository == 'lyonbegin/hitel-scribd-runner' && github.actor == 'lyonbegin' && github.run_attempt == 1
+    runs-on: [self-hosted, macOS, hitel-naverland-mac]
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          "$HOME/HITEL-NaverPlace-mac/.venv/bin/python" -u - <<'PY'
+          import pathlib,json,gzip,re,collections
+          d=pathlib.Path.home()/'HITEL-NaverPlace-9999/diagnostics/detail-v1'
+          def walk(v,pid,path=()):
+              if isinstance(v,dict):
+                  for k,x in v.items():
+                      if re.search(r'(^id$|place.?id|business.?id|apolloCacheId|__typename|^entity$)',k,re.I) and isinstance(x,(str,int)):
+                          s=str(x);print('IDENTITY_FIELD','.'.join(path+(k,)),s if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*|[0-9]+|[A-Za-z_][A-Za-z0-9_]*:[0-9]+',s) else '<non-simple>', 'MATCH',s==pid or s.endswith(':'+pid))
+                      if isinstance(x,(list,dict)):walk(x,pid,path+(k,))
+              elif isinstance(v,list):
+                  for x in v[:10]:walk(x,pid,path+('[]',))
+          for f in sorted(d.glob('*/events.jsonl')):
+              for l in f.read_text().splitlines():
+                  try:e=json.loads(l)
+                  except ValueError:continue
+                  if e['event']!='DETAIL_RAW_JSON':continue
+                  pid=str(e['place_id'])
+                  try:obj=json.loads(gzip.decompress((f.parent/e['file']).read_bytes()))
+                  except Exception:continue
+                  for row in obj if isinstance(obj,list) else [obj]:
+                      if not isinstance(row,dict) or not isinstance(row.get('data'),dict):continue
+                      for k,v in row['data'].items():
+                          if k not in ('business','placeDetail') or not isinstance(v,dict):continue
+                          print('ENTITY_ROOT',k,'EXPECTED',pid,'TOP_KEYS',list(v.keys()),'TYPE',v.get('__typename'))
+                          walk(v,pid,(k,))
+          PY
