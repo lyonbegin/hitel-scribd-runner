@@ -1,0 +1,46 @@
+name: Correct Land watchdog detail scheduling only
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/land-watchdog-detail-priority.yml']
+permissions:
+  contents: read
+jobs:
+  correction:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 3
+    steps:
+      - name: Patch only watchdog queue priority and run its existing selftests
+        run: |
+          python3 - <<'PY'
+          import datetime, pathlib, shutil, subprocess, os, sys
+          root=pathlib.Path.home()/'HITEL-NaverLand/database-v1'
+          p=root/'sqlite-progress-watchdog.py'
+          text=p.read_text()
+          old="    rows.sort(key=lambda row:(row[7] is not None, not bool(detail_scope.get(row[0])),row[7] or 0,row[1],row[2]))"
+          new='\n'.join([
+              "    # Prioritize unresolved eligible details; retain denial and one-hour cooldown.",
+              "    def eligible_detail(task):",
+              "        return any(not DENIAL.search(str(err or '')) and (last is None or now-last>=RETRY_DELAY)",
+              "                   for _,_,_,err,last in detail_scope.get(task,[]))",
+              "    rows.sort(key=lambda row:(not eligible_detail(row[0]),row[7] is not None,row[7] or 0,row[1],row[2]))"
+          ])
+          if old not in text:raise SystemExit('EXPECTED_WATCHDOG_SOURCE_NOT_FOUND')
+          candidate=p.with_name('sqlite-progress-watchdog.detail-priority-candidate.py')
+          candidate.write_text(text.replace(old,new,1))
+          try:
+              subprocess.run([sys.executable,'-m','py_compile',str(candidate)],check=True)
+              subprocess.run([sys.executable,str(candidate),'--selftest'],check=True,timeout=30)
+              backup=p.with_name('sqlite-progress-watchdog.before-detail-priority-'+datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'.py')
+              shutil.copy2(p,backup)
+              shutil.copymode(p,candidate)
+              os.replace(candidate,p)
+              target='gui/'+str(os.getuid())+'/com.hitel.naverland.sqlite-progress-watchdog'
+              q=subprocess.run(['launchctl','kickstart','-k',target],capture_output=True,text=True,timeout=20)
+              if q.returncode:
+                  shutil.copy2(backup,p)
+                  raise RuntimeError('WATCHDOG_RESTART_FAILED')
+              print('WATCHDOG_ONLY_PATCH_APPLIED',backup.name)
+          finally:
+              if candidate.exists():candidate.unlink()
+          PY
