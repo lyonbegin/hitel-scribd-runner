@@ -1,106 +1,107 @@
 {
   "schema": 1,
-  "sampled_at": "2026-12-13T01:33:10.611475+00:00",
+  "sampled_at": "2026-12-13T15:00:25.601601+00:00",
   "systems": {
     "land": {
       "name": "네이버 부동산",
       "state": "ACTIVE",
-      "observed_at": "2026-12-13T01:33:09.731251+00:00",
-      "age_seconds": 0,
+      "observed_at": "2026-12-13T15:00:12.203252+00:00",
+      "age_seconds": 13,
       "metrics": {
-        "articles": 26040,
-        "list_rows": 38427,
-        "details": 21301,
-        "live_pages": 2283,
+        "articles": 26148,
+        "list_rows": 45150,
+        "details": 21401,
+        "live_pages": 2654,
         "complex_markers": 1097
       },
       "queue": {
         "COMPLETED": 88,
-        "PARTIAL": 330,
-        "PENDING": 20,
+        "PARTIAL": 381,
+        "PENDING": 6,
         "RUNNING": 1,
-        "SKIPPED": 1429
+        "SKIPPED": 1392
       },
       "detail": {
-        "COMPLETED": 21301,
-        "PENDING": 4413,
-        "SKIPPED": 326
+        "COMPLETED": 21401,
+        "PENDING": 4392,
+        "SKIPPED": 355
       },
       "errors": [],
       "worker_alive": true,
       "alert": null,
       "recovery": null,
-      "progress_time": "2026-12-13T01:26:45.200855+00:00"
+      "progress_time": "2026-12-13T15:00:08.765317+00:00"
     },
     "place": {
       "name": "네이버 플레이스",
       "state": "RUNNING",
-      "observed_at": "2026-12-13T01:33:08+00:00",
-      "age_seconds": 2,
+      "observed_at": "2026-12-13T15:00:18+00:00",
+      "age_seconds": 7,
       "metrics": {
-        "place_identity": 2277,
-        "capture_response": 375,
-        "search_page": 90,
-        "search_page_member": 5968,
-        "place_detail_task": 2277
+        "place_identity": 4072,
+        "capture_response": 468,
+        "search_page": 183,
+        "search_page_member": 11897,
+        "place_detail_task": 4072
       },
       "queue": {
-        "COMPLETED": 65,
-        "PARTIAL": 310,
-        "PENDING": 6221
+        "COMPLETED": 156,
+        "PARTIAL": 474,
+        "PENDING": 6047,
+        "RUNNING": 1
       },
       "detail": {
         "PARTIAL": 266,
-        "PENDING": 2011
+        "PENDING": 3806
       },
       "errors": [
         {
           "code": "LIST_JSON_NOT_CONFIRMED",
-          "count": 193
+          "count": 282
         },
         {
           "code": "LIST_FRAME_NOT_FOUND",
-          "count": 19
+          "count": 52
         },
         {
           "code": "PROCESS_INTERRUPTED",
-          "count": 15
+          "count": 19
+        },
+        {
+          "code": "Page.wait_for_timeout",
+          "count": 7
         },
         {
           "code": "Locator.click",
-          "count": 17
+          "count": 20
         },
         {
           "code": "Locator.get_attribute",
           "count": 10
-        },
-        {
-          "code": "Page.wait_for_timeout",
-          "count": 3
         }
       ],
       "worker_alive": null,
       "alert": null,
       "recovery": "None",
-      "progress_time": "2026-12-13T01:33:08.676735+00:00"
+      "progress_time": "2026-12-13T15:00:17.155073+00:00"
     },
     "kyobo": {
       "name": "교보문고",
       "state": "RUNNING",
-      "observed_at": "2026-12-13T01:33:06.332015+00:00",
-      "age_seconds": 4,
+      "observed_at": "2026-12-13T15:00:09.365449+00:00",
+      "age_seconds": 16,
       "metrics": {
-        "books": 42824,
-        "rankings": 74542,
-        "pages": 5328,
+        "books": 70430,
+        "rankings": 136832,
+        "pages": 8879,
         "categories": 4588,
         "edges": 4557,
-        "search_jobs": 42128
+        "search_jobs": 69046
       },
       "queue": {
-        "completed": 9890,
-        "failed": 135,
-        "pending": 1890,
+        "completed": 13441,
+        "failed": 356,
+        "pending": 857,
         "running": 1
       },
       "detail": {},
@@ -112,25 +113,24 @@
     },
     "scribd": {
       "name": "Scribd",
-      "state": "RUNNING",
-      "observed_at": "2026-12-13T01:33:00.843609+00:00",
-      "age_seconds": 9,
+      "state": "STOP_LATCH",
+      "observed_at": "2026-12-13T11:17:00.564799+00:00",
+      "age_seconds": 13405,
       "metrics": {
-        "session_processed": 4359,
         "network_requests": 0,
-        "jobs": 42128,
-        "candidates": 10580,
-        "unique_documents": 8006,
-        "book_links": 42850
+        "jobs": 69046,
+        "candidates": 11871,
+        "unique_documents": 9028,
+        "book_links": 70467
       },
       "queue": {
-        "pending": 27847
+        "pending": 52535
       },
       "detail": {},
       "errors": [],
-      "worker_alive": true,
-      "alert": null,
-      "recovery": "running",
+      "worker_alive": false,
+      "alert": "STOP_MARKER",
+      "recovery": "stopped",
       "progress_time": null
     }
   },
