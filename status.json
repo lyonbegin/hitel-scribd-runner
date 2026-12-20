@@ -1,41 +1,42 @@
 {
   "schema": 1,
-  "sampled_at": "2026-12-20T21:40:15.161506+00:00",
+  "sampled_at": "2026-12-20T21:40:39.551617+00:00",
   "systems": {
     "land": {
       "name": "네이버 부동산",
-      "state": "STARTING",
-      "observed_at": "2026-12-20T21:40:10.591642+00:00",
-      "age_seconds": 4,
+      "state": "ACTIVE",
+      "observed_at": "2026-12-20T21:40:38.628546+00:00",
+      "age_seconds": 1,
       "metrics": {
-        "articles": 29620,
-        "list_rows": 133461,
-        "details": 24558,
-        "live_pages": 7850,
+        "articles": 29624,
+        "list_rows": 133481,
+        "details": 24559,
+        "live_pages": 7851,
         "complex_markers": 1097
       },
       "queue": {
         "COMPLETED": 88,
         "PARTIAL": 352,
-        "PENDING": 24,
+        "PENDING": 23,
+        "RUNNING": 1,
         "SKIPPED": 1404
       },
       "detail": {
         "COMPLETED": 24558,
-        "PENDING": 4761,
+        "PENDING": 4765,
         "SKIPPED": 301
       },
       "errors": [],
       "worker_alive": true,
       "alert": null,
       "recovery": null,
-      "progress_time": "2026-12-15T10:21:44.978071+00:00"
+      "progress_time": "2026-12-20T21:40:36.864526+00:00"
     },
     "place": {
       "name": "네이버 플레이스",
-      "state": "STREAM_ERROR",
-      "observed_at": "2026-12-15T10:22:14+00:00",
-      "age_seconds": 472680,
+      "state": "STARTING",
+      "observed_at": "2026-12-20T21:40:30+00:00",
+      "age_seconds": 9,
       "metrics": {
         "place_identity": 6298,
         "capture_response": 870,
@@ -85,13 +86,13 @@
       "worker_alive": null,
       "alert": null,
       "recovery": "None",
-      "progress_time": "2026-12-15T10:22:14.155663+00:00"
+      "progress_time": "2026-12-20T21:40:30.367406+00:00"
     },
     "kyobo": {
       "name": "교보문고",
       "state": "STOP_LATCH",
       "observed_at": "2026-12-13T17:31:57.340810+00:00",
-      "age_seconds": 619697,
+      "age_seconds": 619722,
       "metrics": {
         "books": 74604,
         "rankings": 148711,
@@ -116,7 +117,7 @@
       "name": "Scribd",
       "state": "STOP_LATCH",
       "observed_at": "2026-12-13T11:17:00.564799+00:00",
-      "age_seconds": 642194,
+      "age_seconds": 642219,
       "metrics": {
         "network_requests": 0,
         "jobs": 73110,
