@@ -1,22 +1,22 @@
 {
   "schema": 1,
-  "sampled_at": "2026-12-20T21:40:53.691199+00:00",
-  "run_id": "50683574416",
+  "sampled_at": "2026-12-21T00:44:32.552004+00:00",
+  "run_id": "50702823171",
   "projects": [
     {
       "id": "land",
       "name": "네이버 부동산",
-      "health": "DEGRADED",
+      "health": "RUNNING",
       "worker": {
         "state": "RUNNING",
-        "time": "2026-12-20T21:40:52.310638+00:00",
+        "time": "2026-12-21T00:44:31.069722+00:00",
         "age_seconds": 1,
         "process_live": true
       },
       "watchdog": {
         "state": "RUNNING",
-        "time": "2026-12-20T21:40:49.551533+00:00",
-        "age_seconds": 4,
+        "time": "2026-12-21T00:44:30.573865+00:00",
+        "age_seconds": 2,
         "process_live": true
       },
       "services": {
@@ -31,28 +31,28 @@
       },
       "database": {
         "counts": {
-          "article": 29627,
-          "listing_observation": 133501,
-          "detail_observation": 24559,
+          "article": 30977,
+          "listing_observation": 141706,
+          "detail_observation": 25294,
           "region": 493,
           "complex_inventory": 1097,
-          "watchdog_retry_history": 9942,
+          "watchdog_retry_history": 10773,
           "legal_dongs": 467,
           "districts": 25,
-          "detail_recent_30m": 1
+          "detail_recent_30m": 116
         },
         "queues": {
           "capture_task": {
             "COMPLETED": 88,
-            "PARTIAL": 353,
-            "PENDING": 22,
+            "PARTIAL": 432,
+            "PENDING": 14,
             "RUNNING": 1,
-            "SKIPPED": 1404
+            "SKIPPED": 1333
           },
           "detail_task": {
-            "COMPLETED": 24559,
-            "PENDING": 4764,
-            "SKIPPED": 304
+            "COMPLETED": 25294,
+            "PENDING": 5141,
+            "SKIPPED": 542
           }
         },
         "table_names": [
@@ -98,40 +98,39 @@
       "progress": [
         {
           "metric": "detail_observation",
-          "last_increase_at": "2026-12-20T21:40:36.864313+00:00"
+          "last_increase_at": "2026-12-21T00:44:31.036357+00:00"
         },
         {
           "metric": "listing_observation",
-          "last_increase_at": "2026-12-20T21:40:48.197757+00:00"
+          "last_increase_at": "2026-12-21T00:44:31.036554+00:00"
         }
       ],
-      "warnings": [
-        "상세 수집 저속: 최근 30분 1건 · 미완료 5068건"
-      ]
+      "warnings": []
     },
     {
       "id": "place",
       "name": "네이버 플레이스",
       "warnings": [
-        "상세 데이터 정체: 마지막 전체 상세 저장 7890분 전 · 미완료 6298건"
+        "응답 오류 누적: 1",
+        "상세 데이터 정체: 마지막 전체 상세 저장 39분 전 · 미완료 6537건"
       ],
-      "health": "RECOVERING",
+      "health": "DEGRADED",
       "worker": {
         "state": "RUNNING",
-        "time": "2026-12-15T10:19:33.221525+00:00",
-        "age_seconds": 472880,
-        "process_live": false
+        "time": "2026-12-21T00:43:49.577647+00:00",
+        "age_seconds": 43,
+        "process_live": true
       },
       "legacy_worker": {
         "state": "RUNNING",
-        "time": "2026-12-15T10:19:33.221525+00:00",
-        "age_seconds": 472880,
-        "process_live": false
+        "time": "2026-12-21T00:43:49.590597+00:00",
+        "age_seconds": 43,
+        "process_live": true
       },
       "watchdog": {
-        "state": "COLLECTOR_EXITED",
-        "time": "2026-12-20T21:40:45+00:00",
-        "age_seconds": 9,
+        "state": "RUNNING",
+        "time": "2026-12-21T00:44:17+00:00",
+        "age_seconds": 16,
         "process_live": true
       },
       "services": {
@@ -146,28 +145,29 @@
       },
       "database": {
         "counts": {
-          "place_identity": 6298,
-          "capture_response": 870,
-          "search_page": 585,
-          "search_page_member": 36433,
-          "place_observation": 36433,
-          "stored_place_entity": 395,
-          "stored_place_base_entity": 2345,
-          "stored_detail_event": 824,
-          "stored_base_event": 2760,
-          "stored_place_component": 395,
-          "stored_excluded_response": 12032,
+          "place_identity": 6537,
+          "capture_response": 916,
+          "search_page": 631,
+          "search_page_member": 39111,
+          "place_observation": 39111,
+          "stored_place_entity": 415,
+          "stored_place_base_entity": 2505,
+          "stored_detail_event": 873,
+          "stored_base_event": 3033,
+          "stored_place_component": 415,
+          "stored_excluded_response": 13051,
           "detail_recent_30m": 0
         },
         "queues": {
           "collection_task": {
-            "COMPLETED": 530,
-            "PARTIAL": 693,
-            "PENDING": 5764
+            "COMPLETED": 571,
+            "PARTIAL": 701,
+            "PENDING": 5748,
+            "RUNNING": 1
           },
           "place_detail_task": {
             "PARTIAL": 266,
-            "PENDING": 6032
+            "PENDING": 6271
           }
         },
         "table_names": [
@@ -243,46 +243,59 @@
         ]
       },
       "monitor_counts": {
-        "place_identity": 6298,
-        "capture_response": 870,
-        "search_page": 585,
-        "search_page_member": 36433,
-        "place_detail_task": 6298
+        "place_identity": 6537,
+        "capture_response": 916,
+        "search_page": 631,
+        "search_page_member": 39111,
+        "place_detail_task": 6537
       },
       "queue": {
-        "COMPLETED": 530,
-        "PARTIAL": 693,
-        "PENDING": 5764
+        "COMPLETED": 571,
+        "PARTIAL": 701,
+        "PENDING": 5748,
+        "RUNNING": 1
       },
       "detail_queue": {
         "PARTIAL": 266,
-        "PENDING": 6032
+        "PENDING": 6271
       },
       "detail_stream": {
         "worker": {
           "state": "RUNNING",
-          "time": "2026-12-20T21:40:16.212428+00:00",
-          "age_seconds": 37,
-          "process_live": false
+          "time": "2026-12-21T00:43:49.577647+00:00",
+          "age_seconds": 43,
+          "process_live": true
         },
         "counts": {
           "STREAM_START": 1,
-          "BASE_COLLECTION_ENABLED": 1
+          "BASE_COLLECTION_ENABLED": 1,
+          "OBSERVER_READY": 1,
+          "PAGINATION_TIMEOUTS_CONFIGURED": 1,
+          "DOM_PAGE_TARGETS": 46,
+          "CLICK_SENT": 398,
+          "BASE_STORED": 397,
+          "DETAIL_REQUEST_STARTED": 1069,
+          "RESPONSE_ENQUEUED": 1068,
+          "RESPONSE_NO_DETAIL": 1019,
+          "BASE_SNAPSHOT_DEFERRED": 191,
+          "PAGE_PRODUCER_DONE": 46,
+          "ENTITY_STORED": 49,
+          "RESPONSE_ERROR": 1
         },
         "queue_size": 0
       },
       "progress": [
         {
           "metric": "stored_detail_event",
-          "last_increase_at": "2026-12-15T10:10:45.318102+00:00"
+          "last_increase_at": "2026-12-21T00:04:59.200744+00:00"
         },
         {
           "metric": "stored_base_event",
-          "last_increase_at": "2026-12-15T10:07:55.500204+00:00"
+          "last_increase_at": "2026-12-21T00:43:34.012818+00:00"
         }
       ],
       "recovery": {
-        "phase": "RECOVERY_STARTED",
+        "phase": "RECOVERED",
         "reason": "COLLECTOR_EXITED"
       }
     },
@@ -294,13 +307,13 @@
       "worker": {
         "state": "BLOCKED",
         "time": "2026-12-13T17:31:57.340810+00:00",
-        "age_seconds": 619736,
+        "age_seconds": 630755,
         "process_live": false
       },
       "watchdog": {
         "state": null,
-        "time": "2026-12-20T21:40:53+00:00",
-        "age_seconds": 1,
+        "time": "2026-12-21T00:44:19+00:00",
+        "age_seconds": 14,
         "process_live": true
       },
       "services": {
@@ -352,7 +365,7 @@
       "controller": {
         "state": "BUDGET_COMPLETE",
         "time": "2026-12-05T12:35:26.654498+00:00",
-        "age_seconds": 1328727,
+        "age_seconds": 1339746,
         "process_live": false
       }
     },
@@ -364,13 +377,13 @@
       "worker": {
         "state": "BLOCKED",
         "time": "2026-12-13T11:17:00.564799+00:00",
-        "age_seconds": 642233,
+        "age_seconds": 653252,
         "process_live": false
       },
       "watchdog": {
         "state": null,
-        "time": "2026-12-20T21:40:53+00:00",
-        "age_seconds": 1,
+        "time": "2026-12-21T00:44:19+00:00",
+        "age_seconds": 14,
         "process_live": true
       },
       "services": {
@@ -412,7 +425,7 @@
       "ingest_health": "IDLE",
       "ingest_worker": {
         "state": "WAITING_SEARCH_RESULTS",
-        "time": "2026-12-20T21:40:46.512486+00:00",
+        "time": "2026-12-21T00:44:25.922649+00:00",
         "age_seconds": 7,
         "process_live": true
       },
