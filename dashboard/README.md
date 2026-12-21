@@ -1,52 +1,52 @@
 # 수집기 4종 통합 현황
 
-갱신 시각 (KST): **2026-12-21 15:26:14**
+갱신 시각 (KST): **2026-12-22 00:56:51**
 
 [실제 맥 상태 재조회 (Run workflow)](https://github.com/lyonbegin/hitel-scribd-runner/actions/workflows/collector-dashboard.yml) · [원본 상태 JSON](status.json)
 
 | 수집기 | 상태 | 마지막 heartbeat (UTC) | 왓치독 상태 | 서비스 실행 |
 |---|---|---|---|---|
-| 네이버 부동산 | 🟡 대기 | 2026-12-21T06:26:04.005347+00:00 | RUNNING | collector: 실행, watchdog: 실행 |
-| 네이버 플레이스 | 🟢 실행 중 | 2026-12-21T06:26:09.194851+00:00 | RUNNING | watchdog: 실행, legacy_collector: 중지 |
+| 네이버 부동산 | 🟢 실행 중 | 2026-12-21T15:56:51.279095+00:00 | RUNNING | collector: 실행, watchdog: 실행 |
+| 네이버 플레이스 | 🟢 실행 중 | 2026-12-21T15:56:47.992105+00:00 | RUNNING | watchdog: 실행, legacy_collector: 중지 |
 | 교보문고 | 🔴 접근 제한 | 2026-12-13T17:31:57.340810+00:00 | 실행 중 | collector: 중지, watchdog: 실행 |
 | Scribd | 🔴 접근 제한 | 2026-12-13T11:17:00.564799+00:00 | 실행 중 | search: 중지, ingest: 실행, watchdog: 실행 |
 
 ## 네이버 부동산
 
-- article: **32,223**
-- listing_observation: **161,379**
-- detail_observation: **26,263**
+- article: **32,937**
+- listing_observation: **199,513**
+- detail_observation: **27,120**
 - region: **493**
 - complex_inventory: **1,097**
-- watchdog_retry_history: **12,394**
+- watchdog_retry_history: **14,838**
 - legal_dongs: **467**
 - districts: **25**
-- detail_recent_30m: **69**
-- capture_task: COMPLETED 88, PARTIAL 446, SKIPPED 1,334
-- detail_task: COMPLETED 26,263, PENDING 5,426, SKIPPED 534
-- 복구: decision=QUEUE_WAITING_RETRY, result=START_REQUESTED
+- detail_recent_30m: **13**
+- capture_task: COMPLETED 88, PARTIAL 424, PENDING 21, RUNNING 1, SKIPPED 1,334
+- detail_task: COMPLETED 27,120, PENDING 5,377, SKIPPED 440
+- 복구: decision=COOLDOWN, result=START_REQUESTED
 
 ## 네이버 플레이스
 
-- place_identity: **7,004**
-- capture_response: **998**
-- search_page: **713**
-- search_page_member: **43,988**
-- place_observation: **43,988**
-- stored_place_entity: **478**
-- stored_place_base_entity: **2,792**
-- stored_detail_event: **1,004**
-- stored_base_event: **3,408**
-- stored_place_component: **478**
-- stored_excluded_response: **15,062**
-- detail_recent_30m: **24**
-- collection_task: COMPLETED 645, PARTIAL 716, PENDING 5,721
-- place_detail_task: PARTIAL 266, PENDING 6,738
-- place_identity: 7,000
-- capture_response: 997
-- search_page: 712
-- search_page_member: 43,918
-- place_detail_task: 7,000
+- place_identity: **7,662**
+- capture_response: **1,132**
+- search_page: **847**
+- search_page_member: **51,989**
+- place_observation: **51,989**
+- stored_place_entity: **531**
+- stored_place_base_entity: **3,175**
+- stored_detail_event: **1,184**
+- stored_base_event: **3,984**
+- stored_place_component: **531**
+- stored_excluded_response: **18,253**
+- detail_recent_30m: **13**
+- collection_task: COMPLETED 766, PARTIAL 745, PENDING 5,668, RUNNING 1
+- place_detail_task: PARTIAL 266, PENDING 7,396
+- place_identity: 7,662
+- capture_response: 1,132
+- search_page: 847
+- search_page_member: 51,989
+- place_detail_task: 7,662
 - 복구: phase=RECOVERED, reason=COLLECTOR_EXITED
 
 ## 교보문고
